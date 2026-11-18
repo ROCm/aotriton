@@ -334,6 +334,10 @@ def _do_test_op_bwd(request, args, device_str='cuda'):
         pytest.skip("_scaled_dot_product_attention: Explicit attn_mask should not be set when is_causal=True")
     if SMALL_VRAM and seqlen_q * seqlen_k * HDIM_MAX * dtype.itemsize > 4096 * 8192 * 256 * 2:
         pytest.skip("Skip large tests (qkd > 4096 * 8192 * 256) due to low VRAM.")
+    gcn_arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+    if (SMALL_VRAM and gcn_arch.startswith("gfx117")
+            and seqlen_q * seqlen_k >= 2048 * 8192):
+        pytest.skip("Skip large PyTorch reference tests on low-VRAM gfx117x.")
     if seqlen_q * seqlen_k * HDIM_MAX * dtype.itemsize > 2048 * 2048 * 64 * 2:
         gc.collect()
         torch.cuda.empty_cache()
