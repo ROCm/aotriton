@@ -98,7 +98,11 @@ class Predicate:
         if self.op == '!=' or isinstance(c, bool) or not isinstance(c, int):
             raise ValueError(f'{self!r}: a per-call predicate compares a runtime value '
                              f'with an int by ==, <, <=, > or >=')
-        return {'==': (c, c), '<': (lo, c - 1), '<=': (lo, c), '>': (c + 1, hi), '>=': (c, hi)}[self.op]
+        a, b = {'==': (c, c), '<': (lo, c - 1), '<=': (lo, c), '>': (c + 1, hi), '>=': (c, hi)}[self.op]
+        # Clipped to the domain: a bound past its end would otherwise make a
+        # rule holding for every call read as a condition (and `lo > hi` is
+        # how the caller learns the predicate holds for no call).
+        return max(a, lo), min(b, hi)
 
     def holds_at(self, values) -> bool:
         """Per-call: whether the call's runtime `values` (name -> int) satisfy it."""

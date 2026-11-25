@@ -111,14 +111,8 @@ def builds(rules, domains):
     check(rules, domains)
     boxes = [box(r, domains) for r in rules]
     names = reads(rules, domains)
-    segments = []
-    for n in names:
-        lo, hi = domains[n]
-        cuts = {lo, hi + 1} | {b for rb in boxes if n in rb for b in (rb[n][0], rb[n][1] + 1)}
-        cuts = sorted(cuts)
-        segments.append([(a, b - 1) for a, b in zip(cuts, cuts[1:])])
     groups = {}
-    for cell in itertools.product(*segments):
+    for cell in itertools.product(*_segments(boxes, names, domains)):
         values = {n: seg[0] for n, seg in zip(names, cell)}
         found = {}
         for r, rb in zip(rules, boxes):
@@ -138,20 +132,26 @@ def verify(rules, domains):
     found = builds(rules, domains)
     boxes = [box(r, domains) for r in rules]
     names = reads(rules, domains)
-    axes = []
-    for n in names:
-        lo, hi = domains[n]
-        cuts = {lo, hi + 1} | {e for rb in boxes if n in rb for e in (rb[n][0], rb[n][1] + 1)}
-        axes.append(sorted(cuts)[:-1])
-    for point in itertools.product(*axes):
-        values = dict(zip(names, point))
+    for cell in itertools.product(*_segments(boxes, names, domains)):
+        values = {n: seg[0] for n, seg in zip(names, cell)}
         serving = [over for bs, over in found if any(contains(b, values) for b in bs)]
         if len(serving) != 1:
             raise AssertionError(f'{values} is served by {len(serving)} builds')
-        if serving[0] != overrides_at(rules, values, domains):
-            raise AssertionError(f'{values}: AOT selects {serving[0]}, JIT applies '
-                                 f'{overrides_at(rules, values, domains)}')
+        applied = overrides_at(rules, values, domains)
+        if serving[0] != applied:
+            raise AssertionError(f'{values}: AOT selects {serving[0]}, JIT applies {applied}')
     return found
+
+
+def _segments(boxes, names, domains):
+    """Per runtime value in `names`, its domain cut at every bound of `boxes`:
+    the inclusive segments whose product is the common refinement."""
+    segments = []
+    for n in names:
+        lo, hi = domains[n]
+        cuts = sorted({lo, hi + 1} | {e for rb in boxes if n in rb for e in (rb[n][0], rb[n][1] + 1)})
+        segments.append([(a, b - 1) for a, b in zip(cuts, cuts[1:])])
+    return segments
 
 
 def _merge(cells, domains):

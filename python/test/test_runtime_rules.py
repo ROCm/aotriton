@@ -88,3 +88,9 @@ def test_equal_overrides_merge_into_one_build():
              ati.derives('x', to=1, when=ati.gt('seqlen_q', 16))]
     assert builds(rules, DOMAINS) == [([{}], {'x': 1})]
 
+
+def test_a_bound_past_the_domain_end_is_clipped():
+    rules = [ati.derives('x', to=1, when=ati.le('seqlen_k', HI + 1))]
+    assert builds(rules, DOMAINS) == [([{}], {'x': 1})]
+    with pytest.raises(ValueError, match='holds for no call'):
+        _box(ati.eq('seqlen_k', HI + 1))
