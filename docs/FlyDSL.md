@@ -202,7 +202,15 @@ The unified entries serve two callers:
 A new architecture therefore needs:
 
 1. **A package `modules/flash/flyc/<arch>/`** with an empty `__init__.py` and
-   its kernels under short names (`fwd.py`, `dq.py`, `dkdv.py`, ...).
+   its kernels under short names (`fwd.py`, `dq.py`, `dkdv.py`, ...). A kernel
+   may have several bodies (gfx942: `fwd.py`, `fwd_wide.py`, `fwd_xwide.py`;
+   gfx1201: `fwd.py`, `fwd_narrow.py`, `fwd_sharded.py`). Every body's
+   `@flyc.kernel` then has the same name and parameter list, and the entry
+   file `FLYC_SOURCE` names holds the builder that picks a body from the
+   resolved knobs: AOT reads the launch-argument vector from that one file
+   (`kdesc.ensure_stub_resolved`), and `flyc_compile.kernel_function_of`
+   finds the kernel by name in whichever body was built. `<arch>/README.md`
+   describes an arch's bodies and how they are selected.
 2. **`<arch>/knobs.py`**: the knobs classes, deriving from `FlycQKnobs` (forward,
    dQ) or `FlycKVKnobs` (dK/dV), flydsl-free, with the `FLYC_SOURCE`,
    `FLYC_KERNEL_NAME` and `FLYC_GRID_AXIS_ORDER` class constants.
