@@ -363,7 +363,11 @@ def build_fwd_main_module_primary(meta, knobs):
         # Address builders, 64-bit uniform base + divergent offset. A KV row past
         # seqlen_k is clamped in bounds (its scores are masked); the prefetch
         # past the last tile reads the last row.
-        _addr_kw = dict(seqlen_k=seqlen_k_v, seq_last=seq_last, hoist=tr.kv_addr_hoist, clamp=tr.kv_clamp)
+        _addr_kw = dict(seqlen_k=seqlen_k_v,
+                        seq_last=seq_last,
+                        hoist=tr.kv_addr_hoist,
+                        clamp=tr.kv_clamp,
+                        tile_rows=tr.block_n)
         q_tbase, q_toff, _ = utils.make_addr_pair(q_st, head_q, _q_batch_v, _q_row_off_v, **_addr_kw)
         _, _, k_addr = utils.make_addr_pair(k_st, head_k, _k_batch_v, _k_row_off_v, **_addr_kw)
         _, _, v_addr = utils.make_addr_pair(v_st, head_k, _k_batch_v, _k_row_off_v, **_addr_kw)

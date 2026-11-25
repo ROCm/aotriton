@@ -126,7 +126,9 @@ mask. f16 converts with a plain `cvt` everywhere.
 
 Knobs kept though the policy does not pick them, all held to the fp64 tests:
 forward `d_offset` (a V/O column window), `strides_constexpr` (folded strides;
-dense, Sq == Sk), `unsafe_no_kv_clamp`; dQ `kv_prefetch_dist=1` (K, V of tile
+dense, Sq == Sk), `unsafe_no_kv_clamp` (precondition `seqlen_k % BLOCK_N ==
+0`; the prefetch past the last tile and loads that overshoot a tile stay in
+bounds without the per-lane clamp); dQ `kv_prefetch_dist=1` (K, V of tile
 j+1 carried in VGPRs) and `kt_lds_layout='transposed'` (K^T loaded transposed
 instead of derived). Forward combinations no body builds were dropped at the
 switch-over: `v_prefetch_dist=0`, a `v_lds_layout` that does not match the
@@ -139,8 +141,6 @@ fixed later (each with an fp64 test showing the change):
 - bias under varlen: the forward reads the packed bias column `k_row_off + k`
   (it matches fp64), while dQ and dK/dV read `k`, wrong for every packed
   sequence after the first (and dB is written there too);
-- `unsafe_no_kv_clamp` faults at prefetch distance 1 when the last prefetch
-  reads past seqlen_k.
 
 ## Lessons from the gfx1201 rewrite
 

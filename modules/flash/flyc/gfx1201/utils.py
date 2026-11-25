@@ -994,7 +994,7 @@ def reduce_s_across_shards(
     ]
 
 
-def make_addr_pair(strides, head, batch_index, row_off, *, seqlen_k, seq_last, hoist, clamp):
+def make_addr_pair(strides, head, batch_index, row_off, *, seqlen_k, seq_last, hoist, clamp, tile_rows=None):
     """Address builders for one tensor: `(tbase, toff, kv_addr)`.
 
     Q, K, V and O each get their own. They genuinely differ: K and V are
@@ -1004,7 +1004,8 @@ def make_addr_pair(strides, head, batch_index, row_off, *, seqlen_k, seq_last, h
     wrong.
 
     `hoist` and `clamp` are `const_expr` -- they select which code is emitted,
-    not which branch runs.
+    not which branch runs. `tile_rows` (BLOCK_N, a power of two) is read only
+    without the clamp.
     """
     # `row_off` is the varlen row offset, and it belongs in the
     # **64-bit base** rather than the 32-bit per-lane offset: on a
@@ -1104,9 +1105,25 @@ def make_addr_pair(strides, head, batch_index, row_off, *, seqlen_k, seq_last, h
         -- BLOCK_N divides BLOCK_M and the tail is masked -- so `clamp` is
         false and this is pure VALU saved.
 
+        `clamp` false is also the forward's `unsafe_no_kv_clamp`, whose
+        precondition is `seqlen_k % BLOCK_N == 0`, and nothing more: every
+        tile the loop walks is then whole, so no row of it needs the clamp.
+        Two reads still leave the tile, and each gets a fix that costs no VALU
+        in the loop:
+        - the prefetch past the last tile: a tile starting at or past seqlen_k
+          is sent to the first one (a uniform select);
+        - a cooperative load whose batches overshoot BLOCK_N rows (widths such
+          as 80 and 384, or 16 with more threads than the tile has elements),
+          and a transposed load's tail wave: the row wraps into the tile,
+          `row_in_tile % BLOCK_N`, which depends on the lane alone and is
+          hoisted out of the loop.
+        Both read rows nobody consumes; they only keep the address inside the
+        sequence, and so inside the allocation.
         """
         if not clamp:
-            return tbase(start_k), toff(row_in_tile, col)
+            assert tile_rows and tile_rows & (tile_rows - 1) == 0, tile_rows
+            ts = fx.Index((start_k < seqlen_k).select(start_k, fx.Index(0)))
+            return tbase(ts), toff(row_in_tile % fx.Index(tile_rows), col)
         ts = fx.Index((start_k < seqlen_k).select(start_k, seq_last))
         return tbase(ts), kv_off(ts, row_in_tile, col)
 

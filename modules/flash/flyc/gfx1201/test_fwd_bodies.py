@@ -442,8 +442,8 @@ def test_d_offset(window, causal_type, dropout):
 
 
 # `unsafe_no_kv_clamp`: (head dim, causal type, shape). The arm needs seqlen_k a
-# multiple of BLOCK_N and memory for one more KV tile (128 rows here): the prefetch
-# past the last tile reads it unclamped.
+# multiple of BLOCK_N, and nothing past it: `../tests/test_kv_bounds.py` puts K and
+# V before a guard page.
 NO_CLAMP = (
     (32, 0, (200, 256)),
     (16, 1, (256, 256)),
@@ -452,9 +452,6 @@ NO_CLAMP = (
     (512, 0, (200, 256)),
     (384, 1, (256, 256)),
 )
-_NO_CLAMP_FAULT = ("fwd issue 1 (flyc-gfx1201-rewrite-plan.md, Phase 2 results): unsafe_no_kv_clamp=True at "
-                   "K prefetch distance 1 faults (GPU memory access fault, which kills the process) when the "
-                   "last prefetch reads past seqlen_k; seen at hd512, sk 256 on the sharded body")
 
 
 @pytest.mark.parametrize("dropout", (False, True))
@@ -462,11 +459,8 @@ _NO_CLAMP_FAULT = ("fwd issue 1 (flyc-gfx1201-rewrite-plan.md, Phase 2 results):
 @pytest.mark.parametrize("arm", NO_CLAMP, ids=lambda a: f"{a[0]}-c{a[1]}-{a[2][0]}x{a[2][1]}")
 def test_no_kv_clamp(arm, unsafe_no_kv_clamp, dropout):
     head_dim, causal_type, shape = arm
-    if unsafe_no_kv_clamp and BODY_OF[head_dim] == "sharded":
-        pytest.skip(_NO_CLAMP_FAULT)
     _plain(head_dim,
            causal_type,
            shape,
            (("unsafe_no_kv_clamp", unsafe_no_kv_clamp),),
-           dropout=dropout,
-           kv_slack=128)
+           dropout=dropout)

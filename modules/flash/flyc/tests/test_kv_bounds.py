@@ -200,22 +200,14 @@ def _run_child(case):
     assert proc.returncode == 0, f"{case}: child exited {proc.returncode} (a fault is -6 or 134):\n{tail}"
 
 
-def _expect_no_clamp_fault(request, variant):
-    if variant == "no_kv_clamp" and ARCH == "gfx1201":
-        request.applymarker(pytest.mark.xfail(reason="gfx1201 unsafe_no_kv_clamp: the prefetch past the last KV "
-                                                     "tile is issued unclamped and reads a whole tile past seqlen_k",
-                                              strict=True))
-
-
 @pytest.mark.parametrize("variant", list(FWD_VARIANTS))
 @pytest.mark.parametrize("seqlen_k", SEQLEN_K)
 @pytest.mark.parametrize("causal", (False, True), ids=("noncausal", "causal"))
 @pytest.mark.parametrize("head_dim", FWD_HEAD_DIMS)
-def test_fwd(request, head_dim, causal, seqlen_k, variant):
+def test_fwd(head_dim, causal, seqlen_k, variant):
     jit_arch.overrides(ARCH, FWD_VARIANTS[variant])
     if variant == "no_kv_clamp" and seqlen_k != SEQLEN_K[0]:
         pytest.skip("unsafe_no_kv_clamp needs seqlen_k % BLOCK_N == 0")
-    _expect_no_clamp_fault(request, variant)
     _run_child(dict(kernel="fwd",
                     head_dim=head_dim,
                     causal=causal,
