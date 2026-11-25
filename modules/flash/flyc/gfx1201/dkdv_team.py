@@ -53,7 +53,6 @@ import fmha_utils as fmha
 import flyc_polyfill as common_utils
 from philox import Philox
 
-from . import dkdv_narrow
 from . import flex_gemm
 from . import host
 from . import softmax_bwd
@@ -187,13 +186,6 @@ def dkdv_team_traits(meta, knobs):
                           sched_strategy=knobs.sched_strategy,
                           philox_width=knobs.philox_width,
                           sm_scale=1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale)
-
-
-def build_dkdv_body(meta, knobs):
-    """The body `knobs` select, built: the team under `split_head_dim`, else narrow."""
-    if knobs.split_head_dim:
-        return build_dkdv_team_module_primary(meta, knobs)
-    return dkdv_narrow.build_dkdv_narrow_module_primary(meta, knobs)
 
 
 @flyc.jit

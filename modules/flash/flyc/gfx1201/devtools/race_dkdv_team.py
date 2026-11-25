@@ -25,7 +25,7 @@ sys.path.append(os.environ['AOTRITON_FLYDSL_KERNEL_ROOT'])
 import torch  # noqa: E402
 from fmha_meta import FmhaInputMetadata  # noqa: E402
 
-from gfx1201 import dkdv, dkdv_team, tuning_dkdv  # noqa: E402
+from gfx1201 import dkdv, dkdv_narrow, tuning_dkdv  # noqa: E402
 
 
 def main():
@@ -37,7 +37,7 @@ def main():
     p.add_argument('--seqlen', type=int, default=4096)
     a = p.parse_args()
     ov = ast.literal_eval(a.overrides)
-    build = dkdv.build_bwd_dkdv_module_primary if a.builder == 'old' else dkdv_team.build_dkdv_body
+    build = dkdv.build_bwd_dkdv_module_primary if a.builder == 'old' else dkdv_narrow.build_dkdv_module_primary
 
     def make(o):
         meta = FmhaInputMetadata(num_heads=8, block_dmodel=None, head_dim=a.head_dim, dtype_str='bf16', causal_type=0)

@@ -46,7 +46,7 @@ import fmha_utils as fmha  # noqa: E402
 from fmha_meta import FmhaInputMetadata  # noqa: E402
 
 from . import dkdv  # noqa: E402
-from . import dkdv_team  # noqa: E402
+from . import dkdv_narrow  # noqa: E402
 from . import tuning_dkdv  # noqa: E402
 
 HEAD_DIMS = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512)
@@ -82,7 +82,7 @@ def _builds(head_dim,
                                     num_heads,
                                     ref_overrides,
                                     head_dim_v)
-    return (dkdv.build_bwd_dkdv_module_primary(ref_meta, ref_knobs), dkdv_team.build_dkdv_body(meta, knobs))
+    return (dkdv.build_bwd_dkdv_module_primary(ref_meta, ref_knobs), dkdv_narrow.build_dkdv_module_primary(meta, knobs))
 
 
 def _plan(head_dim, dtype, causal_type, bias, dropout, padded, num_heads, overrides, head_dim_v):

@@ -666,3 +666,23 @@ def build_dkdv_narrow_module_primary(meta, knobs):
                                      dropout=tr.dropout,
                                      padded_head=tr.padded,
                                      sm_scale=tr.sm_scale)
+
+
+# The bodies of the dK/dV kernel, by `tuning_dkdv.body`: module and builder.
+# Every body's kernel has this file's name and parameter list (AOT reads the
+# launch arguments from this file only).
+_BODIES = {
+    "narrow": (__name__, "build_dkdv_narrow_module_primary"),
+    "team": (f"{__package__}.dkdv_team", "build_dkdv_team_module_primary"),
+}
+
+
+def build_dkdv_module_primary(meta, knobs):
+    """The dK/dV body `tuning_dkdv.body` selects, built for a resolved
+    (meta, knobs) pair: `fmha_meta.FmhaInputMetadata` and
+    `tuning_dkdv.entry_resolve(meta)`."""
+    import importlib
+
+    from .tuning_dkdv import body
+    module, builder = _BODIES[body(knobs)]
+    return getattr(importlib.import_module(module), builder)(meta, knobs)

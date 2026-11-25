@@ -429,7 +429,6 @@ _KNOBS_FALLBACK = FmhaKnobs(
     d_offset=0,
     lpt_tile_order=True,
     unsafe_no_kv_clamp=False,
-    path_tag="auto",
 )
 
 
@@ -536,6 +535,36 @@ def entry_plan(meta, *, overrides=None):
     return p.meta, p.knobs
 
 
+def body(meta: FmhaInputMetadata, knobs: FmhaKnobs) -> str:
+    """Which forward body builds a resolved (meta, knobs) pair.
+
+    'narrow' stages K at prefetch distance 0 (the policy's head dims 16 and
+    32); 'sharded' splits the head dim over waves or stages V^T in column
+    chunks (384 and 512); 'main' is everything else (48-256). The shard count
+    and the chunk count are derived as the bodies derive them: a pinned
+    `shards`, else 1 under two row sub-tiles, else `resolve_shards`.
+
+    Each body asserts the knobs it does not build. Combinations no body builds,
+    never shipped and dropped at the switch-over: `v_prefetch_dist=0`, a
+    `v_lds_layout` other than the prefetch distance's ('row' at distance 0,
+    'transposed' at 1), `row_subtiles=2` outside 'main', and distance 0 with
+    shards.
+    """
+    if knobs.k_prefetch_dist == 0:
+        return "narrow"
+    hd = meta.block_dmodel
+    vo_width = meta.block_dmodel_v
+    if knobs.shards is not None:
+        shards = knobs.shards
+    elif knobs.row_subtiles > 1:
+        shards = 1
+    else:
+        shards = resolve_shards(hd, vo_width, knobs.block_n)
+    if shards > 1 or vo_chunks(vo_width, knobs.block_n, shards) > 1:
+        return "sharded"
+    return "main"
+
+
 def entry_build(meta, knobs: FmhaKnobs):
-    from .fwd import build_flash_attn_func_aiw_module_primary
-    return build_flash_attn_func_aiw_module_primary(meta, knobs)
+    from .fwd_main import build_fwd_module_primary
+    return build_fwd_module_primary(meta, knobs)
