@@ -57,6 +57,19 @@ namespace AOTRITON_NS::v3::[[kernel_family_name]]::flytune {
 int CURRENT_ENTRY_PUBLIC([[context_class_name]]& context, int mod_number) {
     (void) mod_number;
     [[kernel_selection]]
+#if AOTRITON_BUILD_FOR_TUNING
+    // A tuner's Manual hsaco_index picks the build outright, as in the Triton
+    // autotune entry. The caller owns the choice: a build is only tuned for
+    // the calls in its boxes (a D floor build expects hdim_qk above its floor).
+    AOTRITON_LOG(LOG_DEBUG,
+                 "Flytune_[[shim_kernel_name]]__A[[arch_number]]__F[[godel_number]] "
+                 "kTotalNumKernels = %d _has_preferred_kernel = %d rule-selected = %d",
+                 kTotalNumKernels, context._has_preferred_kernel, kernel_index);
+    if (context._has_preferred_kernel >= 0)
+        kernel_index = context._has_preferred_kernel;
+    if (kernel_index >= kTotalNumKernels)
+        return -1;
+#endif
     context.kernel_on_device = kernel_cluster.get(kernel_index);
     context.pp_args_index = [[deduplicated_pp_args_function_index]];
     context.flatzip_path = FLATZIP_PATH;

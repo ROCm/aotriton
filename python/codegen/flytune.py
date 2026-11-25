@@ -141,7 +141,7 @@ class FlycTuneCodeGenerator(BaseTuneCodeGenerator):
         sigs = self._sigs
         if len(sigs) == 1:
             assert sigs[0].boxes == [{}], f'one build serving only {sigs[0].boxes}'
-            return 'constexpr int kernel_index = 0;'
+            return 'int kernel_index = 0;'
         kdesc = self._f.meta_object
         names = sorted({n for s in sigs for b in s.boxes for n in b})
         lines = [f'const int64_t {n} = {kdesc.runtime_value_cxx(n)};' for n in names]
