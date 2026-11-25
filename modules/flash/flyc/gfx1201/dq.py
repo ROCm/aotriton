@@ -64,7 +64,6 @@ from .flex_gemm import (
     gemm_load,
     gemm_load_plan,
     gemm_load_stage,
-    gemm_load_unmasked,
     gemm_read_plan,
     gemm_stage,
     gemm_stream,
@@ -525,9 +524,11 @@ def build_dq_module_primary(meta, knobs):
             _nk = flex_gemm.n_load(sg)
             _zeros = [Vec.filled(flex_gemm.VEC, 0.0, elem).ir_value() for _ in range(_nk + flex_gemm.n_load(dpg))]
 
+            # V's columns past the head dim are zeroed like K's: dP = dO.V^T
+            # contracts over the head dim, so V's slack meets dO's.
             def load_first():
                 return (gemm_load(sg, k_load_plan, qk_cols, fetch_k(_first_col))
-                        + gemm_load_unmasked(dpg, v_load_plan, vo_cols, fetch_v(_first_col)))
+                        + gemm_load(dpg, v_load_plan, vo_cols, fetch_v(_first_col)))
 
             _first = ctx.first_tile(load_first, _live, _zeros)
             ctx.k_regs = _first[:_nk]
@@ -569,7 +570,7 @@ def build_dq_module_primary(meta, knobs):
                 gemm_stage(sg, k_load_plan, qk_cols, lds_kv, ctx.k_regs)
                 gemm_stage(dpg, v_load_plan, vo_cols, lds_kv, ctx.v_regs)
                 ctx.k_regs = gemm_load(sg, k_load_plan, qk_cols, fetch_k(kv_next))
-                ctx.v_regs = gemm_load_unmasked(dpg, v_load_plan, vo_cols, fetch_v(kv_next))
+                ctx.v_regs = gemm_load(dpg, v_load_plan, vo_cols, fetch_v(kv_next))
             else:
                 gemm_load_stage(sg, k_load_plan, qk_cols, lds_kv, fetch_k(kv_start))
                 gemm_load_stage(dpg, v_load_plan, vo_cols, lds_kv, fetch_v(kv_start))

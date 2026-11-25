@@ -136,8 +136,6 @@ with shards.
 Known issues inherited from the hand-written kernels, kept bit for bit and
 fixed later (each with an fp64 test showing the change):
 
-- dQ at `kv_prefetch_dist=1` gives NaN with a padded head whose slack is NaN
-  (V's padded columns are not zeroed);
 - bias under varlen: the forward reads the packed bias column `k_row_off + k`
   (it matches fp64), while dQ and dK/dV read `k`, wrong for every packed
   sequence after the first (and dB is written there too);

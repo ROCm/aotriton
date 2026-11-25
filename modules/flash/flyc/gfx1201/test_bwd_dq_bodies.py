@@ -61,9 +61,6 @@ from fmha_meta import FmhaInputMetadata  # noqa: E402
 HEAD_DIMS = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 384, 512)
 
 _PLAN = "flyc-gfx1201-rewrite-plan.md, Phase 2 results"
-_XFAIL_PREFETCH_REASON = (f"dQ issue 2 ({_PLAN}): kv_prefetch_dist=1 loads V without zeroing its columns past "
-                          "the head dim, so NaN slack in a padded V makes dP, and dQ, NaN")
-XFAIL_PREFETCH_NAN_SLACK = pytest.mark.xfail(reason=_XFAIL_PREFETCH_REASON, strict=True)
 # Measured: each sequence's dQ and dB match fp64 with bias[q rows, :seqlen_k] (local
 # columns), not the forward's bias[q rows, k_row_off:k_row_off + seqlen_k].
 _XFAIL_BIAS_REASON = (f"dQ issue 3 ({_PLAN}): under varlen dQ reads bias (and writes dB) at column k of "
@@ -322,8 +319,7 @@ def _feature_params():
             pf = sched.startswith("pf1")
             if feature.endswith("zero_slack") and not pf:
                 continue     # NaN slack already covers it
-            marks = (XFAIL_PREFETCH_NAN_SLACK,) if pf and feature == "bias_drop_pad" else ()
-            out.append(pytest.param(ov, feature, id=f"{sched}-{feature}", marks=marks))
+            out.append(pytest.param(ov, feature, id=f"{sched}-{feature}"))
     return out
 
 

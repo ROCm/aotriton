@@ -114,13 +114,8 @@ def test_fwd(head_dim, dtype_str):
 @pytest.mark.parametrize("variant", list(DQ_VARIANTS))
 @pytest.mark.parametrize("dtype_str", list(DTYPES))
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
-def test_dq(request, head_dim, dtype_str, variant):
+def test_dq(head_dim, dtype_str, variant):
     jit_arch.overrides(ARCH, DQ_VARIANTS[variant])
-    if variant == "kv_prefetch_dist1" and ARCH == "gfx1201":
-        request.applymarker(pytest.mark.xfail(reason="gfx1201 dQ kv_prefetch_dist=1 loads V without zeroing its "
-                                                     "columns past the head dim, so V's NaN slack meets dO's "
-                                                     "zeroed slack in dP = dO.V^T",
-                                              strict=True))
     fn = _build(tuning_dq, head_dim, dtype_str, variant)
     q, k, v, do = _operands(head_dim, DTYPES[dtype_str], head_dim + 1)
     scale = 1.0 / math.sqrt(head_dim)
