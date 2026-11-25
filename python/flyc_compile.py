@@ -533,9 +533,11 @@ _KERNARG_TYPE_SIZE = {
 
 
 def _expected_kernarg_size(jf) -> int:
-    """The kernarg segment size this launcher's *declared* signature predicts,
-    to compare against `.kernarg_segment_size` read back from the compiled
-    ELF: a real per-functional launch builds its
+    """The kernarg size this launcher's *declared* signature predicts, to
+    compare against where the explicit (non-`hidden_*`) arguments end in the
+    compiled ELF's metadata (`_elf_metadata`'s `explicit_kernarg_size`; the
+    whole `.kernarg_segment_size` also counts the hidden arguments HIP fills
+    when a kernel reads e.g. `gpu.grid_dim`): a real per-functional launch builds its
     `std::vector<void*>` positionally off the same declared parameter list
     (`ir/flyc/kdesc.py`'s `iter_launch_arguments`, generator side) and hands
     it to `hipModuleLaunchKernel` unchecked, so a silent drift between "what
@@ -562,13 +564,14 @@ def _expected_kernarg_size(jf) -> int:
     worth naming before someone "simplifies" one of them away.** The sum runs
     over the LAUNCHER's signature, which still carries `batch_size` -- a
     parameter the FlyDSL kernel itself dropped and that is explicitly not a
-    kernarg -- so the prediction is 4 bytes too large. The real segment is
-    then padded up to the next 8-byte boundary, which the flat sum does not
-    model, and every one of the six kernels in the tree is 4 (mod 8): flat
-    292/348 against a real 296/352. The spurious +4 is exactly the tail
-    padding. Add a kernel whose true sum is 0 (mod 8), or drop a launcher's
-    `batch_size`, and `--verify` fails every compile of it while blaming a
-    stale `@ati.tensor`/`@ati.scalar` stack. Fix both together or neither.
+    kernarg -- so the prediction is 4 bytes too large. The real layout then
+    carries 4 bytes of alignment padding the flat sum does not model: the
+    first `Int64` after an odd run of 4-byte arguments starts on the next
+    8-byte boundary (flat 292 against a real explicit end of 296 for
+    `flash_attn_func_aiw_kernel`). The spurious +4 is exactly that padding.
+    Add a kernel without such a gap, or drop a launcher's `batch_size`, and
+    `--verify` fails every compile of it while blaming a stale
+    `@ati.tensor`/`@ati.scalar` stack. Fix both together or neither.
     """
     total = 0
     for p in _launcher_signature(jf).parameters.values():
