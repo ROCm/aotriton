@@ -6,8 +6,9 @@
     AOTRITON_FLYDSL_KERNEL_ROOT=<FlyDSL tree> python bench.py fwd \
         --batch 4 --heads 32 --seqlen 8192 --head_dim 128 --causal
 
-`--builder module:function` times another builder of the same ABI (a body
-being ported next to the original), fed the dispatcher's plan. `--save f.pt`
+`--builder module:function` times another builder of the same ABI, fed the
+dispatcher's plan: one body directly (`gfx1201.fwd_sharded:
+build_fwd_sharded_module_primary`), or a candidate next to the shipped one. `--save f.pt`
 stores the outputs; `--compare f.pt` reports whether they are bitwise equal.
 Interleave old and new runs and take medians: the GPU is power-capped.
 """

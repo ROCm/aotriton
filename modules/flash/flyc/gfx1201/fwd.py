@@ -20,13 +20,18 @@ ride the back edge in VGPRs.
 Single-buffered: the K store at the top of j+1 needs no trailing barrier, since
 K and V regions are disjoint and iteration j's V barrier orders it.
 
-The kernel is `fwd.py`'s at its `k_prefetch_dist=1`, transposed-V, unsharded,
-unchunked point (the policy's whole 48-256 range), with the same name, launch
-ABI and call interface. Knobs kept from `fwd.py`: `row_subtiles` (one A read
-feeds 2 WMMAs; hd 80), `block_n` (32; non-causal may take a larger power of
-two), `kv_addr_hoist`, `sched_strategy`, `fp_mode`, `lpt_tile_order`,
-`flat_work_group_size`, and the A/B arms `d_offset` (a V/O column window),
+This body is the forward at K prefetch distance 1, transposed V, unsharded
+and unchunked: the policy's head dims 48-256. Its knobs: `row_subtiles` (one A
+read feeds 2 WMMAs; hd 80), `block_n` (32; non-causal may take a larger power
+of two), `kv_addr_hoist`, `sched_strategy`, `fp_mode`, `lpt_tile_order`,
+`flat_work_group_size`, `d_offset` (a V/O column window),
 `strides_constexpr` (folded strides) and `unsafe_no_kv_clamp`.
+
+This file is also the forward kernel's entry: `build_fwd_module_primary` builds
+the body `tuning_fwd.body` selects, this one, `fwd_narrow.py` (distance 0: 16
+and 32) or `fwd_sharded.py` (shards or V chunks: 384 and 512). Every body's
+kernel has this file's name and parameter list, which is where AOT reads the
+launch arguments (`knobs.FLYC_SOURCE`).
 """
 
 import math
@@ -115,8 +120,8 @@ class FwdTraits:
 
 
 def fwd_traits(meta, knobs):
-    """The main body's traits for a resolved (meta, knobs) pair, derived as
-    `fwd.py` derives them; asserts the knobs select this body."""
+    """The main body's traits for a resolved (meta, knobs) pair; asserts the
+    knobs select this body."""
     hd = meta.block_dmodel
     vo_width = meta.block_dmodel_v
     rs = knobs.row_subtiles
@@ -179,8 +184,8 @@ def fwd_traits(meta, knobs):
 
 
 def build_fwd_main_module_primary(meta, knobs):
-    """The main body built for a resolved (meta, knobs) pair: `fwd.py`'s builder
-    signature, kernel name, launch ABI and call interface."""
+    """The main body built for a resolved (meta, knobs) pair, with the kernel
+    name, launch ABI and call interface every forward body shares."""
     tr = fwd_traits(meta, knobs)
     qk, pv = tr.gemms()
     tag = 'fwd_main_' + flex_gemm.cache_tag(tr, flex_gemm, softmax, tensor_io, utils)

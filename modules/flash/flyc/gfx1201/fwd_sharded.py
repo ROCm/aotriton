@@ -4,7 +4,7 @@
 """Flash attention forward for gfx1201, FlyDSL: the sharded body (head dims 384
 and 512) on `flex_gemm` and the `softmax` hooks.
 
-The main body's schedule (`fwd_main.py`) with the head dim split over waves.
+The main body's schedule (`fwd.py`) with the head dim split over waves.
 `shards` waves share one 16-row Q tile: in QK each contracts its own slice of
 the head dim, and the partial S^T are summed through LDS (`softmax.reduce`,
 `utils.reduce_s_across_shards`: a private slot per wave, a barrier, the
@@ -25,11 +25,11 @@ region, which holds nothing live between the K barrier and the V store.
                                   PV(j, c) over this wave's columns
                                   [barrier before the next chunk overwrites V]
 
-The kernel is `fwd.py`'s at its `k_prefetch_dist=1`, transposed-V point with
-more than one shard or V chunk (the policy's head dims 384 and 512), with the
-same name, launch ABI and call interface. Knobs kept from `fwd.py`: `shards`,
+This body is the forward at K prefetch distance 1, transposed V, with more
+than one shard or V chunk (the policy's head dims 384 and 512), with the kernel
+name, launch ABI and call interface of `fwd.py`. Its knobs: `shards`,
 `block_n`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`, `lpt_tile_order`,
-`flat_work_group_size`, and the A/B arms `d_offset` (a V/O column window),
+`flat_work_group_size`, `d_offset` (a V/O column window),
 `strides_constexpr` (folded strides) and `unsafe_no_kv_clamp`.
 """
 
@@ -138,8 +138,8 @@ class ShardedTraits:
 
 
 def sharded_traits(meta, knobs):
-    """The sharded body's traits for a resolved (meta, knobs) pair, derived as
-    `fwd.py` derives them; asserts the knobs select this body."""
+    """The sharded body's traits for a resolved (meta, knobs) pair; asserts the
+    knobs select this body."""
     hd = meta.block_dmodel
     vo_width = meta.block_dmodel_v
     block_n = knobs.block_n
@@ -222,8 +222,8 @@ def _store_chunk_tiles(fm, accs, scale_v, ap, write, row, col0, klane, elem, per
 
 
 def build_fwd_sharded_module_primary(meta, knobs):
-    """The sharded body built for a resolved (meta, knobs) pair: `fwd.py`'s
-    builder signature, kernel name, launch ABI and call interface."""
+    """The sharded body built for a resolved (meta, knobs) pair, with the kernel
+    name, launch ABI and call interface every forward body shares."""
     tr = sharded_traits(meta, knobs)
     qk, pv = tr.gemms()
     tag = 'fwd_sharded_' + flex_gemm.cache_tag(tr, flex_gemm, softmax, tensor_io, utils)

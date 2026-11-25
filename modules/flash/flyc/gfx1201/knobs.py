@@ -68,7 +68,7 @@ class FmhaKnobs(FlycQKnobs):
     # Every body of the kernel (`fwd.py`, `fwd_narrow.py`, `fwd_sharded.py`)
     # has this name and parameter list; AOT reads the launch arguments from
     # FLYC_SOURCE alone.
-    FLYC_SOURCE = "gfx1201/fwd_main.py"
+    FLYC_SOURCE = "gfx1201/fwd.py"
     FLYC_KERNEL_NAME = "flash_attn_func_aiw_kernel"
     FLYC_GRID_AXIS_ORDER = GRID_AXIS_HEAD_FASTEST
 
@@ -99,7 +99,7 @@ class BwdDqKnobs(FlycQKnobs):
 
     lpt_tile_order: bool | None = None
 
-    FLYC_SOURCE = "gfx1201/dq_main.py"
+    FLYC_SOURCE = "gfx1201/dq.py"
     FLYC_KERNEL_NAME = "bwd_dq_kernel"
     FLYC_GRID_AXIS_ORDER = GRID_AXIS_HEAD_FASTEST
 
@@ -136,6 +136,6 @@ class BwdDkDvKnobs(FlycKVKnobs):
 
     # Both bodies of the kernel (`dkdv.py`, `dkdv_team.py`) have this name and
     # parameter list; AOT reads the launch arguments from FLYC_SOURCE alone.
-    FLYC_SOURCE = "gfx1201/dkdv_narrow.py"
+    FLYC_SOURCE = "gfx1201/dkdv.py"
     FLYC_KERNEL_NAME = "bwd_dkdv_kernel"
     FLYC_GRID_AXIS_ORDER = GRID_AXIS_TILE_FASTEST

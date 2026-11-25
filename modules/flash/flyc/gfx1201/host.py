@@ -4,9 +4,9 @@
 """Host-side launch glue of the gfx1201 kernels on `flex_gemm`: the `_launch`
 callables wrapping each `@flyc.jit` launcher in the kernels' ABI.
 
-The forward's is `fwd.py`'s `_args` / `_launch` / `_compile`, unchanged: the
-kernel ABI and the call interface are what the tests and the AOT path drive.
-Called through the module (`host.make_fwd_launch(...)`). No device code here.
+Every body of a kernel returns the same callable, so the kernel ABI and the call
+interface the tests and the AOT path drive do not depend on the body. Called
+through the module (`host.make_fwd_launch(...)`). No device code here.
 """
 
 import flydsl.compiler as flyc
@@ -44,7 +44,7 @@ def make_fwd_launch(launch,
                     padded_head,
                     sm_scale,
                     strides_constexpr):
-    """`fwd.py`'s call interface for the `@flyc.jit` forward `launch`.
+    """The forward's call interface for the `@flyc.jit` forward `launch`.
 
     The diagonal a numeric `window=` is measured from is VarlenBits bit 18
     (`principal_diagonal_choice`), carried by `varlen["bits"]`; a dense call sets
@@ -149,7 +149,7 @@ def make_fwd_launch(launch,
 
 
 def make_dq_launch(launch, *, causal_type, host_causal_type, bias_type, dropout, padded_head, sm_scale, block_m):
-    """`dq.py`'s call interface for the `@flyc.jit` dQ `launch`.
+    """The dQ kernel's call interface for the `@flyc.jit` dQ `launch`.
 
     The diagonal a numeric `window=` is measured from is VarlenBits bit 18
     (`principal_diagonal_choice`), carried by `varlen["bits"]`; a dense call sets
@@ -258,7 +258,7 @@ def make_dq_launch(launch, *, causal_type, host_causal_type, bias_type, dropout,
 
 
 def make_bwd_dkdv_launch(launch, *, causal_type, host_causal_type, bias_type, dropout, padded_head, sm_scale):
-    """`dkdv.py`'s call interface for the `@flyc.jit` dK/dV `launch`.
+    """The dK/dV kernel's call interface for the `@flyc.jit` dK/dV `launch`.
 
     The diagonal a numeric `window=` is measured from is VarlenBits bit 18
     (`principal_diagonal_choice`), carried by `varlen["bits"]`; `varlen=None`

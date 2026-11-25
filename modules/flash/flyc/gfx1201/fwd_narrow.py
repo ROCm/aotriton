@@ -4,7 +4,7 @@
 """Flash attention forward for gfx1201, FlyDSL: the narrow body (head dims 16
 and 32) on `flex_gemm` and the `softmax` hooks.
 
-The main body's GEMMs (`fwd_main.py`) with the staging a narrow head wants. At
+The main body's GEMMs (`fwd.py`) with the staging a narrow head wants. At
 these widths a wave does 2-4 WMMAs per KV tile against a fixed softmax cost, so
 there is little to hide a load behind: K is staged at distance 0 (loaded and
 stored under one guard, latency exposed), and only V rides the back edge. V is
@@ -22,11 +22,11 @@ cost over more columns.
 Single-buffered: the K store at the top of j+1 needs no trailing barrier, since
 K and V regions are disjoint and iteration j's V barrier orders it.
 
-The kernel is `fwd.py`'s at its `k_prefetch_dist=0`, row-major-V point (the
-policy's head dims 16 and 32), with the same name, launch ABI and call
-interface. Knobs kept from `fwd.py`: `block_m`, `block_n`, `kv_addr_hoist`,
-`sched_strategy` (the stock scheduler non-causal), `fp_mode`, `lpt_tile_order`,
-`flat_work_group_size`, and the A/B arms `d_offset` (a V/O column window),
+This body is the forward at K prefetch distance 0, row-major V (the policy's
+head dims 16 and 32), with the kernel name, launch ABI and call interface of
+`fwd.py`. Its knobs: `block_m`, `block_n`, `kv_addr_hoist`, `sched_strategy`
+(the stock scheduler non-causal), `fp_mode`, `lpt_tile_order`,
+`flat_work_group_size`, `d_offset` (a V/O column window),
 `strides_constexpr` (folded strides) and `unsafe_no_kv_clamp`.
 """
 
@@ -114,8 +114,8 @@ class NarrowTraits:
 
 
 def narrow_traits(meta, knobs):
-    """The narrow body's traits for a resolved (meta, knobs) pair, derived as
-    `fwd.py` derives them; asserts the knobs select this body."""
+    """The narrow body's traits for a resolved (meta, knobs) pair; asserts the
+    knobs select this body."""
     hd = meta.block_dmodel
     vo_width = meta.block_dmodel_v
     block_n = knobs.block_n
@@ -126,8 +126,8 @@ def narrow_traits(meta, knobs):
     assert knobs.k_prefetch_dist == 0 and knobs.v_prefetch_dist == 1 and v_layout == "row", (
         f"the narrow body stages K at distance 0 and V row-major, prefetched: k_prefetch_dist="
         f"{knobs.k_prefetch_dist} v_prefetch_dist={knobs.v_prefetch_dist} v_lds_layout={v_layout}")
-    # Distance 0 never shards (fwd.py forces 1), and row-major V neither shards
-    # nor stages in chunks.
+    # Distance 0 never shards, and row-major V neither shards nor stages in
+    # chunks.
     assert knobs.shards in (None, 1), f"the narrow body does not shard, got shards={knobs.shards}"
     assert knobs.row_subtiles == 1, f"the narrow body runs one row sub-tile per wave, got {knobs.row_subtiles}"
     assert hd % 16 == 0 and 16 <= hd <= 512, f"head dim {hd}"
@@ -176,8 +176,8 @@ def narrow_traits(meta, knobs):
 
 
 def build_fwd_narrow_module_primary(meta, knobs):
-    """The narrow body built for a resolved (meta, knobs) pair: `fwd.py`'s
-    builder signature, kernel name, launch ABI and call interface."""
+    """The narrow body built for a resolved (meta, knobs) pair, with the kernel
+    name, launch ABI and call interface every forward body shares."""
     tr = narrow_traits(meta, knobs)
     qk, vs, pv = tr.gemms()
     tag = 'fwd_narrow_' + flex_gemm.cache_tag(tr, flex_gemm, softmax, tensor_io, utils)

@@ -270,7 +270,7 @@ _BP_MIN_HEAD_DIM = 48
 # the table by oversight. Their gains are real but jagged in N -- head_dim 32
 # causal is 0.92 at N=2048 and 1.33 at N=4096 -- and that is not a threshold to
 # key on: a policy fitted to that curve at one (B, H) would regress on every
-# shape it was not fitted to. `variant="m32"` remains for callers who have
+# shape it was not fitted to. The knob `row_subtiles=2` remains for callers who have
 # measured their own shape. The full table is in `sdpa_lore_gfx1201.md`.
 _ROW_SUBTILES_2_HEAD_DIMS = frozenset({80})
 
@@ -337,47 +337,6 @@ def _kv_addr_hoist(head_dim: int, causal: bool) -> bool:
     if causal and head_dim in _KV_ADDR_HOIST_CAUSAL_EXCLUDED:
         return False
     return head_dim in _KV_ADDR_HOIST_HEAD_DIMS
-
-
-def _row_subtiles(head_dim: int, variant: str) -> int:
-    """Q row sub-tiles per wave: the tuning policy, or 2 where the caller forces it."""
-    if variant == "m32":
-        if head_dim > _ROW_SUBTILES_2_MAX_HEAD_DIM:
-            raise ValueError(
-                f"variant='m32' (row_subtiles=2) requires head_dim <= "
-                f"{_ROW_SUBTILES_2_MAX_HEAD_DIM}, got {head_dim}"
-            )
-        return 2
-    return 2 if head_dim in _ROW_SUBTILES_2_HEAD_DIMS else 1
-
-
-def _use_bp(head_dim: int, use_binding_prefetch: bool, variant: str) -> bool:
-    """Whether K is staged one tile ahead.
-
-    Two row sub-tiles require it, so that case answers here rather than being
-    patched up afterwards. Keeping the coupling in one place matters beyond the
-    knob dict: this result is also an `lru_cache` key for `_get_kernel` and the
-    prefetch distance the caller feeds to `aiw_block_m`, and the three
-    disagreeing is the kind of thing that stays latent until some head_dim makes
-    `block_m` depend on the distance.
-    """
-    if _row_subtiles(head_dim, variant) == 2:
-        return True
-    return use_binding_prefetch or head_dim >= _BP_MIN_HEAD_DIM
-
-
-def _aiw_knobs(head_dim: int, use_bp: bool, variant: str) -> dict:
-    """Map the public options onto aiw's knob space.
-
-    ``use_bp`` is the *resolved* prefetch decision from `_use_bp`, not the
-    caller's raw ``use_binding_prefetch`` flag.
-    """
-    dist = 1 if use_bp else default_prefetch_dist(head_dim)
-    return {
-        "k_prefetch_dist": dist,
-        "v_lds_layout": "transposed" if dist else "row",
-        "row_subtiles": _row_subtiles(head_dim, variant),
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -566,5 +525,5 @@ def body(meta: FmhaInputMetadata, knobs: FmhaKnobs) -> str:
 
 
 def entry_build(meta, knobs: FmhaKnobs):
-    from .fwd_main import build_fwd_module_primary
+    from .fwd import build_fwd_module_primary
     return build_fwd_module_primary(meta, knobs)

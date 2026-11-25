@@ -11,7 +11,7 @@ Three GEMMs per KV tile on 16x16x16 WMMAs, Q and dO resident in VGPRs:
     S^T  = K.Q^T     over the head dim; A = K, row-major in LDS (`RowA`)
     dP^T = V.dO^T    over the head dim; A = V, row-major in LDS (`RowA`)
     dQ^T += K^T.dS^T over the tile; A = K^T, derived from the K tile on read
-                     (`DerivedA`), or the A/B arm `kt_lds_layout='transposed'`:
+                     (`DerivedA`), or the knob arm `kt_lds_layout='transposed'`:
                      a second copy loaded by `global_load_tr_b128` (`TrLoadA`)
 
 S^T's and dP^T's accumulators are dS^T's operand layout, and dQ^T's is the
@@ -25,7 +25,7 @@ forward's O layout: no lane exchange anywhere.
                   dQ += K^T(j).dS(j)
 
 Distance 0 (the policy's): each tile is loaded and stored under one guard. The
-A/B arm `kv_prefetch_dist=1` carries K(j+1), V(j+1) in VGPRs across the back
+knob arm `kv_prefetch_dist=1` carries K(j+1), V(j+1) in VGPRs across the back
 edge instead, issued right after tile j is stored.
 
 One body, not narrow + sharded. Head-dim shards (384 and 512: `shards` waves
@@ -36,10 +36,11 @@ which is a hook slot between the GEMMs and the softmax (`softmax_dq.reduce`).
 The schedule, staging and hooks are the same, so two bodies would be one body
 twice. (gfx942 split its dQ because the wide body's schedule differs.)
 
-The kernel is `dq.py`'s, with the same name, launch ABI and call interface, and
-every knob of `BwdDqKnobs`: `num_waves`, `shards`, `block_n`, `kv_addr_hoist`,
-`sched_strategy`, `fp_mode`, `lpt_tile_order`, `flat_work_group_size`, and the
-A/B arms `kt_lds_layout` and `kv_prefetch_dist`.
+The dQ kernel's only body, hence its entry (`build_dq_module_primary`) and
+`knobs.FLYC_SOURCE`. It takes every knob of `BwdDqKnobs`: `num_waves`,
+`shards`, `block_n`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`,
+`lpt_tile_order`, `flat_work_group_size`, and the two arms the policy does not
+pick, `kt_lds_layout='transposed'` and `kv_prefetch_dist=1`.
 """
 
 import math
@@ -89,8 +90,8 @@ class DqTraits:
     num_waves: int
     shards: int              # waves sharing a Q row sub-tile, a head-dim slice each
     block_size: int
-    kt_transposed: bool      # K^T loaded transposed (A/B arm) or derived from K
-    kv_prefetch_dist: int    # 0, or 1 (A/B arm): K/V(j+1) carried across the back edge
+    kt_transposed: bool      # K^T loaded transposed (knob arm) or derived from K
+    kv_prefetch_dist: int    # 0, or 1 (knob arm): K/V(j+1) carried across the back edge
     kv_addr_hoist: bool
     lpt_tile_order: bool
     fp_mode: str
@@ -158,8 +159,7 @@ class DqTraits:
 
 
 def dq_traits(meta, knobs):
-    """The body's traits for a resolved (meta, knobs) pair, derived as `dq.py`
-    derives them."""
+    """The body's traits for a resolved (meta, knobs) pair."""
     hd = meta.block_dmodel
     shards = knobs.shards
     num_waves = knobs.num_waves
@@ -202,9 +202,9 @@ def dq_traits(meta, knobs):
     return tr
 
 
-def build_dq_main_module_primary(meta, knobs):
-    """The body built for a resolved (meta, knobs) pair: `dq.py`'s builder
-    signature, kernel name, launch ABI and call interface."""
+def build_dq_module_primary(meta, knobs):
+    """The dQ kernel built for a resolved (meta, knobs) pair:
+    `fmha_meta.FmhaInputMetadata` and `tuning_dq.entry_resolve(meta)`."""
     tr = dq_traits(meta, knobs)
     sg, dpg, dqg = tr.gemms()
     red_f32_per_wave, red_aliases_v, red_byte0, _ = tr.reduction()
@@ -388,7 +388,7 @@ def build_dq_main_module_primary(meta, knobs):
         qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
         vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
 
-        # K^T's transposed-load plan (A/B arm): which 16x16 block each wave loads.
+        # K^T's transposed-load plan (knob arm): which 16x16 block each wave loads.
         if const_expr(tr.kt_transposed):
             kt_load_plan = gemm_load_plan(dqg, wave=wave_id, lane=lane, lane16=lane16, klane=klane)
 

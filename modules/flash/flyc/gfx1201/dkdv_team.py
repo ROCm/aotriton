@@ -4,7 +4,7 @@
 """dK/dV backward for gfx1201, FlyDSL: the team body (`split_head_dim`; the
 policy's head dims 192-512) on `flex_gemm` and the `softmax_bwd` hooks.
 
-The narrow body's schedule (`dkdv_narrow.py`), with a team of 2C waves sharing
+The narrow body's schedule (`dkdv.py`), with a team of 2C waves sharing
 16 KV rows so each wave holds a quarter of the operands and accumulators the
 narrow body would:
 
@@ -28,15 +28,17 @@ narrow body would:
 
 Split and wide are one body: their schedule, roles, hooks and stores are the
 same, and they differ only in the exchange read (C = 1 or C > 1) and in a
-shard's first k-step, a few lines each. The kernel is `dkdv.py`'s at
-`split_head_dim` on, with the same name, launch ABI and call interface. Knobs:
+shard's first k-step, a few lines each. This body is the kernel with
+`split_head_dim` on, with the kernel name, launch ABI and call interface of
+`dkdv.py`. Knobs:
 `contraction_shards`, `transposed_source` (the policy pairs C = 2 with
 "derived" at 320 and above, C = 1 with "tile" below; either combination
 builds), and the narrow body's.
 
 With more than one Q sub-tile per block (block_m 32: the policy never picks it
 here) a barrier orders a partner's read of a slot before the next sub-tile's
-write to it, which `dkdv.py` lacks: see `exchange`.
+write to it, which the hand-written kernel this body replaced lacked: see
+`exchange`.
 """
 
 import math
@@ -155,8 +157,8 @@ class DkdvTeamTraits:
 
 
 def dkdv_team_traits(meta, knobs):
-    """The team body's traits for a resolved (meta, knobs) pair, as `dkdv.py`
-    derives them; asserts the knobs select this body."""
+    """The team body's traits for a resolved (meta, knobs) pair; asserts the
+    knobs select this body."""
     hd = meta.block_dmodel
     c = knobs.contraction_shards
     assert knobs.split_head_dim, "split_head_dim off: the narrow body"
@@ -195,8 +197,8 @@ def _pick(cond, a, b):
 
 
 def build_dkdv_team_module_primary(meta, knobs):
-    """The team body built for a resolved (meta, knobs) pair: `dkdv.py`'s
-    builder signature, kernel name, launch ABI and call interface."""
+    """The team body built for a resolved (meta, knobs) pair, with the kernel
+    name, launch ABI and call interface both dK/dV bodies share."""
     tr = dkdv_team_traits(meta, knobs)
     role_gemm, do_gemm, dv_gemm, dk_gemm = tr.gemms()
     tag = 'dkdv_team_' + flex_gemm.cache_tag(tr, flex_gemm, softmax_bwd, tensor_io, utils)
@@ -490,8 +492,8 @@ def build_dkdv_team_module_primary(meta, knobs):
             `softmax_bwd.p_ds` operands."""
             if const_expr(qt > 0):
                 # The previous sub-tile's reads of these slots must be done
-                # before they are rewritten. `dkdv.py` has no barrier here, a
-                # race at block_m 32 (two sub-tiles), which the policy never
+                # before they are rewritten. Without this barrier (the old kernel)
+                # it races at block_m 32 (two sub-tiles), which the policy never
                 # picks for a team; at one sub-tile per block the block's
                 # trailing barrier orders it.
                 gpu.barrier()

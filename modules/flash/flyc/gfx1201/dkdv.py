@@ -26,11 +26,15 @@ and along q, hence two LDS orientations: the transposed tile loaded by
         per Q sub-tile: S, dP; P, dS (`softmax_bwd`); dV; dK
         barrier
 
-Distance 0, one buffer, every iteration masked: the loop has one body. The
-kernel is `dkdv.py`'s at `split_head_dim` off, with the same name, launch ABI
-and call interface. Knobs: `block_m` (16 or 32: Q sub-tiles per block),
-`num_waves`, `transposed_source`, `addr_hoist`, `sched_strategy`, `fp_mode`,
-`lpt_tile_order`.
+Distance 0, one buffer, every iteration masked: the loop has one body. This
+body is the kernel with `split_head_dim` off. Knobs: `block_m` (16 or 32: Q
+sub-tiles per block), `num_waves`, `transposed_source`, `addr_hoist`,
+`sched_strategy`, `fp_mode`, `lpt_tile_order`.
+
+This file is also the dK/dV kernel's entry: `build_dkdv_module_primary` builds
+the body `tuning_dkdv.body` selects, this one or `dkdv_team.py` (under
+`split_head_dim`). Both bodies' kernels have this file's name and parameter
+list, which is where AOT reads the launch arguments (`knobs.FLYC_SOURCE`).
 """
 
 import math
@@ -138,8 +142,8 @@ def _transposed(tr, *, rows, cols, lds_base):
 
 
 def dkdv_narrow_traits(meta, knobs):
-    """The narrow body's traits for a resolved (meta, knobs) pair, as `dkdv.py`
-    derives them; asserts the knobs select this body."""
+    """The narrow body's traits for a resolved (meta, knobs) pair; asserts the
+    knobs select this body."""
     hd = meta.block_dmodel
     hdv = meta.block_dmodel_v
     assert not knobs.split_head_dim, "split_head_dim: the team body, not the narrow one"
@@ -169,8 +173,8 @@ def dkdv_narrow_traits(meta, knobs):
 
 
 def build_dkdv_narrow_module_primary(meta, knobs):
-    """The narrow body built for a resolved (meta, knobs) pair: `dkdv.py`'s
-    builder signature, kernel name, launch ABI and call interface."""
+    """The narrow body built for a resolved (meta, knobs) pair, with the kernel
+    name, launch ABI and call interface both dK/dV bodies share."""
     tr = dkdv_narrow_traits(meta, knobs)
     s_gemm, dp_gemm, dv_gemm, dk_gemm = tr.gemms()
     tag = 'dkdv_narrow_' + flex_gemm.cache_tag(tr, flex_gemm, softmax_bwd, tensor_io, utils)

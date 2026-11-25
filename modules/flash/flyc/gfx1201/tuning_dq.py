@@ -406,5 +406,5 @@ def entry_plan(meta, *, overrides=None):
 
 
 def entry_build(meta, knobs: BwdDqKnobs):
-    from .dq_main import build_dq_main_module_primary
-    return build_dq_main_module_primary(meta, knobs)
+    from .dq import build_dq_module_primary
+    return build_dq_module_primary(meta, knobs)
