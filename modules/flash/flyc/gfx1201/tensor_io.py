@@ -93,3 +93,26 @@ def _lse_row(fm, lse_ptr, m, l, row, addressing):  # noqa: E741
     lse = fx.Float32(lse) if bitcast_i32(fx.Float32(l)) != fx.Int32(0) else fx.Float32(float('inf'))
     off = addressing(row)
     pointer_store(lse, buffer_ops.get_element_ptr(utils.pointer_to_llvm_ptr(lse_ptr), fx.Int64(off), elem_type=f32))
+
+
+@flyc.jit
+def store_kv_grads(fm, dk, dv, ok, sm_scale, dk_out, dv_out, row, *, dk_tile0, dv_tile0, klane, elem):
+    """dK^T and dV^T accumulators of one KV row, if `ok`: dK times `sm_scale`
+    (dS was taken against the unscaled score), dV as is. Accumulator o of a
+    team member covers columns 16 (tile0 + o) + 8 klane + [0, 8), `tile0` an
+    Int32; one v8 store each through `(aperture, write)` = `dk_out` / `dv_out`,
+    a tile past the head dim skipped (`utils.write_v8`)."""
+    if ok:
+        _store_kv_grads(fm, dk, dv, sm_scale, dk_out, dv_out, row, dk_tile0, dv_tile0, klane, elem)
+
+
+def _store_kv_grads(fm, dk, dv, sm_scale, dk_out, dv_out, row, dk_tile0, dv_tile0, klane, elem):
+    scale_v = Vec.from_elements([fx.Float32(sm_scale)], fx.Float32).broadcast_to(8).ir_value()
+    for o in range_constexpr(len(dk)):
+        v16 = Vec(fm.mul(dk[o], scale_v)).to(elem).ir_value()
+        col = fx.Index((fx.Int32(o) + dk_tile0) * fx.Int32(16)) + klane * 8
+        utils.write_v8(dk_out[0], dk_out[1], row, col, v16)
+    for o in range_constexpr(len(dv)):
+        v16 = Vec(dv[o]).to(elem).ir_value()
+        col = fx.Index((fx.Int32(o) + dv_tile0) * fx.Int32(16)) + klane * 8
+        utils.write_v8(dv_out[0], dv_out[1], row, col, v16)

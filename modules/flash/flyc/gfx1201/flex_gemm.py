@@ -573,3 +573,92 @@ def first_tile(load, live, init):
     for _, _args in range(fx.Index(0), live, 1, init=init):
         out = yield load()
     return _as_list(out)
+
+
+# ---------------------------------------------------------------- dK/dV phases
+#
+# The dK/dV bodies hold a KV tile and stream Q blocks past it, and walk each Q
+# block one 16-row sub-tile at a time: S and dP of one sub-tile (one output
+# tile of a `RowA` GEMM at a row origin), then its dV and dK (one k-step of a
+# tb GEMM). Under a team the wave's operands depend on its run-time role and
+# shard: an LDS offset to the role's A tile, a first k-step, a first output
+# tile. Run-time values, so arguments, never traits.
+
+
+def resident_row(t, ap, fetch, ok, safe, *, klane, kstep0=None):
+    """B packs of one resident row for a `RowA` GEMM, one v8 per k-step: (`ok`,
+    `safe`) from `ap.rows.gate` (taken once per row, before any column),
+    columns past the head dim zeroed. `kstep0`: the first k-step, an Int32
+    (a contraction shard's), or None for 0, which keeps the columns constant."""
+    packs = []
+    for ks in range_constexpr(t.k_steps):
+        if kstep0 is None:
+            col = fx.Index(ks * MMA) + klane * LANE_K
+        else:
+            col = fx.Index((kstep0 + fx.Int32(ks)) * fx.Int32(MMA)) + klane * LANE_K
+        packs.append(ap.read_v8(fetch, safe, col, ok))
+    return packs
+
+
+def gemm_ab_tile(t, plan, cols, lds, b_packs, acc=None, *, row0, klane, kstep0=None, lds_off=None):
+    """One 16-row output tile of a `RowA` GEMM: acc += A[row0 + lane16][k] . B
+    over `t.k_steps`, k-step outer; `acc` None starts from zero. `kstep0`: see
+    `resident_row`. `lds_off`: a run-time element offset to another tile of
+    the same placement (a role's A tile), added to every read's index."""
+    lane16, _ = plan
+    ap = aperture(t, cols)
+    v4 = Vec.make_type(4, ap.cols.elem_dtype)
+    acc = fx.as_ir_value(Vec.filled(8, 0.0, fx.Float32)) if acc is None else acc
+    for ks in range_constexpr(t.k_steps):
+        row = fx.Index(row0) + lane16
+        if kstep0 is None:
+            col = fx.Index(ks * MMA) + klane * LANE_K
+        else:
+            col = fx.Index((kstep0 + fx.Int32(ks)) * fx.Int32(MMA)) + klane * LANE_K
+        idx = ap.lds_index(row, col)
+        if lds_off is not None:
+            idx = idx + lds_off
+        acc = utils.wmma_acc(utils.lds_load_v8(lds, idx, v4), b_packs[ks], acc)
+    return acc
+
+
+def gemm_tb_step(t, plan, cols, lds, b_pack, accs, *, tile0, k0, klane):
+    """One k-step of a `TrLoadA` / `DerivedA` GEMM: acc[o] += A^T[d][k0 + k] . B
+    for each output tile o, d = 16 (tile0 + o) + lane16. `tile0`: the wave's
+    first output tile, an Int32 (a team member's slice of the head dim); `k0`:
+    the k-step's first A^T column (the Q sub-tile's row), a Python int."""
+    lane16, _ = plan
+    a = t.a
+    ap = aperture(t, cols)
+    q0 = fx.Index(k0) + klane * LANE_K
+    out = list(accs)
+    for o in range_constexpr(t.out_tiles):
+        d = fx.Index((fx.Int32(o) + tile0) * fx.Int32(MMA)) + lane16
+        if isinstance(a, TrLoadA):
+            a_op = ap.from_lds(lds, d, q0)
+        else:
+            elems = [fx.ptr_load(lds + fx.Int32(ap.lds_index(q0 + fx.Index(j), d))) for j in range_constexpr(LANE_K)]
+            a_op = Vec.from_elements(elems, elem_type(t.dtype)).ir_value()
+        out[o] = utils.wmma_acc(a_op, b_pack, out[o])
+    return out
+
+
+def _block_step(ctx, iteration, it, carried, per_group):
+    ctx.restore(carried)
+    it_i32 = fx.Int32(it)
+    group = it_i32 // per_group
+    iteration(group, it_i32 - group * per_group)
+    return ctx.carry()
+
+
+@flyc.jit
+def run_q_blocks(ctx, iteration, total, per_group):
+    """The dK/dV loop: `total` iterations over Q blocks with the query heads of
+    a GQA group folded into the index (`it -> (it // per_group, it %
+    per_group)`, Int32s, handed to `iteration(group, block)`), every one
+    masked: one emitted body. Carries `ctx.carried`; returns the values."""
+    init = ctx.carry()
+    res = init
+    for it, carried in range(fx.Index(0), fx.Index(total), 1, init=init):
+        res = yield _block_step(ctx, iteration, it, carried, per_group)
+    return _as_list(res)

@@ -255,3 +255,100 @@ def make_dq_launch(launch, *, causal_type, host_causal_type, bias_type, dropout,
     _launch.varlen_seqused_k = fmha.varlen_seqused_k
     _launch.block_m = block_m
     return _launch
+
+
+def make_bwd_dkdv_launch(launch, *, causal_type, host_causal_type, bias_type, dropout, padded_head, sm_scale):
+    """`dkdv.py`'s call interface for the `@flyc.jit` dK/dV `launch`.
+
+    The diagonal a numeric `window=` is measured from is VarlenBits bit 18
+    (`principal_diagonal_choice`), carried by `varlen["bits"]`; `varlen=None`
+    is word 0 (top-left)."""
+    compiled = fmha.new_compiled_cache()
+    launch.compile_hints = dict(fmha.COMPILE_HINTS)
+
+    def _args(Q,
+              K,
+              V,
+              DO,
+              DK,
+              DV,
+              L,
+              Delta,
+              batch_size,
+              seqlen_q,
+              seqlen_k=None,
+              num_seqlens=0,
+              scale=None,
+              stream=None,
+              window=None,
+              varlen=None,
+              dropout_p=None,
+              philox_seed=0,
+              philox_offset1=None,
+              philox_offset2=0,
+              bias=None):
+        """Every kernel argument but the stream, in launch order."""
+        seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
+        ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("DO", DO), ("DK", DK), ("DV", DV)],
+                                           q_heads=("DO",),
+                                           k_heads=("DK", "DV"))
+        lp = fmha.row_tensor_arg(L, "logsumexp", meta[0], seqlen_q, varlen)
+        dp = fmha.row_tensor_arg(Delta, "delta", meta[0], seqlen_q, varlen)
+        wl, wr = fmha.window_args(causal_type, host_causal_type, window, seqlen_q, seqlen_k)
+        vb, sq0, sq1, sk0, sk1, mq, mk = fmha.varlen_args(False, varlen, seqlen_q, seqlen_k, Q, batch_size, num_seqlens)
+        # `hold` keeps a materialised philox scalar alive across the launch.
+        ps, po1, po2, ip, dsc, hold = fmha.dropout_args(dropout,
+                                                        dropout_p,
+                                                        philox_seed,
+                                                        philox_offset1,
+                                                        philox_offset2,
+                                                        Q.device,
+                                                        stream)
+        # No dB here (the dQ kernel's): the DB slot is discarded.
+        bp, _, bs, _ = fmha.bias_args(bias_type, False, bias, None, Q)
+        # Q, K, V, B, DO, DK, DV, LSE, Delta.
+        return ((*ptrs[:3],
+                 bp,
+                 *ptrs[3:],
+                 lp,
+                 dp,
+                 sq0,
+                 sq1,
+                 sk0,
+                 sk1,
+                 vb,
+                 batch_size,
+                 num_seqlens,
+                 mq,
+                 mk,
+                 wl,
+                 wr,
+                 ps,
+                 po1,
+                 po2,
+                 ip,
+                 dsc,
+                 *meta,
+                 fmha.resolve_scale(Q, scale, padded_head, sm_scale),
+                 *st,
+                 *bs),
+                hold,
+                stream)
+
+    def _launch(*args, **kwargs):
+        """Dispatch one dK/dV pass. Signature is `_args`'s, which binds it."""
+        packed, _hold, stream = _args(*args, **kwargs)
+        fmha.run_compiled(compiled, launch, *packed, stream if stream is not None else fx.Stream(None))
+
+    def _compile(*args, **kwargs):
+        """AOT-compile the same call `_launch` would dispatch."""
+        packed, _hold, stream = _args(*args, **kwargs)
+        return flyc.compile(launch, *packed, fx.Stream(stream))
+
+    _launch.compile = _compile
+    _launch.varlen_bits = fmha.varlen_bits
+    _launch.varlen_dense = fmha.varlen_dense
+    _launch.varlen_compact = fmha.varlen_compact
+    _launch.varlen_padded = fmha.varlen_padded
+    _launch.varlen_strided = fmha.varlen_strided
+    return _launch
