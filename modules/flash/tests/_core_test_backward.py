@@ -923,3 +923,62 @@ def core_test_large_bf16_nan_values(hdim):
 
     print(tri_out)
     assert not torch.isnan(tri_out).any(), "Output should not contain NaNs!"
+
+def core_test_head_dim_slices(D_HEAD, dtype):
+    """Every head-dim slice of a row sees the same softmax, and dB is deterministic.
+
+    A wide head is split over waves that each contract a slice of the head dim
+    and then add their partial S (and dP) up; if they add in different orders,
+    one row's waves hold S values a last bit apart. A reference tolerance
+    cannot see that, so this checks invariants that hold bitwise:
+
+    - V with all columns equal: every column of a row of O is the row's P
+      against one vector, so columns 32 apart are equal;
+    - K with all columns equal: the same for dQ = dS.K;
+    - the same forward and backward three times: O, dQ, dK, dV and dB bitwise
+      identical. dB = dS is stored once per element only if one wave owns it;
+      waves that store the same element with different bits make it depend on
+      which store lands last.
+    """
+    BATCH, N_HEADS, seqlen_q, seqlen_k = 2, 4, 1000, 517
+    g = torch.Generator(device='cuda').manual_seed(D_HEAD)
+
+    def equal_columns(seqlen):
+        col = torch.randn((BATCH, N_HEADS, seqlen, 1), generator=g, device='cuda', dtype=dtype)
+        return col.expand(BATCH, N_HEADS, seqlen, D_HEAD).contiguous()
+
+    q = torch.randn((BATCH, N_HEADS, seqlen_q, D_HEAD), generator=g, device='cuda', dtype=dtype)
+    k = equal_columns(seqlen_k)
+    v = equal_columns(seqlen_k)
+    b = torch.randn((BATCH, N_HEADS, seqlen_q, seqlen_k), generator=g, device='cuda', dtype=dtype)
+    dout = torch.randn((BATCH, N_HEADS, seqlen_q, D_HEAD), generator=g, device='cuda', dtype=dtype)
+    sm_scale = 1.0 / math.sqrt(D_HEAD)
+    ext = AttentionExtraArgs(return_encoded_softmax=False,
+                             autotune=False,
+                             return_autotune=False)
+
+    # Columns 32 apart, not all against column 0: a matrix core need not round
+    # one sum identically in every row of its output tile (gfx1201's f16 WMMA
+    # rows 0-7 and 8-15 differ by an ulp on rare rows), but columns a multiple
+    # of the widest tile (the 32x32 MFMA) apart take the same hardware path.
+    def ragged_rows(t):
+        tiles = t.unflatten(-1, (t.shape[-1] // 32, 32))
+        return int((tiles != tiles[..., :1, :]).flatten(-2).any(dim=-1).sum())
+
+    runs = []
+    for _ in range(3):
+        leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v, b)]
+        out, _, _ = attention(*leaves, False, sm_scale, 0.0, ext)
+        grads = torch.autograd.grad(out, leaves, dout)
+        runs.append((out.detach(),) + tuple(grads))
+    names = ('O', 'dQ', 'dK', 'dV', 'dB')
+    for name, t in zip(names, runs[0]):
+        assert bool(torch.isfinite(t).all()), f'{name} has non-finite elements'
+    assert ragged_rows(runs[0][0]) == 0, \
+        f'{ragged_rows(runs[0][0])} rows of O differ along the head dim although V\'s columns are equal'
+    assert ragged_rows(runs[0][1]) == 0, \
+        f'{ragged_rows(runs[0][1])} rows of dQ differ along the head dim although K\'s columns are equal'
+    for i, run in enumerate(runs[1:], start=1):
+        for name, a, c in zip(names, runs[0], run):
+            ndiff = int((a.view(torch.int16) != c.view(torch.int16)).sum())
+            assert ndiff == 0, f'run {i}: {ndiff} elements of {name} differ from run 0'
