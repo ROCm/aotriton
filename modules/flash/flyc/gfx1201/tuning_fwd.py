@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 FlyDSL Project Contributors
 
-"""Tuning policy for the gfx1201 attention kernel: which knobs, for which shape.
+"""Tuning policy for the gfx1201 attention forward: which knobs, for which
+shape, and which body builds them.
 
-Split out of `fwd.py` so that the kernel file is about
-correctness and this one is about speed. They change for different reasons and
-on different evidence -- a number here moves when a sweep says so, and nothing
-here can make the kernel *wrong*, only slow.
+Apart from the kernel files so that those are about correctness and this one
+is about speed. They change for different reasons and on different evidence --
+a number here moves when a sweep says so, and nothing here can make the kernel
+*wrong*, only slow. It imports nothing from flydsl: the code generator calls
+it, and the bodies import its geometry helpers (`q_tiles_per_block`,
+`vo_chunks`, `resolve_shards`), which take values -- the V/O width, `block_n`
+-- that a body derives on the way.
 
-**Why a third module rather than folding this into the interface**, which is
-where `sdpa-readability.md` asked for it: the kernel needs these values too. It
-resolves `k_prefetch_dist=None` and friends into defaults, and the geometry
-helpers below are called with values -- `VO_WIDTH`, `BLOCK_N` -- that only
-exist part-way through the builder. Moving the policy into the interface, which
-already imports the kernel, would be either a circular import or a second copy
-of that derivation. A module importing neither is importable by both.
+`body` maps resolved knobs onto the three forward bodies (`fwd.py`,
+`fwd_narrow.py`, `fwd_sharded.py`), and `entry_resolve` / `entry_plan` /
+`entry_build` are the unified entry's arch row (`flyc/tuning_fwd.py`).
 
 Two kinds of thing live here, and the distinction is worth keeping when
 deciding whether a change needs a benchmark or a correctness argument:

@@ -322,7 +322,7 @@ def build_fwd_main_module_primary(meta, knobs):
         seq_last = fx.Index(_slast_i32)
 
         # Strides: run-time BHSD triples (one binary serves every layout), or
-        # folded for the A/B arm (dense, seqlen_q == seqlen_k only).
+        # folded for the strides_constexpr arm (dense, Sq == Sk only).
         if const_expr(tr.strides_constexpr):
             _stq = (fx.Index(max_seqlen_q) * tr.stride_token, fx.Index(max_seqlen_q) * tr.head_dim, tr.head_dim)
             _stk = (fx.Index(max_seqlen_k) * tr.stride_token, fx.Index(max_seqlen_k) * tr.head_dim, tr.head_dim)

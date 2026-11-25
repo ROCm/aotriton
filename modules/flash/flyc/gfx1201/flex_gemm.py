@@ -17,7 +17,7 @@ differs between the GEMMs is A's source, which the traits name:
 - `TrLoadA`: A^T in LDS, [cols][rows + 4], filled by `global_load_tr_b128`,
   whose 8x8 transposes give each wave-load one 16x16 block already in operand
   order; the blocks are spread over the waves, the tail guarded at the store.
-  Forward PV (V^T); dK/dV dV, dK (dO^T, Q^T tiles); dQ's K^T A/B arm.
+  Forward PV (V^T); dK/dV dV, dK (dO^T, Q^T tiles); dQ's K^T (knob arm).
 - `DerivedA`: A^T read out of a `RowA` tile, 8 strided 16-bit reads per
   operand, no LDS of its own (no `ds_load_tr16` on gfx1201). The narrow
   forward's row-major V; dQ's K^T; dK/dV's derived transposes.

@@ -22,7 +22,8 @@ dropped and scaled by 1/(1-p); dS = P (dP' - Delta) takes the undropped P and
 dP' = dP dropped and scaled (AOTriton's "CAVEAT: do NOT update p").
 
 Hooks with run-time ternaries are `@flyc.jit` (inlined while the kernel
-traces), so each ternary stays the `scf.if` the hand-written kernel emitted.
+traces), so each ternary stays an `scf.if`, as in the hand-written kernel
+this replaced.
 They read the kernel's run-time values from `ctx`; method calls inside a
 ternary go through the free functions below, so no local becomes branch state.
 """

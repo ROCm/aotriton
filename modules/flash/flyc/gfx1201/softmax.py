@@ -24,8 +24,8 @@ correction and exact zeros for P. l sums P before dropout; 1/(1-p) joins 1/l at
 the store.
 
 Hooks with run-time ternaries are `@flyc.jit` (inlined while the kernel traces),
-so a ternary stays the `scf.if` the hand-written kernel emitted. They read the
-kernel's run-time values from `ctx`.
+so a ternary stays an `scf.if`, as in the hand-written kernel this replaced.
+They read the kernel's run-time values from `ctx`.
 """
 
 import math
@@ -55,9 +55,9 @@ def reduce(ctx, s_accs):
     return [fn(accs) for accs in s_accs]
 
 
-def peer(x, mask):
-    """`x` of lane ^ `mask`: another part of the row."""
-    return gpu.shuffle_xor(fx.Float32(x), fx.Int32(mask), fx.Int32(flex_gemm.WAVE))
+def peer(x, lane_xor):
+    """`x` of lane ^ `lane_xor`: another part of the row."""
+    return gpu.shuffle_xor(fx.Float32(x), fx.Int32(lane_xor), fx.Int32(flex_gemm.WAVE))
 
 
 @flyc.jit
@@ -73,7 +73,7 @@ def scores(ctx, s_accs, kv_start, masked, qt):
     if const_expr(ctx.traits.bias):
         s = _bias(ctx, s, kv_start, masked, qt)
     if const_expr(masked):
-        s = _mask(ctx, s, kv_start, qt)
+        s = mask(ctx, s, kv_start, qt)
     return s
 
 
@@ -116,7 +116,7 @@ def _bias(ctx, s, kv_start, masked, qt):
 
 
 @flyc.jit
-def _mask(ctx, s, kv_start, qt):
+def mask(ctx, s, kv_start, qt):
     """KV tail and band, fused into one select per value: dead if past seqlen_k,
     or (banded) outside [row - window_left, row + window_right]. After the scale:
     the build keeps nnan but not ninf, so -inf survives arithmetic."""
@@ -142,8 +142,8 @@ def head(ctx, s, m_old):
     local = s[0]
     for r in range_constexpr(len(s) - 1):
         local = fm.max(local, s[r + 1])
-    for mask in EXCHANGE:
-        local = fm.max(local, peer(local, mask))
+    for lane_xor in EXCHANGE:
+        local = fm.max(local, peer(local, lane_xor))
     m_new = fm.max(m_old, local)
     corr = rocdl.exp2(ir.F32Type.get(), fx.as_ir_value(fm.sub(m_old, m_new)))
     return m_new, corr
@@ -159,8 +159,8 @@ def tail(ctx, s, m_new, corr, l_old):
         e = rocdl.exp2(ir.F32Type.get(), fx.as_ir_value(fm.add(s[r], neg_m)))
         p.append(e)
         local = fm.add(local, e)
-    for mask in EXCHANGE:
-        local = fm.add(local, peer(local, mask))
+    for lane_xor in EXCHANGE:
+        local = fm.add(local, peer(local, lane_xor))
     l_new = fm.add(fm.mul(corr, l_old), local)
     return p, l_new
 

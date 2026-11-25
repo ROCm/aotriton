@@ -3,8 +3,8 @@
 
 """Tuning policy for the gfx1201 backward-dQ kernel: which knobs, for which shape.
 
-Split out of ``dq.py`` the way
-``tuning_fwd.py`` is split out of the forward kernel, and for the same
+Apart from the kernel (``dq.py``, one body for every head dim) the
+way ``tuning_fwd.py`` is apart from the forward bodies, and for the same
 reason: the kernel file is about correctness and this one is about speed. They
 change on different evidence -- a number here moves when a sweep says so, and
 nothing here can make a build *wrong*, only slow.

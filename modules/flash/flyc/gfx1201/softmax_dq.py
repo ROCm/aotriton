@@ -17,8 +17,8 @@ undropped probability its LSE came from), `ds`, `store_db` (bias builds),
 `packs` (dS as the dQ GEMM's B operand).
 
 Hooks with run-time ternaries or guards are `@flyc.jit` (inlined while the
-kernel traces), so a ternary stays the `scf.if` the hand-written kernel emitted.
-They read the kernel's run-time values from `ctx`.
+kernel traces), so a ternary stays an `scf.if`, as in the hand-written kernel
+this replaced. They read the kernel's run-time values from `ctx`.
 """
 
 import math
@@ -69,7 +69,7 @@ def scores(ctx, s, kv_start, masked):
     if const_expr(ctx.traits.bias):
         s = _bias(ctx, s, kv_start, masked)
     if const_expr(masked):
-        s = softmax._mask(ctx, s, kv_start, 0)
+        s = softmax.mask(ctx, s, kv_start, 0)
     return s
 
 

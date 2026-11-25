@@ -148,7 +148,15 @@ def make_fwd_launch(launch,
     return _launch
 
 
-def make_dq_launch(launch, *, causal_type, host_causal_type, bias_type, dropout, padded_head, sm_scale, block_m):
+def make_dq_launch(launch,
+                   *,
+                   causal_type,
+                   host_causal_type,
+                   bias_type,
+                   dropout,
+                   padded_head,
+                   sm_scale,
+                   block_m):
     """The dQ kernel's call interface for the `@flyc.jit` dQ `launch`.
 
     The diagonal a numeric `window=` is measured from is VarlenBits bit 18
@@ -257,7 +265,14 @@ def make_dq_launch(launch, *, causal_type, host_causal_type, bias_type, dropout,
     return _launch
 
 
-def make_bwd_dkdv_launch(launch, *, causal_type, host_causal_type, bias_type, dropout, padded_head, sm_scale):
+def make_bwd_dkdv_launch(launch,
+                         *,
+                         causal_type,
+                         host_causal_type,
+                         bias_type,
+                         dropout,
+                         padded_head,
+                         sm_scale):
     """The dK/dV kernel's call interface for the `@flyc.jit` dK/dV `launch`.
 
     The diagonal a numeric `window=` is measured from is VarlenBits bit 18
