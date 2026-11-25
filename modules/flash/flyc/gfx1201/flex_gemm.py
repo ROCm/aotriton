@@ -214,14 +214,25 @@ def n_load(t):
 
 # ---------------------------------------------------------------- B resident
 
-def resident_packs(t, ap, fetch, rows, rows_in_tile, *, col0, klane):
+def resident_packs(t, ap, fetch, rows, rows_in_tile, *, col0, klane, gates=None):
     """B packs from global for a `RowA` GEMM: per B block b (row `rows[b]`, at
     `rows_in_tile[b]` of the tile `fetch` reads), one v8 per k-step, columns
     past the head dim zeroed, a row past the end zeroed. Returns (packs[b][ks],
-    in-bounds flag per block). `ap` bounds the rows (`ap.rows`) and columns."""
+    in-bounds flag per block). `ap` bounds the rows (`ap.rows`) and columns.
+    `gates`: per block, an `ap.rows.gate` result the caller already holds (two
+    tensors on one row, or the gate needed earlier); None gates here."""
     in_bounds = []
     packs = []
     for b in range_constexpr(t.b_tiles):
+        if const_expr(gates is not None):
+            ok, safe = gates[b]
+            row = []
+            for ks in range_constexpr(t.k_steps):
+                col = col0 + fx.Index(ks * MMA) + klane * LANE_K
+                row.append(ap.read_v8(fetch, safe, col, ok))
+            in_bounds.append(ok)
+            packs.append(row)
+            continue
         # Index-typed row, once per row: an i32 copy gated here would start a
         # live range early (6% at the widest causal build).
         ok, safe = ap.rows.gate(rows[b], rows_in_tile[b])
@@ -372,6 +383,19 @@ def gemm_stream(t, plan, cols, lds, b_packs, accs=None, *, col0=0):
                     accs[b][o] = utils.wmma_acc(cur[g], b_packs[b][2 * g + h], accs[b][o])
             if const_expr(nxt is not None):
                 cur = nxt
+    return accs
+
+
+def gemm_stream_plain(t, plan, cols, lds, b_packs, accs=None, *, col0=0):
+    """`gemm_stream` of a `TrLoadA` / `DerivedA` GEMM in plain order: output tile
+    outer, k-step inner, each A read right before its WMMAs, no software
+    pipelining (dQ's dQ GEMM). Returns accs[b][o]."""
+    accs = _zero_accs(t) if accs is None else [list(a) for a in accs]
+    for o in range_constexpr(t.out_tiles):
+        for ks in range_constexpr(t.k_steps):
+            a = gemm_read_at(t, plan, cols, lds, o, ks, col0)
+            for b in range_constexpr(t.b_tiles):
+                accs[b][o] = utils.wmma_acc(a, b_packs[b][ks], accs[b][o])
     return accs
 
 
@@ -526,7 +550,7 @@ def run_tiles(ctx, iteration, rg, block_n):
             return rg.left_col0 + i * bn if i < rg.n_left else rg.right_col0 + (i - rg.n_left) * bn
 
         res1 = res0
-        for mi, carried in range(fx.Index(0), rg.n_masked, 1, init=res0):
+        for mi, carried in range(fx.Index(0), rg.n_masked, 1, init=_as_list(res0)):
             res1 = yield _step(ctx,
                                iteration,
                                fx.Index(masked_col(mi)),
@@ -538,7 +562,7 @@ def run_tiles(ctx, iteration, rg, block_n):
     for kv_start, carried in range(fx.Index(0), rg.full_end, block_n, init=init):
         res0 = yield _step(ctx, iteration, kv_start, carried, False, None)
     res1 = res0
-    for kv_start, carried in range(rg.full_end, rg.upper, block_n, init=res0):
+    for kv_start, carried in range(rg.full_end, rg.upper, block_n, init=_as_list(res0)):
         res1 = yield _step(ctx, iteration, kv_start, carried, True, None)
     return _as_list(res1)
 

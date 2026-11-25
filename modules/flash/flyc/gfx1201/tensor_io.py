@@ -48,6 +48,11 @@ def load_elem(ptr, index, elem):
     return pointer_load(elem.ir_type, buffer_ops.get_element_ptr(ptr, fx.Int64(index), elem_type=elem.ir_type))
 
 
+def store_elem(ptr, index, val, elem):
+    """One element at `ptr + index`."""
+    pointer_store(val, buffer_ops.get_element_ptr(ptr, fx.Int64(index), elem_type=elem.ir_type))
+
+
 @flyc.jit
 def store_acc(fm, accs, scale_v, ok, ap, write, row, *, col0, klane, elem, d_offset=0):
     """Accumulators `accs` (output tiles of 16 columns: a lane holds columns

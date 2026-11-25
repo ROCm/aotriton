@@ -146,3 +146,112 @@ def make_fwd_launch(launch,
     _launch.varlen_strided = fmha.varlen_strided
     _launch.varlen_seqused_k = fmha.varlen_seqused_k
     return _launch
+
+
+def make_dq_launch(launch, *, causal_type, host_causal_type, bias_type, dropout, padded_head, sm_scale, block_m):
+    """`dq.py`'s call interface for the `@flyc.jit` dQ `launch`.
+
+    The diagonal a numeric `window=` is measured from is VarlenBits bit 18
+    (`principal_diagonal_choice`), carried by `varlen["bits"]`; a dense call sets
+    it with `varlen=fmha.varlen_dense(principal_diagonal=...)`. A forward and its
+    backward must agree on it. The dB strides say whether the caller wants dB:
+    all zero over a null `dbias` is no dB."""
+    compiled = fmha.new_compiled_cache()
+    launch.compile_hints = dict(fmha.COMPILE_HINTS)
+
+    def _args(Q,
+              K,
+              V,
+              DO,
+              DQ,
+              lse,
+              delta,
+              batch_size,
+              seqlen_q,
+              seqlen_k=None,
+              num_seqlens=0,
+              scale=None,
+              stream=None,
+              window=None,
+              varlen=None,
+              dropout_p=None,
+              philox_seed=0,
+              philox_offset1=None,
+              philox_offset2=0,
+              bias=None,
+              dbias=None):
+        """Every kernel argument but the stream, in launch order."""
+        seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
+        ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("DO", DO), ("DQ", DQ)],
+                                           q_heads=("DO", "DQ"))
+        lse_p = fmha.row_tensor_arg(lse, "logsumexp", meta[0], seqlen_q, varlen)
+        delta_p = fmha.row_tensor_arg(delta, "delta", meta[0], seqlen_q, varlen)
+        wl, wr = fmha.window_args(causal_type, host_causal_type, window, seqlen_q, seqlen_k)
+        vb, sq0, sq1, sk0, sk1, mq, mk = fmha.varlen_args(False,
+                                                          varlen,
+                                                          seqlen_q,
+                                                          seqlen_k,
+                                                          Q,
+                                                          batch_size,
+                                                          num_seqlens)
+        # `hold` keeps a materialised philox scalar alive across the launch;
+        # see `fmha.u64_scalar`. Returned so the caller's frame owns it.
+        ps, po1, po2, ip, dsc, hold = fmha.dropout_args(dropout,
+                                                        dropout_p,
+                                                        philox_seed,
+                                                        philox_offset1,
+                                                        philox_offset2,
+                                                        Q.device)
+        bp, dbp, bs, dbs = fmha.bias_args(bias_type, True, bias, dbias, Q)
+        # Q, K, V, B, DO, DQ, DB, LSE, Delta: `ptrs` is (Q, K, V, DO, DQ), so the
+        # bias splices in ahead of DO and dB joins DQ as the second output.
+        return ((*ptrs[:3],
+                 bp,
+                 ptrs[3],
+                 ptrs[4],
+                 dbp,
+                 lse_p,
+                 delta_p,
+                 sq0,
+                 sq1,
+                 sk0,
+                 sk1,
+                 vb,
+                 batch_size,
+                 num_seqlens,
+                 mq,
+                 mk,
+                 wl,
+                 wr,
+                 ps,
+                 po1,
+                 po2,
+                 ip,
+                 dsc,
+                 *meta,
+                 fmha.resolve_scale(Q, scale, padded_head, sm_scale),
+                 *st,
+                 *bs,
+                 *dbs),
+                hold,
+                stream)
+
+    def _launch(*args, **kwargs):
+        """Dispatch one dQ pass. Signature is `_args`'s, which binds it."""
+        packed, _hold, stream = _args(*args, **kwargs)
+        fmha.run_compiled(compiled, launch, *packed, stream if stream is not None else fx.Stream(None))
+
+    def _compile(*args, **kwargs):
+        """AOT-compile the same call `_launch` would dispatch."""
+        packed, _hold, stream = _args(*args, **kwargs)
+        return flyc.compile(launch, *packed, fx.Stream(stream))
+
+    _launch.compile = _compile
+    _launch.varlen_bits = fmha.varlen_bits
+    _launch.varlen_dense = fmha.varlen_dense
+    _launch.varlen_compact = fmha.varlen_compact
+    _launch.varlen_padded = fmha.varlen_padded
+    _launch.varlen_strided = fmha.varlen_strided
+    _launch.varlen_seqused_k = fmha.varlen_seqused_k
+    _launch.block_m = block_m
+    return _launch
