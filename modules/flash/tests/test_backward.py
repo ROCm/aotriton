@@ -545,19 +545,8 @@ if FOR_RELEASE >= 0 and BWD_IMPL != 'aiter':  # AITER ASM does not support bias
     # see core_test_head_dim_slices. Level 0: a wrong last bit here is
     # invisible to every tolerance-based test, and six small cases cost
     # seconds.
-    #
-    # gfx1201's flyc kernels add the waves' partial S in a rotated order per
-    # wave: the forward at 512 (4 shards), dQ at 384 and 512.
-    def _rotated_shard_sums(gpu_id, D_HEAD):
-        arch = torch.cuda.get_device_properties(gpu_id).gcnArchName.split(':')[0]
-        return arch == 'gfx1201' and BWD_IMPL == 'flyc' and D_HEAD in (384, 512)
-
     @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize('D_HEAD', [128, 384, 512], ids=fmt_hdim)
-    def test_head_dim_slices(request, gpu_id, D_HEAD, dtype):
-        if _rotated_shard_sums(gpu_id, D_HEAD):
-            request.applymarker(pytest.mark.xfail(reason='gfx1201 flyc: rotated shard sums '
-                                                         '(utils.reduce_s_across_shards)',
-                                                  strict=True))
+    def test_head_dim_slices(gpu_id, D_HEAD, dtype):
         with torch.cuda.device(gpu_id):
             core_test_head_dim_slices(D_HEAD, dtype)

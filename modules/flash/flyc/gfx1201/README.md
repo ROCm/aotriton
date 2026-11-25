@@ -114,6 +114,12 @@ hand-written kernels did; the switch-over changed no result.
 | dropout's 1/(1-p) | with 1/l at the O store | on dP | on P and dP per element |
 | `fp_mode` (softmax arithmetic) | `noninf` by default; `fast` (adds `ninf`) and `safe` | same | same |
 
+The head-dim shards (forward 384/512, dQ 384/512) sum their partial S (and dP)
+in one pairwise tree over XOR-ordered peers (`utils.reduce_s_across_shards`),
+the same on every shard, so all shards of a row hold bitwise-equal S; the
+hand-written kernels' rotated order left them a last bit apart at 4 shards
+(`../tests/test_head_dim_slices.py`).
+
 `noninf` is load-bearing: the kernels write -inf into masked scores and read a
 +inf LSE for rows that see no key, and `ninf` once deleted the forward's KV tail
 mask. f16 converts with a plain `cvt` everywhere.
@@ -130,10 +136,6 @@ with shards.
 Known issues inherited from the hand-written kernels, kept bit for bit and
 fixed later (each with an fp64 test showing the change):
 
-- the shard reduction (`utils.reduce_s_across_shards`) sums in a rotated order,
-  so at 4 shards (forward hd 512) one row's shards can differ in the last bit,
-  and dQ's dB at hd 384/512 is nondeterministic (several shards store one dB
-  element);
 - dQ at `kv_prefetch_dist=1` gives NaN with a padded head whose slack is NaN
   (V's padded columns are not zeroed);
 - bias under varlen: the forward reads the packed bias column `k_row_off + k`

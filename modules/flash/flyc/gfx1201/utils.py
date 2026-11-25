@@ -420,16 +420,19 @@ class FastMath:
     ("state variable 'fastmath' is FastMath, not an MLIR Value").
     """
 
-    __slots__ = ("flags",)
+    __slots__ = ("flags", "in_order")
 
     def __init__(self, fp_mode: str):
         _F = arith.FastMathFlags
         if fp_mode == "fast":
             self.flags = _F.fast
+            self.in_order = _F.nnan | _F.ninf | _F.nsz | _F.arcp | _F.contract | _F.afn
         elif fp_mode == "noninf":
             self.flags = _F.reassoc | _F.nnan | _F.nsz | _F.arcp | _F.contract | _F.afn
+            self.in_order = _F.nnan | _F.nsz | _F.arcp | _F.contract | _F.afn
         elif fp_mode == "safe":  # as "noninf", also dropping nnan
             self.flags = _F.reassoc | _F.nsz | _F.arcp | _F.contract | _F.afn
+            self.in_order = _F.nsz | _F.arcp | _F.contract | _F.afn
         else:
             raise ValueError(f"unknown fp_mode {fp_mode!r}; expected fast/noninf/safe")
 
@@ -450,6 +453,12 @@ class FastMath:
 
     def add(self, a, b):
         with arith.fastmath(self.flags):
+            return a + b
+
+    def add_in_order(self, a, b):
+        """`add` without `reassoc`: a sum whose association is the point (the
+        shard reduction's tree) must not be re-associated by the compiler."""
+        with arith.fastmath(self.in_order):
             return a + b
 
     def sub(self, a, b):
@@ -923,10 +932,26 @@ def reduce_s_across_shards(
     its own partials to a private slot, and then every wave reads the others'
     and adds them locally: two barriers and no contention.
 
+    **One summation tree, the same on every shard.** All shards of a row must
+    hold bitwise-equal S: each runs the softmax on its own copy, and their
+    slices of the output (O, dQ) and the elements several of them store (dB)
+    are only consistent if the copies agree. A shard reads its peers in XOR
+    order, `shard_id ^ k`, and adds pairwise: offsets (0, 1), (2, 3), ..., then
+    the pairs, and so on. Under the XOR map every level adds the same two
+    aligned groups of shards on every shard, only with the operands swapped,
+    and IEEE addition commutes, so all shards get the same bits. (The kernels
+    this replaced added the peers in a rotated order, `shard_id + k`, which at
+    4 shards gave one row's shards S a last bit apart.) A shard count that is
+    not a power of two (the forward's `shards=3` arm, never shipped) reads
+    every slot, its own too, and adds them in slot order: one load more. Both
+    use adds the compiler may not re-associate
+    (`FastMath.add_in_order`). At 2 shards the tree is the one add it always
+    was, and the peer is spelled `(shard_id + 1) % 2`, as it was.
+
     Called only when `num_shards > 1`, which on the current ladder is
-    BLOCK_DMODEL 384 (2 shards) and 512 (4). Every other width reduces nothing
-    and never reaches here -- worth knowing when gating a change to it, since
-    the usual 128 build does not execute a line of this.
+    BLOCK_DMODEL 384 (forward: 2 shards; dQ: 4) and 512 (4). Every other width
+    reduces nothing and never reaches here -- worth knowing when gating a change
+    to it, since the usual 128 build does not execute a line of this.
     """
     s_flat = [fx.as_ir_value(Vec(a)[r]) for a in s_accs for r in range_constexpr(8)]
 
@@ -936,15 +961,31 @@ def reduce_s_across_shards(
     gpu.barrier()
 
     base_group = q_tile_in_block * fx.Index(num_shards * f32_per_wave)
+
+    # Without `reassoc`, or the compiler may re-associate the tree, and differently
+    # on each shard's operand order. One add (2 shards) has nothing to re-associate.
+    add = fastmath.add if num_shards == 2 else fastmath.add_in_order
+
+    def peer(k):
+        if num_shards == 2:
+            return base_group + ((shard_id + fx.Index(1)) % fx.Index(2)) * fx.Index(f32_per_wave)
+        return base_group + (shard_id ^ fx.Index(k)) * fx.Index(f32_per_wave)
+
+    pow2 = num_shards & (num_shards - 1) == 0
     for e in range_constexpr(len(s_flat)):
-        acc = s_flat[e]
-        for k in range_constexpr(num_shards - 1):
-            peer = base_group + ((shard_id + fx.Index(k + 1)) % fx.Index(num_shards)) * fx.Index(f32_per_wave)
-            acc = fastmath.add(
-                acc,
-                lds_f32_load(lds_byte_base, byte0, peer + fx.Index(e * warp_size) + lane),
-            )
-        s_flat[e] = acc
+        if pow2:
+            parts = [s_flat[e]] + [lds_f32_load(lds_byte_base, byte0, peer(k) + fx.Index(e * warp_size) + lane)
+                                   for k in range(1, num_shards)]
+            while len(parts) > 1:
+                parts = [add(parts[i], parts[i + 1]) for i in range(0, len(parts), 2)]
+            s_flat[e] = parts[0]
+        else:
+            # No XOR tree: every slot, the wave's own included, in slot order.
+            acc = lds_f32_load(lds_byte_base, byte0, base_group + fx.Index(e * warp_size) + lane)
+            for k in range(1, num_shards):
+                slot = base_group + fx.Index(k * f32_per_wave + e * warp_size) + lane
+                acc = add(acc, lds_f32_load(lds_byte_base, byte0, slot))
+            s_flat[e] = acc
     gpu.barrier()
 
     return [
@@ -1062,6 +1103,7 @@ def make_addr_pair(strides, head, batch_index, row_off, *, seqlen_k, seq_last, h
         With both prefetch distances 0 and no load guard there is no over-read
         -- BLOCK_N divides BLOCK_M and the tail is masked -- so `clamp` is
         false and this is pure VALU saved.
+
         """
         if not clamp:
             return tbase(start_k), toff(row_in_tile, col)

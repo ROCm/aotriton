@@ -61,23 +61,6 @@ DQ_VARIANTS = {
     "shards8": ("gfx1201", {"shards": 8}),
 }
 
-# The arches and head dims where the shards add their partial S in a rotated
-# order (gfx1201 `utils.reduce_s_across_shards`): the forward shards at 512 (4
-# shards; at 384 there are 2, and a + b == b + a), dQ at 384 and 512.
-_ROTATED = {
-    "fwd": {"gfx1201": (512,)},
-    "dq": {"gfx1201": (384, 512)},
-}
-_ROTATED_REASON = ("gfx1201 reduce_s_across_shards: each shard adds the partial S (and dP) in its own rotated "
-                   "order, so the shards of one row disagree in the last bit")
-
-
-def _expect_rotated(request, which, head_dim, variant="policy"):
-    """Strict xfail where the rotated sums run: the table, and gfx1201's 8 shards."""
-    if head_dim in _ROTATED[which].get(ARCH, ()) or variant == "shards8":
-        request.applymarker(pytest.mark.xfail(reason=_ROTATED_REASON, strict=True))
-
-
 def _equal_columns(shape, dtype, gen):
     """Random rows, every column of a row the same value."""
     return torch.randn(*shape[:-1], 1, device="cuda", dtype=dtype, generator=gen).expand(shape).contiguous()
@@ -121,9 +104,8 @@ def _build_dq(head_dim, dtype_str, variant):
 
 @pytest.mark.parametrize("dtype_str", list(DTYPES))
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
-def test_fwd_rows_agree(request, head_dim, dtype_str):
+def test_fwd_rows_agree(head_dim, dtype_str):
     """V's columns all equal: each row of O is periodic along the head dim."""
-    _expect_rotated(request, "fwd", head_dim)
     fn = _build_fwd(head_dim, dtype_str)
     dtype = DTYPES[dtype_str]
     gen = torch.Generator(device="cuda").manual_seed(head_dim)
@@ -185,10 +167,9 @@ def _run_dq(fn, problem):
 @pytest.mark.parametrize("variant", list(DQ_VARIANTS))
 @pytest.mark.parametrize("dtype_str", list(DTYPES))
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
-def test_dq_rows_agree(request, head_dim, dtype_str, variant):
+def test_dq_rows_agree(head_dim, dtype_str, variant):
     """K's columns all equal: each row of dQ is periodic along the head dim."""
     jit_arch.overrides(ARCH, DQ_VARIANTS[variant])
-    _expect_rotated(request, "dq", head_dim, variant)
     fn = _build_dq(head_dim, dtype_str, variant)
     dq, _ = _run_dq(fn, _dq_problem(head_dim, DTYPES[dtype_str], True, head_dim + 1))
     assert bool(torch.isfinite(dq).all()), "non-finite dQ"
@@ -199,10 +180,9 @@ def test_dq_rows_agree(request, head_dim, dtype_str, variant):
 @pytest.mark.parametrize("variant", list(DQ_VARIANTS))
 @pytest.mark.parametrize("dtype_str", list(DTYPES))
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
-def test_db_deterministic(request, head_dim, dtype_str, variant):
+def test_db_deterministic(head_dim, dtype_str, variant):
     """The same dQ launch `DB_RUNS` times: dB (and dQ) bitwise identical."""
     jit_arch.overrides(ARCH, DQ_VARIANTS[variant])
-    _expect_rotated(request, "dq", head_dim, variant)
     fn = _build_dq(head_dim, dtype_str, variant)
     problem = _dq_problem(head_dim, DTYPES[dtype_str], False, head_dim + 2)
     first_dq, first_db = _run_dq(fn, problem)
