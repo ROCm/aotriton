@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <functional>
 #include <tuple>
+#include <vector>
 #include <aotriton/config.h>
 #include <aotriton/runtime.h>
 
@@ -79,6 +80,22 @@ public:
   // Will not work unless invoke is called at least once, i.e., If-and-only-iF decompressed
   Essentials get_image_info_iff_decompressed() const;
 #endif
+protected:
+  // The launch path TritonKernel::invoke and FlycKernel::invoke share: find
+  // the image on this device, loading it from its aks2 the first time, then
+  // launch it. Only the stem name differs between the two, so the caller
+  // passes how to build it; `build_stem_name` runs only when the image is not
+  // loaded yet, so the name is never built on the hot path.
+  hipError_t load_and_launch(std::string_view kernel_name,
+                             pstring_view flatzip_path,
+                             std::string_view aks2_entry,
+                             const std::function<std::string()>& build_stem_name,
+                             dim3 grid,
+                             std::vector<void*>& args,
+#if AOTRITON_BUILD_FOR_TUNING
+                             bool peek_kernel_image,
+#endif
+                             hipStream_t stream);
 private:
   std::atomic<bool> kernel_loaded_ = false;
 
