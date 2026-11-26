@@ -85,6 +85,7 @@ class InterfaceGenerator(ABC):
                     ts['trivial' if subg.is_trivial else 'non_trivial'] += 1
             if use_this_functional:
                 all_functionals.append(functional)
+        self.after_sub_generators()
 
         # Skip re-generation of shim files
         if args.build_for_tuning_second_pass:
@@ -109,6 +110,11 @@ class InterfaceGenerator(ABC):
 
     @abstractmethod
     def create_sub_generator(self, functional : Functional, view : 'TuningView | None'):
+        pass
+
+    def after_sub_generators(self):
+        """Runs once every functional's sub-generator has, before the shim is
+        written (or the second tuning pass stops)."""
         pass
 
     @abstractmethod
