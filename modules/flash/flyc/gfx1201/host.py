@@ -35,6 +35,21 @@ def _bias_args(bias_type, bias):
     return (fmha.ptr_arg(bias), bias.stride(0), bias.stride(1), bias.stride(2))
 
 
+def _refuse_varlen_bias(bias_type, varlen):
+    """Refuse a bias under a non-dense varlen word.
+
+    What a bias means under varlen is undefined until its semantics are settled:
+    the Triton kernels, the flyc arches and the padded (num_seqs, Hq, max_sq,
+    max_sk) proposal index it differently. Dense calls, including a dense word
+    carrying only the principal-diagonal bit, are unaffected."""
+    # TODO: unify with Triton kernel behavior after
+    # https://github.com/ROCm/aotriton/pull/282
+    if bias_type and not fmha.varlen_is_dense(varlen):
+        raise ValueError("gfx1201 flyc: a bias under varlen is undefined until its semantics are "
+                         "settled (https://github.com/ROCm/aotriton/pull/282); pass a dense "
+                         "call or no bias")
+
+
 def make_fwd_launch(launch,
                     *,
                     causal_type,
@@ -73,6 +88,7 @@ def make_fwd_launch(launch,
               philox_seed_output=None,
               philox_offset_output=None):
         """Every kernel argument but the stream, in launch order."""
+        _refuse_varlen_bias(bias_type, varlen)
         seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
         ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("O", O)], q_heads=("O",))
         lse_p = fmha.lse_args(lse, seqlen_q, varlen, meta[0])
@@ -189,6 +205,7 @@ def make_dq_launch(launch,
               bias=None,
               dbias=None):
         """Every kernel argument but the stream, in launch order."""
+        _refuse_varlen_bias(bias_type, varlen)
         seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
         ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("DO", DO), ("DQ", DQ)],
                                            q_heads=("DO", "DQ"))
@@ -303,6 +320,7 @@ def make_bwd_dkdv_launch(launch,
               philox_offset2=0,
               bias=None):
         """Every kernel argument but the stream, in launch order."""
+        _refuse_varlen_bias(bias_type, varlen)
         seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
         ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("DO", DO), ("DK", DK), ("DV", DV)],
                                            q_heads=("DO",),

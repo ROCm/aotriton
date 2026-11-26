@@ -135,12 +135,17 @@ switch-over: `v_prefetch_dist=0`, a `v_lds_layout` that does not match the
 prefetch distance, `row_subtiles=2` outside the main body, and K distance 0
 with shards.
 
-Known issues inherited from the hand-written kernels, kept bit for bit and
-fixed later (each with an fp64 test showing the change):
-
-- bias under varlen: the forward reads the packed bias column `k_row_off + k`
-  (it matches fp64), while dQ and dK/dV read `k`, wrong for every packed
-  sequence after the first (and dB is written there too);
+Bias under varlen is undefined until its semantics are settled: the Triton
+kernels, the flyc arches and the padded `(num_seqs, Hq, max_sq, max_sk)`
+proposal index it differently. Here the forward reads the packed bias column
+`k_row_off + k` and dQ and dK/dV read `k`. The JIT launch glue (`host.py`,
+`_refuse_varlen_bias`) refuses a bias under any non-dense varlen word with a
+`ValueError`, in all three kernels; dense calls, including a dense word that
+carries only the principal-diagonal bit, are unaffected. Through the AOT
+library the combination is not checked and is undefined behavior for the
+caller. The `test_varlen_bias_refused` tests hold the refusal.
+TODO: unify with Triton kernel behavior after
+https://github.com/ROCm/aotriton/pull/282.
 
 ## Lessons from the gfx1201 rewrite
 

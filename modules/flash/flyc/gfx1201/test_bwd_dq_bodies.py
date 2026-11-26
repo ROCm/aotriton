@@ -60,13 +60,11 @@ from fmha_meta import FmhaInputMetadata  # noqa: E402
 
 HEAD_DIMS = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 384, 512)
 
-_PLAN = "flyc-gfx1201-rewrite-plan.md, Phase 2 results"
-# Measured: each sequence's dQ and dB match fp64 with bias[q rows, :seqlen_k] (local
-# columns), not the forward's bias[q rows, k_row_off:k_row_off + seqlen_k].
-_XFAIL_BIAS_REASON = (f"dQ issue 3 ({_PLAN}): under varlen dQ reads bias (and writes dB) at column k of "
-                      "the packed row, the forward at k_row_off + k; every packed sequence after the first "
-                      "takes the wrong bias block, and its dB block stays unwritten")
-XFAIL_VARLEN_BIAS = pytest.mark.xfail(reason=_XFAIL_BIAS_REASON, strict=True)
+# A bias under varlen is undefined until its semantics are settled; the launch
+# glue refuses it (host._refuse_varlen_bias).
+# TODO: unify with Triton kernel behavior after
+# https://github.com/ROCm/aotriton/pull/282
+VARLEN_BIAS_REFUSED = "bias under varlen is undefined"
 
 
 @functools.cache
@@ -210,11 +208,19 @@ def test_bias_no_db(head_dim):
     check_dq(f"dQ {tag}", dq, r["dq"], r["live"])
 
 
-def _varlen_case(head_dim, seqs, p=0, causal_type=0, window=None, bias=False, dropout=False, lse_layout="ht"):
+def _varlen_case(head_dim,
+                 seqs,
+                 p=0,
+                 causal_type=0,
+                 window=None,
+                 bias=False,
+                 dropout=False,
+                 lse_layout="ht",
+                 refused=False):
     """A compact batch of `seqs` (H4 Hk2), each sequence against its own fp64
     reference, with each LSE variant of rows that see no key. The dropout stream's
     planes are (sequence, head), its rows and columns local, pitched by the max
-    lengths."""
+    lengths. `refused`: the launch must raise the varlen-bias refusal instead."""
     h, hk = 4, 2
     cu_q, cu_k, varlen = varlen_batch(seqs, p, LSE_LAYOUTS[lse_layout])
     tq, tk = cu_q[-1], cu_k[-1]
@@ -260,6 +266,10 @@ def _varlen_case(head_dim, seqs, p=0, causal_type=0, window=None, bias=False, dr
         if lse_layout == "th":
             rows = tuple(t.t().contiguous() for t in rows)
         tag = f"{key} w={window} p={p} varlen lse={lse_name} {lse_layout}"
+        if refused:
+            with pytest.raises(ValueError, match=VARLEN_BIAS_REFUSED):
+                _run(tag, key, (q, k, v, do, dq, *rows, 1, mq), dq, dbias, kw, owned)
+            return
         _run(tag, key, (q, k, v, do, dq, *rows, 1, mq), dq, dbias, kw, owned)
         for z, (qs, ks, r) in enumerate(refs):
             check_dq(f"dQ {tag} seq{z}", dq[0, :, qs], r["dq"], r["live"])
@@ -268,18 +278,21 @@ def _varlen_case(head_dim, seqs, p=0, causal_type=0, window=None, bias=False, dr
 
 
 @pytest.mark.parametrize("lse_layout", tuple(LSE_LAYOUTS))
-@pytest.mark.parametrize("feature", ("plain", "dropout", pytest.param("bias", marks=XFAIL_VARLEN_BIAS)))
+@pytest.mark.parametrize("feature", ("plain", "dropout"))
 @pytest.mark.parametrize("causal_type", (0, 2))
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
 def test_varlen(head_dim, causal_type, feature, lse_layout):
-    if feature == "bias" and causal_type:
-        pytest.skip("bias and causal are mutually exclusive")
     _varlen_case(head_dim,
                  SEQS,
                  causal_type=causal_type,
-                 bias=feature == "bias",
                  dropout=feature == "dropout",
                  lse_layout=lse_layout)
+
+
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
+def test_varlen_bias_refused(head_dim):
+    """A bias build launched on a compact batch raises before any launch."""
+    _varlen_case(head_dim, SEQS, bias=True, refused=True)
 
 
 @pytest.mark.parametrize("dropout", (False, True))
