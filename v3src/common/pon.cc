@@ -53,16 +53,23 @@ std::optional<std::string_view> find_value(std::string_view text, std::string_vi
 
 }  // anonymous namespace
 
+// Both pieces, in order. A key in neither, or whose value is "None", is a miss.
+std::optional<std::string_view> Pon::lookup(std::string_view key) const noexcept {
+  if (auto v = find_value(text_, key))
+    return v;
+  return find_value(rest_, key);
+}
+
 bool Pon::contains(std::string_view key) const noexcept {
-  return find_value(text_, key).has_value();
+  return lookup(key).has_value();
 }
 
 std::optional<std::string_view> Pon::find(std::string_view key) const noexcept {
-  return find_value(text_, key);
+  return lookup(key);
 }
 
 std::optional<int64_t> Pon::get_int(std::string_view key) const noexcept {
-  auto v = find_value(text_, key);
+  auto v = lookup(key);
   if (!v)
     return std::nullopt;
   int64_t out = 0;
@@ -77,7 +84,7 @@ std::optional<int64_t> Pon::get_int(std::string_view key) const noexcept {
 }
 
 std::optional<bool> Pon::get_bool(std::string_view key) const noexcept {
-  auto v = find_value(text_, key);
+  auto v = lookup(key);
   if (!v)
     return std::nullopt;
   // Exact, case-sensitive match on Python's True/False -- not "1"/"0", not
@@ -92,7 +99,7 @@ std::optional<bool> Pon::get_bool(std::string_view key) const noexcept {
 std::optional<std::string_view> Pon::get_str(std::string_view key) const noexcept {
   // No "None" test here: find_value already reports it as a miss, for every
   // accessor at once (see the comment there).
-  auto v = find_value(text_, key);
+  auto v = lookup(key);
   if (!v)
     return std::nullopt;
   // render_pon (python/utils/pon.py) emits every str value through repr(),

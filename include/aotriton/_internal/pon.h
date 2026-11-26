@@ -55,9 +55,19 @@ namespace AOTRITON_NS {
 // the missing key, while an optional catches it at compile time on every
 // machine. The two-argument form is for callers that genuinely have a sensible
 // default, and it says so by naming it.
+//
+// A Pon may also view a PON string kept in TWO pieces -- a flyc kernel's knobs
+// are stored as its arch's common pairs plus the hsaco's own (FlycKernel,
+// python/utils/registry.py's DedupPonRegistry). Lookups scan the first piece,
+// then the second; the pieces' keys are disjoint by construction, so the order
+// only matters for "first wins" on a key both would carry. Still two borrowed
+// views and nothing else: constructing or copying a Pon never allocates, and
+// nothing here ever writes through a view.
 class Pon {
 public:
   constexpr explicit Pon(std::string_view text = {}) noexcept : text_(text) {}
+  constexpr Pon(std::string_view first, std::string_view second) noexcept
+    : text_(first), rest_(second) {}
 
   bool contains(std::string_view key) const noexcept;
   std::optional<std::string_view> find(std::string_view key) const noexcept;
@@ -74,7 +84,10 @@ public:
   std::string_view get_str (std::string_view key, std::string_view dflt) const noexcept;
 
 private:
+  std::optional<std::string_view> lookup(std::string_view key) const noexcept;
+
   std::string_view text_;
+  std::string_view rest_;  // second piece; empty for a one-piece string
 };
 
 }
