@@ -48,6 +48,17 @@ class FlycShimGenerator(InterfaceGenerator):
             return None, False
         return FlycTuneCodeGenerator(self._args, functional, view, self._this_repo), True
 
+    def after_sub_generators(self):
+        """Compress the kernel's knob sets, now that all are registered, and
+        give every image its `#P` section from the result -- the entry names
+        root.py writes (Fly.compile, the aks2 clusters) all read it."""
+        pon_registry = self._this_repo.get_dedup_pon_registry('pon')
+        pon_registry.finalize()
+        hsacos = self._this_repo.get_data('hsaco', return_none=True) or {}
+        for signatures in hsacos.values():
+            for ksig in signatures:
+                ksig.psel_section = pon_registry.psel_section(ksig.pon_index)
+
     def write_shim_header(self, functionals, fout):
         kdesc = self._iface
         shared_iface = kdesc.SHARED_IFACE is not None
@@ -97,21 +108,26 @@ class FlycShimGenerator(InterfaceGenerator):
             'list_of_pp_args_function_decls' : list_of_pp_args_function_decls,
             'get_archmod_number_body' : self.codegen_archmod_number_body(),
             'number_of_functionals'  : kdesc.godel_number,
-            'per_kernel_packed_string'  : self.codegen_per_kernel_packed_string(),
+            **self.codegen_pon_tables(),
             'kernel_table_entries' : self.codegen_tune_table_entries(functionals),
             'list_of_deduplicated_lut_functions' : self.codegen_list_of_deduplicated_lut_functions(),
         }
         d['includes'] = codegen_includes(self._src_include_repo.get_data())
         print(self.SOURCE_TEMPLATE.format_map(d), file=fout)
 
-    def codegen_per_kernel_packed_string(self):
-        # Same "zero enabled functionals never lazily creates the registry"
-        # gap as codegen_kernel_arguments above -- an empty packed string is
-        # the correct answer, not a crash. But the template substitutes this
-        # value directly as the initializer of `const char foo[] =\n{value}\n;`
-        # with no surrounding braces (see template/flyc.cc), so the value must
-        # itself be a valid C++ string-literal expression -- '""', not ''.
-        return self._this_repo.get_data('per_kernel_packed_string', return_none=True) or '""'
+    def codegen_pon_tables(self):
+        """`[[pon_indirect_table]]` and `[[per_kernel_packed_string]]`.
+
+        With every functional disabled the table still needs one entry -- `{ }`
+        is a zero-length array, which -pedantic-errors rejects -- and nothing
+        can index it, since no entry .cc is compiled. The packed string is
+        substituted as the bare initializer of `const char foo[] =`, so it has
+        to be a string literal: '""', not ''."""
+        table, packed = self._this_repo.get_data('pon')
+        return {
+            'pon_indirect_table'       : table or '0',
+            'per_kernel_packed_string' : packed or '""',
+        }
 
     # codegen_declare_compiled_in_features / codegen_define_compiled_in_features
     # used to live here, mirroring kernel.py's KernelShimGenerator (which still

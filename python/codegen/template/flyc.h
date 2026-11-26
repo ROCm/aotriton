@@ -5,7 +5,7 @@
 #pragma once
 
 #include <aotriton/config.h>
-#include <aotriton/_internal/triton_kernel.h>
+#include <aotriton/_internal/flyc_kernel.h>
 #include <aotriton/_internal/pon.h>
 #include <aotriton/_internal/log.h>
 #include <aotriton/dtypes.h>
@@ -90,7 +90,7 @@ struct [[context_class_name]] {
     // launch.
     [[context_helper_declares]]
 
-    TritonKernel* kernel_on_device = nullptr;
+    FlycKernel* kernel_on_device = nullptr;
     int pp_args_index = -1;
     pstring_view flatzip_path;
     std::string_view aks2_entry;
@@ -155,6 +155,10 @@ struct [[metadata_class_name]] {
 
 namespace flytune {
 
+// The kernel's knob sets, compressed (python/utils/registry.py's
+// DedupPonRegistry): each entry of the table is an offset into the packed
+// string, of either an arch's common knobs or one hsaco's specific knobs.
+extern const uint32_t [[shim_kernel_name]]_pon_indirect_table[];
 extern const char [[shim_kernel_name]]_packed_string[];
 
 [[declare_list_of_deduplicated_lut_functions]]

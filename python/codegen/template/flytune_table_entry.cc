@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "../flyc.[[shim_kernel_name]].h"[[selector_includes]]
-#include <aotriton/_internal/triton_kernel.h>
-#include <aotriton/_internal/kernel_cluster.h>
+#include <aotriton/_internal/flyc_kernel.h>
 #include <aotriton/_internal/log.h>
 #include <assert.h>
 #include <string_view>
@@ -18,9 +17,10 @@ using namespace std::literals::string_view_literals;
 // build its tuning module's per-call rules give it (`ir/runtime_rules.py`),
 // and the selector below picks one from the call's runtime values; the boxes
 // it tests partition every value, so it always picks one. There is no
-// `kernel_psels`/`kernel_copts` JSON string array either -- each knob set
-// lives in its hsaco's `#P` section and is read back via `Pon` from
-// `context.perf()` after `lookup_optimal()`, not duplicated here.
+// `kernel_psels`/`kernel_copts` JSON string array either -- each knob set is
+// stored once in the shim, split into this arch's common part and the
+// hsaco-specific part (both indices of the pon_indirect_table), and read back
+// via `Pon` from `context.perf()` after `lookup_optimal()`.
 
 // u8R generates char8_t which is poorly supported almost everywhere.
 constexpr pstring_view FLATZIP_PATH
@@ -32,17 +32,21 @@ constexpr pstring_view FLATZIP_PATH
 constexpr std::string_view FUNC_NAME { R"xyzw([[func_name]])xyzw" };
 constexpr std::string_view ARCH_NAME { R"xyzw([[arch_name]])xyzw" };
 
-// Checksum can be confirmed with `echo -n '<string>' | b2sum -l 64`
-static AOTRITON_NS::TritonKernelCompactMeta meta_list[] = {
+// Each row is the index of the image's hsaco-specific knobs in the
+// pon_indirect_table.
+static AOTRITON_NS::FlycKernelCompactMeta meta_list[] = {
     [[meta_hsacos]]
 };
 
 static constexpr int kTotalNumKernels = [[total_kernels]];
 
+using AOTRITON_NS::v3::[[kernel_family_name]]::flytune::[[shim_kernel_name]]_pon_indirect_table;
 using AOTRITON_NS::v3::[[kernel_family_name]]::flytune::[[shim_kernel_name]]_packed_string;
 
-static AOTRITON_NS::TritonKernelCluster<kTotalNumKernels>
+static AOTRITON_NS::FlycKernelCluster<kTotalNumKernels>
 kernel_cluster(meta_list,
+               [[arch_common_index]],  // [[arch_name]]'s common knobs
+               [[shim_kernel_name]]_pon_indirect_table,
                [[shim_kernel_name]]_packed_string);
 
 }; // End of anonymous namespace

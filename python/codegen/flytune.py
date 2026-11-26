@@ -18,9 +18,11 @@
 # This generator calls `fn(arch, choices, hints)` for `knobs` (which carry the
 # two plain strings `flyc_source`/`flyc_kernel_name`) and
 # discards `build` without ever CALLING it, so a configure never pays for
-# hundreds of FlyDSL compiles. `knobs` is what feeds `ir/flyc/ksignature.py`'s
-# `psel_section`; the true on-disk `<hsaco>.json` knobs file is a separate,
-# later, build-time artifact this generator never reads.
+# hundreds of FlyDSL compiles. `knobs` is what the shim's packed string carries
+# (compressed by `utils/registry.py`'s DedupPonRegistry) and what the `#P`
+# section of `ir/flyc/ksignature.py` is assigned from; the true on-disk
+# `<hsaco>.json` compile metadata is a separate, later, build-time artifact this
+# generator never reads.
 
 import sys
 from pathlib import Path
@@ -99,7 +101,8 @@ class FlycTuneCodeGenerator(BaseTuneCodeGenerator):
         kdesc = f.meta_object
         flatzip_path = f.full_flatzip_path.as_posix()
         assert f.filepack_inzip_name == f.unified_signature
-        meta_hsacos = self.codegen_compact_kernels(self._sigs, flatzip_path)
+        meta_hsacos = self.codegen_compact_kernels(self._sigs)
+        pon_registry = self._parent_repo.get_dedup_pon_registry('pon')
         d = {
             'kernel_family_name'    : kdesc.FAMILY,
             'shim_kernel_name'      : kdesc.NAME,
@@ -108,6 +111,7 @@ class FlycTuneCodeGenerator(BaseTuneCodeGenerator):
             'func_name'             : f.unified_signature,
             'arch_name'             : f.arch,
             'meta_hsacos'           : meta_hsacos,
+            'arch_common_index'     : pon_registry.arch_common_index(f.arch),
             'total_kernels'         : len(self._sigs),
             'selector_includes'     : self.codegen_selector_includes(),
             'kernel_selection'      : self.codegen_kernel_selection(),
@@ -181,22 +185,17 @@ class FlycTuneCodeGenerator(BaseTuneCodeGenerator):
             return one(boxes[0])
         return ' || '.join(f'({one(b)})' for b in boxes)
 
-    def codegen_compact_kernels(self, ksigs, flatzip_path):
-        """One TritonKernelCompactMeta row per image, same shape as
-        autotune.py's. Plural for the same reason `_gen_signatures` is a
-        generator: N is 1 today and nothing here says so."""
-        string_registry = self._parent_repo.get_string_registry('per_kernel_packed_string')
+    def codegen_compact_kernels(self, ksigs):
+        """One FlycKernelCompactMeta row per image: its knob set's index into
+        the shim's pon_indirect_table (`DedupPonRegistry`). The `#P` sections
+        are not known yet -- they depend on every functional of the kernel --
+        so FlycShimGenerator assigns them after the last entry is written."""
+        pon_registry = self._parent_repo.get_dedup_pon_registry('pon')
         rows = []
         for ksig in ksigs:
-            b2sum_u64, raw = ksig.blake2b_hash(flatzip_path)
-            u8raw = raw.decode('utf-8')
-            assert len(b2sum_u64) == 16
-            b2sum_u64_hi = b2sum_u64[:8]
-            b2sum_u64_lo = b2sum_u64[8:]
-            psel_offset = string_registry.register(ksig.psel_section)
-            copt_offset = string_registry.register(ksig.copt_section)
-            rows.append(f'{{ 0x{b2sum_u64_hi}u, 0x{b2sum_u64_lo}u, {psel_offset}, {copt_offset} }}, '
-                        f'// {b2sum_u64} = b2sum -l 64 <<< {u8raw}')
+            ksig.pon_index = pon_registry.register(self._f.arch, ksig.psels)
+            assert ksig.pon_index < 2**16, 'FlycKernelCompactMeta::pon_index is uint16_t'
+            rows.append(f'{{ {ksig.pon_index} }},')
         ALIGN = '\n' + 4 * ' '
         return ALIGN.join(rows)
 
