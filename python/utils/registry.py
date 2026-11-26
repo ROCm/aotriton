@@ -4,6 +4,8 @@
 from dataclasses import dataclass
 from collections import defaultdict
 
+from .pon import render_pon
+
 class StringRegistry(object):
     def __init__(self):
         self._string_dict = {None:0}
@@ -99,6 +101,95 @@ class DictRegistry(object):
     def get_data(self):
         return self._dict_registry
 
+class DedupPonRegistry(object):
+    '''
+    The knob sets of one flyc kernel, compressed for the shim's packed string.
+
+    A knob set is a dict rendered as PON (`k=v;k=v`). Registering one returns
+    its index into the kernel's `pon_indirect_table`; equal knob sets of an
+    arch share an index. `finalize` then splits every arch's knob sets in two:
+
+      arch-common:    the pairs every knob set registered for that arch has,
+                      with the same value;
+      hsaco-specific: the rest.
+
+    Each arch's arch-common part is stored once, and is itself an entry of
+    `pon_indirect_table`: the arch's first registration reserves its index, so
+    it is known before any knob set of that arch is (the generated entry .cc
+    names it right away). Its offset, like every other one, is filled in by
+    `finalize`, after all knob sets are in.
+
+    The hsaco's `#P` section is `<arch-common>;<hsaco-specific>`, each part's
+    keys sorted and an empty part omitted along with its `;`; the runtime joins
+    the two views the same way (FlycKernel::invoke) to find the hsaco in its
+    aks2. Nothing else may spell the section: `psel_section` is the one source.
+
+    Deterministic as long as registrations are: gen_functionals order.
+    '''
+    def __init__(self):
+        self._index = {}       # (arch, frozen knobs) -> index; (arch, None) -> arch-common index
+        self._knobs = {}       # index -> (arch, knob dict); arch-common indices absent
+        self._sections = None  # index -> (arch-common, hsaco-specific); set by finalize
+
+    @staticmethod
+    def _freeze(knobs):
+        return tuple(sorted(knobs.items()))
+
+    def register(self, arch, knobs):
+        assert self._sections is None, 'DedupPonRegistry: register() after finalize()'
+        common = (arch, None)
+        if common not in self._index:
+            self._index[common] = len(self._index)
+        key = (arch, self._freeze(knobs))
+        if key not in self._index:
+            self._index[key] = len(self._index)
+            self._knobs[self._index[key]] = (arch, dict(knobs))
+        return self._index[key]
+
+    def arch_common_index(self, arch):
+        return self._index[(arch, None)]
+
+    def finalize(self):
+        assert self._sections is None, 'DedupPonRegistry: finalize() twice'
+        by_arch = defaultdict(list)
+        for arch, knobs in self._knobs.values():
+            by_arch[arch].append(knobs)
+        common = {}
+        for arch, all_knobs in by_arch.items():
+            first, *rest = all_knobs
+            common[arch] = {k: v for k, v in first.items()
+                            if all(k in o and o[k] == v for o in rest)}
+        common_text = {arch: render_pon(dict(sorted(c.items()))) for arch, c in common.items()}
+        self._sections = {}
+        for (arch, frozen), index in self._index.items():
+            if frozen is None:
+                self._sections[index] = (common_text[arch], None)
+            else:
+                # `frozen` is sorted by key already.
+                specific = {k: v for k, v in frozen if k not in common[arch]}
+                self._sections[index] = (common_text[arch], render_pon(specific))
+
+    def psel_section(self, index):
+        '''The `#P` section of the hsaco whose knob set has this index.'''
+        assert self._sections is not None, 'DedupPonRegistry: psel_section() before finalize()'
+        arch_common, specific = self._sections[index]
+        assert specific is not None, f'index {index} is an arch-common entry, not a knob set'
+        return ';'.join(s for s in (arch_common, specific) if s)
+
+    '''
+    NOTE: like StringRegistry, the C code is built here: it is tightly coupled
+          with the indices register() returned.
+    '''
+    def get_data(self):
+        '''(pon_indirect_table initializer, packed string literal), in index order.'''
+        assert self._sections is not None, 'DedupPonRegistry: get_data() before finalize()'
+        strings = StringRegistry()
+        offsets = []
+        for index in range(len(self._index)):
+            arch_common, specific = self._sections[index]
+            offsets.append(strings.register(arch_common if specific is None else specific))
+        return ', '.join(str(o) for o in offsets), strings.get_data()
+
 '''
 Class to register re-used code or objects
 '''
@@ -129,6 +220,9 @@ class RegistryRepository(object):
 
     def get_dict_registry(self, name):
         return self._get_registry_with_factory(name, DictRegistry)
+
+    def get_dedup_pon_registry(self, name):
+        return self._get_registry_with_factory(name, DedupPonRegistry)
 
     def get_data(self, name, return_none=False):
         if not return_none:
