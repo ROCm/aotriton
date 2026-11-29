@@ -7,6 +7,8 @@
 #include <aotriton/_internal/log.h>
 #include <aotriton/runtime.h>
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <mutex>
 #include <cstring>
 #include <cassert>
@@ -133,6 +135,23 @@ PackedKernel::open(pstring_view flatzip_path, std::string_view aks2_entry) {
     if (!fd_is_valid(zipfd)) {
       AOTRITON_LOG(LOG_DEBUG, "PackedKernel::open: failed to open zip %s",
                    pstring_to_utf8(flatzip_path).data());
+      // A missing kernel-images package is an installation error, not a
+      // runtime condition, and AOTRITON_LOG is compiled off by default
+      // (AOTRITON_DEBUG_LEVEL=0), so without this the installation looks
+      // healthy: every dependent kernel launch fails the same way and the
+      // first thing a user sees is an unrelated downstream error. Surface
+      // the full path that was tried once, even in release builds.
+      static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+      if (!warned.test_and_set(std::memory_order_relaxed)) {
+        const fs::path full = storage_base / pstring_type(flatzip_path);
+        std::fprintf(stderr,
+                     "AOTriton: cannot open kernel image package \"%s\" (errno %d)."
+                     " The kernel images for this GPU are missing from this"
+                     " installation; AOTriton kernels will not be available."
+                     " Install the kernel-images package matching this AOTriton"
+                     " build from https://github.com/ROCm/aotriton/releases\n",
+                     pstring_to_utf8(full.native()).data(), errno);
+      }
       return nullptr;
     }
     InnerMap staging_map;
