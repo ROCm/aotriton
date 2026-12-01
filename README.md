@@ -89,7 +89,14 @@ of AOTriton. The compatibility matrix is shown below.
 
 |  PyTorch Upstream     |           AOTriton Feature Release              |
 |-----------------------|-------------------------------------------------|
-|        2.9 (upcoming) |    0.11b, 0.10b<sup>(1)</sup>                   |
+|       2.16 (upcoming) |                   0.15b                         |
+|       2.15            |                   0.14b<sup>(7)</sup>           |
+|       2.14            |                   0.13b                         |
+|       2.13            |                   0.12b                         |
+|       2.12            |                   0.11b<sup>(7)</sup>           |
+|       2.11            |                   0.11b<sup>(7)</sup>           |
+|       2.10            |                   0.11b<sup>(7)</sup>           |
+|        2.9            |    0.11b, 0.10b<sup>(1)</sup>                   |
 |        2.8            |    0.10b<sup>(2)</sup>, 0.9b<sup>(2)</sup>      |
 |        2.7            |    0.9b<sup>(4)</sup>, 0.10b<sup>drop-in only(3)</sup>      |
 |        2.6            |                   0.8b<sup>(5)</sup>            |
@@ -117,13 +124,21 @@ of AOTriton. The compatibility matrix is shown below.
    suffer from runtime errors.
 6. 0.8b's API is backward compatible with 0.7b, but the packaging scheme
    has changed drastically.
+7. Shipped with a point release: 2.10 with 0.11.1b, 2.11 and 2.12 with
+   0.11.2b, and 2.15 with 0.14.2b.
 
 ROCm's PyTorch release/\<version\> branch is slightly different from PyTorch
 upstream and may support more recent versions of AOTriton.
 
 |  PyTorch ROCm Fork    |           AOTriton Feature Release              |
 |-----------------------|-------------------------------------------------|
-|        2.9 (upcoming) |                   0.11b                         |
+|       2.15            |                   0.15b                         |
+|       2.14            |                   0.15b                         |
+|       2.13            |                   0.15b                         |
+|       2.12            |      0.14.50tp<sup>(tech preview)</sup>         |
+|       2.11            |      0.13.50tp<sup>(tech preview)</sup>         |
+|       2.10            |                   0.11b (0.11.1b)               |
+|        2.9            |                   0.11b (0.11.1b)               |
 |        2.8            |                   0.10b (backported)            |
 |        2.7            |                   0.9b (backported)             |
 |        2.6            |                   0.9b (backported)             |
@@ -131,6 +146,9 @@ upstream and may support more recent versions of AOTriton.
 |        2.4            |                   0.10b (backported)            |
 |        2.3            |                   0.4b                          |
 |  2.2 and earlier      |               N/A, no support                   |
+
+Tech Preview (`x.y.50tp`) releases are built on top of the corresponding
+feature release and add early support for new architectures (e.g., gfx1250).
 
 ### Point Release
 
