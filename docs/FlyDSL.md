@@ -153,16 +153,17 @@ architecture at all — the build host is typically neither of the targets.
    their types and alignments, and have the builder return the FlyDSL module
    and the knobs it resolved. The description holds no arch branch: it builds
    the family's one input metadata class from the functional (attention:
-   `fmha_meta.FmhaInputMetadata`) and calls the family's
-   unified entry, `resolve_knobs(arch, meta)` for the knobs and
-   `builder(arch, meta, knobs)` inside the deferred build. The knobs must carry
+   `fmha_meta.FmhaInputMetadata`) and returns the family's unified entry,
+   `aot_builds(arch, meta)`: `(build, knobs)`, or one `(boxes, build, knobs)`
+   per build when the tuning module has per-call rules (see
+   [flyc-kernel-tuning](flyc-kernel-tuning/README.md)). The knobs must carry
    `flyc_source` (the kernel file, relative to `modules/<family>/flyc/`, e.g.
    `gfx950/fwd.py`) and `flyc_kernel_name` (the `@flyc.kernel` def); derive the
    knobs class from `FlycKnobs` (`fmha_knobs.py`), whose `resolve` fills both.
 6. **Compile one, by hand,** before wiring anything into the build:
    `AOTRITON_FLYDSL_KERNEL_ROOT=<flydsl source tree> python -m
    aotriton.flyc_compile <description> --kernel_name <name> --target <arch>
-   --out_path <path without extension> --signature ... --hints ...` should
+   --out_path <path without extension> --signature ... --build_knobs ...` should
    produce a `.hsaco` whose ELF flags name the architecture you asked for. The
    environment variable is required, not optional: `flyc_bootstrap` raises
    without it and there is no default outside CMake. That check needs no GPU
@@ -350,7 +351,7 @@ Per flyc kernel, per functional it serves:
 | artifact | what it is |
 |---|---|
 | `<family>/flyc.<kernel>.{h,cc}` | the C++ shim: context class, helper declarations, launch-argument builders, the dispatch table |
-| `<family>/flytune.<kernel>/<functional>.cc` | one table entry, naming the single compiled image for that functional |
+| `<family>/flytune.<kernel>/<functional>.cc` | one table entry: the functional's builds and the selector that picks one per call |
 | a row in `Fly.compile` | the command line that compiles that image, run by ninja |
 | an entry in the existing `.aks2` / flatzip rules | packaging, shared with every other backend |
 
@@ -366,11 +367,13 @@ generator reads `knobs` (which include the two plain strings `flyc_source` and
 it. Only `flyc_compile`, run by ninja, calls it. Getting that
 wrong would put every kernel compile inside `cmake` configure.
 
-**A flyc kernel has no autotune LUT.** Every functional resolves to exactly one
-image, and what distinguishes that image is the full knob set the description
-chose. It travels in the entry name's `#P` section as a `k=v;k=v` string and is
-read back at runtime by a small parser rather than a generated struct — so
-adding a knob does not change any C++ type.
+**A flyc kernel has no autotune LUT.** A functional resolves to one build, or
+to several that its tuning module's per-call rules choose between by the
+call's runtime values. Each image is named by its full knob set, carried in the
+entry name's `#P` section as `k=v;k=v` text (stored in the shim split into an
+arch-common and an image-specific part) and read back at runtime by `Pon`
+rather than a generated struct, so adding a knob does not change any C++ type.
+[flyc-kernel-tuning](flyc-kernel-tuning/README.md) documents the design.
 
 ### Iterating without paying for Triton
 
@@ -513,8 +516,9 @@ At runtime the dispatch order per launch is fixed:
    once into the scratch members.
 2. `godel_number()` runs, reading helper-wired axes from those scratch members
    and everything else off the params struct.
-3. The table entry for `(arch, godel number)` selects the single compiled image,
-   and the knob string is parsed once from it.
+3. The table entry for `(arch, godel number)` selects the build for the call's
+   runtime values (most functionals have one), and its knobs are read once
+   through `Pon`.
 4. `launch()` builds the launch-argument vector — operands from the params
    struct, computed values from the scratch members — and invokes the kernel
    with the grid `grid_calculator()` returns.
