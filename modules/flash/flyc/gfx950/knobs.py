@@ -150,6 +150,10 @@ class BwdDkDvKnobFields(FlycKVKnobs):
     num_stream_buffers: int | None = None
     waves_per_eu: int | None = None
     tight_registers: bool | None = None
+    # The AMDGPU machine scheduler (`amdgpu-sched-strategy`), e.g.
+    # "iterative-minreg"; "" is LLVM's default. Moves where the register
+    # allocator spills without changing what the kernel computes.
+    sched_strategy: str | None = None
 
     strides_constexpr: bool | None = None
 

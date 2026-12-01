@@ -1764,6 +1764,7 @@ def build_fmha_bwd_dkdv_gfx950_module_primary(meta, knobs):
     # One knob for the whole register-against-ILP trade; see
     # `BwdDkDvTileBody._row_reader` and `_with_register_pressure`.
     TIGHT_REGISTERS = knobs.tight_registers
+    SCHED_STRATEGY = knobs.sched_strategy or ""
     MASKED_STEPS = tuple(_masked_ks_steps(traits, HDIM_QK_FLOOR)) if PADDED_HEAD else ()
 
     # Everything the build depends on, so that two builds differing anywhere
@@ -2333,7 +2334,7 @@ def build_fmha_bwd_dkdv_gfx950_module_primary(meta, knobs):
             stride_b_batch,
             stride_b_head,
             stride_b_seq_q,
-            value_attrs=fmha.kernel_attrs(traits.BLOCK_SIZE, traits.WAVES_PER_EU),
+            value_attrs=fmha.kernel_attrs(traits.BLOCK_SIZE, traits.WAVES_PER_EU, sched_strategy=SCHED_STRATEGY),
         ).launch(
             # **Head on the fast axis, and measured rather than inherited.**
             # Every workgroup here streams the whole of Q and dO, so putting

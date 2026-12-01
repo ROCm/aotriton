@@ -363,6 +363,20 @@ _FEATURE_OVERRIDES = {
 }
 
 
+# **Which builds take a non-default machine scheduler.** Keyed on the whole
+# build (dtype, head_dim rung, causal, dropout, padded head, bias): the spills
+# it removes are a register-allocation outcome of one build, and a neighbouring
+# build of the same rung can spill nothing. Every entry is a measured win; an
+# entry that only lowers scratch without timing faster does not belong here.
+_SCHED_STRATEGY = {
+}
+
+
+def _sched_key(meta):
+    return (meta.dtype_str, meta.block_dmodel, bool(meta.causal), bool(meta.dropout),
+            bool(meta.padded_head), bool(meta.bias))
+
+
 def _geometry_for(block_dmodel, meta):
     """`(waves, waves_per_eu, shards, rows, block_q, tight)` for a build."""
     key = (block_dmodel, bool(meta.causal), bool(meta.bias))
@@ -553,6 +567,7 @@ class BwdDkDvKnobs(BwdDkDvKnobFields):
             ._with_geometry(meta)
             ._with_buffers(meta)
             ._with_register_pressure(meta)
+            ._with_scheduler(meta)
             ._checked_against_traits(meta)
         )
 
@@ -673,6 +688,12 @@ class BwdDkDvKnobs(BwdDkDvKnobFields):
         if self.tight_registers is not None:
             return self
         return replace(self, tight_registers=_geometry_for(meta.block_dmodel, meta)[5])
+
+    def _with_scheduler(self, meta):
+        """The machine scheduler, from `_SCHED_STRATEGY`; "" (LLVM's) elsewhere."""
+        if self.sched_strategy is not None:
+            return self
+        return replace(self, sched_strategy=_SCHED_STRATEGY.get(_sched_key(meta), ""))
 
     def _checked_against_traits(self, meta):
         """`resolve`'s last step: prove the traits are buildable, return `self`.
