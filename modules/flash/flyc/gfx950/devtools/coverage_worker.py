@@ -607,17 +607,22 @@ def fwd_candidates(group, cross_exact=False):
 
 
 class SplitCandidate(Candidate):
-    """Triton bwd_preprocess (delta) + flyc dK/dV + flyc dQ, each by its own policy."""
+    """Triton bwd_preprocess (delta) + flyc dK/dV + flyc dQ, each by its own policy.
 
-    def __init__(self, group, heads):
-        super().__init__("split")
+    With `label`, a variant of it named `split:<label>`: the dK/dV knobs take
+    `dkdv_overrides` on top of the policy (e.g. a machine scheduler), and dQ
+    and the preprocess are the policy's, so the variant times the dK/dV
+    change against plain `split` cell by cell."""
+
+    def __init__(self, group, heads, label="", dkdv_overrides=None):
+        super().__init__(f"split:{label}" if label else "split")
         self.heads = heads
         meta = group_meta(group, heads)
         self.hd = group["hd"]
         self.dkdv_meta = self.dq_meta = meta
         self.knobs = {}
         try:
-            self.dkdv_meta, self.knobs["dkdv"] = tuning_dkdv.plan(ARCH, meta)
+            self.dkdv_meta, self.knobs["dkdv"] = tuning_dkdv.plan(ARCH, meta, overrides=dkdv_overrides or None)
             # No dB: the fused candidate does not produce it either.
             self.dq_meta, self.knobs["dq"] = tuning_dq.plan(ARCH, meta, overrides={"store_db": False})
         except (ValueError, NotImplementedError) as e:
@@ -628,7 +633,7 @@ class SplitCandidate(Candidate):
         self.pre = None
 
     def build_id(self, sk=None):
-        return "split"
+        return self.name
 
     def knob_dict(self, sk=None):
         return {k: asdict(v) for k, v in self.knobs.items()}
@@ -669,8 +674,11 @@ class FusedCandidate(Candidate):
         return asdict(self.rungs[kv]["knobs"])
 
 
-def bwd_candidates(group, heads):
-    return [SplitCandidate(group, heads), FusedCandidate(group, heads)]
+def bwd_candidates(group, heads, dkdv_variants=()):
+    """The policy's split and fused backward, then one split per dK/dV variant
+    (`{"label": ..., "overrides": {...}}`)."""
+    return ([SplitCandidate(group, heads), FusedCandidate(group, heads)]
+            + [SplitCandidate(group, heads, v["label"], v["overrides"]) for v in dkdv_variants])
 
 
 # ---------------------------------------------------------------------------
@@ -691,7 +699,7 @@ def get_fwd_fn(c):
 
 def get_split_fns(c):
     if c.fns is None and c.build_error is None:
-        marker("COMPILE", "split")
+        marker("COMPILE", c.name)
         try:
             c.fns = (tuning_dkdv.builder(ARCH, c.dkdv_meta, c.knobs["dkdv"]),
                      tuning_dq.builder(ARCH, c.dq_meta, c.knobs["dq"]))
@@ -700,7 +708,7 @@ def get_split_fns(c):
             c.pre = bwd_preprocess
         except Exception as e:  # noqa: BLE001
             c.build_error = _short(e)
-        marker("COMPILED", "split")
+        marker("COMPILED", c.name)
     return c.fns
 
 
@@ -802,10 +810,14 @@ def run_compile(group, cands, done):
         for c in cands:
             jobs.append((c, None))
     else:
-        for split, fused in cands:
-            jobs.append((split, None))
-            for kv in fused.kv_ladder:
-                jobs.append((fused, kv))
+        # One candidate list per head count; each holds the split, the fused
+        # and any dK/dV variants (`bwd_candidates`).
+        for per_heads in cands:
+            for c in per_heads:
+                if isinstance(c, FusedCandidate):
+                    jobs.extend((c, kv) for kv in c.kv_ladder)
+                else:
+                    jobs.append((c, None))
     for c, kv in jobs:
         bid = c.build_id(kv)
         heads = getattr(c, "heads", 1)
@@ -832,7 +844,7 @@ def run_compile(group, cands, done):
                 if fn is None:
                     raise RuntimeError(c.build_error)
                 launch_fwd(fn, pb, like(pb.q), torch.empty(pb.lse_shape(), device="cuda"))
-            elif c.name == "split":
+            elif isinstance(c, SplitCandidate):
                 fns = get_split_fns(c)
                 if fns is None:
                     raise RuntimeError(c.build_error)
@@ -932,7 +944,7 @@ def run_check(group, cands, seqlens, done, policy_pick):
                                 c.stats = compiled_stats(fn, M)
                             res = judge_fwd(pb, o, lse)
                             stats = c.stats
-                        elif c.name == "split":
+                        elif isinstance(c, SplitCandidate):
                             fns = get_split_fns(c)
                             if fns is None:
                                 emit(dict(rec, status="BUILD_ERROR", error=c.build_error))
@@ -1126,7 +1138,7 @@ def run_time(group, cands, seqlens, done, check_status, policy_pick, contenders=
                         pb.lse_t = torch.full(pb.lse_shape(), math.sqrt(sk) + 3.0, device="cuda")
                         pb.delta_t = torch.empty(pb.lse_shape(), device="cuda")
                         pb.grads_t = (like(pb.q), like(pb.k), like(pb.v))
-                    if c.name == "split":
+                    if isinstance(c, SplitCandidate):
                         fns = get_split_fns(c)
                         if fns is None:
                             emit(dict(rec, status="BUILD_ERROR", error=c.build_error))
@@ -1251,6 +1263,10 @@ def main():
                    default=None,
                    help="time pass: JSON file of [kernel, hd, dtype, mask, feature, sq, sk, candidate] "
                         "rows; a cell times only its listed candidates")
+    p.add_argument("--dkdv_variants",
+                   default="[]",
+                   help='backward: JSON list of {"label": ..., "overrides": {dK/dV knob: value}}; each adds '
+                        'a split candidate named split:<label> beside the policy\'s')
     args = p.parse_args()
     OUT = args.out
     group = json.loads(args.group)
@@ -1259,9 +1275,11 @@ def main():
     if group["kernel"] == "fwd":
         cands = fwd_candidates(group, cross_exact=args.fwd_cross_exact)
     elif args.pass_name == "compile":
-        cands = [bwd_candidates(group, h) for h in (CHECK_HEADS, TIME_HEADS)]
+        cands = [bwd_candidates(group, h, json.loads(args.dkdv_variants)) for h in (CHECK_HEADS, TIME_HEADS)]
     else:
-        cands = bwd_candidates(group, CHECK_HEADS if args.pass_name == "check" else TIME_HEADS)
+        cands = bwd_candidates(group,
+                               CHECK_HEADS if args.pass_name == "check" else TIME_HEADS,
+                               json.loads(args.dkdv_variants))
     crashed = set(json.loads(args.crashed_builds))
     for c in (cands if group["kernel"] == "fwd" or args.pass_name != "compile" else [x for p in cands for x in p]):
         if isinstance(c, FusedCandidate):

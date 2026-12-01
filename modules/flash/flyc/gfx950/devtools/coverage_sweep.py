@@ -158,7 +158,8 @@ def run_group(group, pass_name, args, env, out_path, log_dir):
                 "--seqlens",
                 *map(str, args.seqlens),
                 *(["--fwd_cross_exact"] if args.fwd_cross_exact else []),
-                *(["--contenders", args.contenders] if args.contenders else [])]
+                *(["--contenders", args.contenders] if args.contenders else []),
+                *(["--dkdv_variants", args.dkdv_variants] if args.dkdv_variants else [])]
         t0 = time.time()
         rc, lines, stalled = run_worker(argv, env, log_path, args.stall_timeout, args.compile_timeout)
         if rc == 0 and not stalled:
@@ -206,6 +207,9 @@ def main():
     p.add_argument("--contenders",
                    default=None,
                    help="time pass: JSON file of the (group, cell, candidate) rows to time; others are not timed")
+    p.add_argument("--dkdv_variants",
+                   default=None,
+                   help='backward: JSON list of {"label": ..., "overrides": {...}} dK/dV variants (see coverage_worker)')
     p.add_argument("--fwd_cross_exact",
                    action="store_true",
                    help="forward: every geometry with the exact KV walk both on and off")
