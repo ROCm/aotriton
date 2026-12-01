@@ -56,7 +56,7 @@ public:
                     hipStream_t stream);
 
   // The image's knobs. Borrows the two views; allocates nothing.
-  Pon perf() const { return Pon(arch_common_, hsaco_specific_); }
+  Pon perf() const { return Pon::cat(arch_common_, hsaco_specific_); }
 
 private:
   std::string_view arch_common_;
