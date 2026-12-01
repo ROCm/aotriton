@@ -106,10 +106,12 @@ def plan(arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_k=None):
     require_head_dim(meta)
     entry = arch_module(_ARCH_MODULES, arch)
     if isinstance(overrides, dict) or overrides is None:
-        user = dict(overrides or {})
+        given = dict(overrides or {})
     else:
-        user = {f.name: getattr(overrides, f.name)
-                for f in fields(overrides) if getattr(overrides, f.name) is not None}
+        given = {f.name: getattr(overrides, f.name) for f in fields(overrides)}
+    # `None` is "the policy decides", in a dict as in a knobs object: it pins
+    # nothing, so it must not silence the rules on its knob either.
+    user = {k: v for k, v in given.items() if v is not None}
     meta, _ = entry.entry_plan(meta, overrides=user or None)
     rules = [r for r in variants(arch, meta) if not runtime_rules.overrides(r).keys() <= user.keys()]
     values = {'hdim_qk': meta.head_dim, 'max_seqlen_q': max_seqlen_q, 'max_seqlen_k': max_seqlen_k}

@@ -110,6 +110,17 @@ def test_gfx950_fwd_jit_padded_head_walk():
     assert _jit(128, CAUSAL_BOTTOM_RIGHT, max_seqlen_q=64, max_seqlen_k=64).hdim_qk_floor == 0
 
 
+def test_gfx950_fwd_jit_none_override_pins_nothing():
+    """`None` is "the policy decides" however the override is spelled, so the
+    sequence-length rule on that knob still applies."""
+    from gfx950.tuning_fwd import FmhaKnobs
+    values = dict(max_seqlen_q=64, max_seqlen_k=256)
+    expected = _jit(100, CAUSAL_NONE, **values)
+    assert expected.exact_kv_tiles is False
+    for overrides in ({'exact_kv_tiles': None}, FmhaKnobs(exact_kv_tiles=None)):
+        assert _jit(100, CAUSAL_NONE, overrides=overrides, **values) == expected
+
+
 def test_gfx950_fwd_jit_sequence_length_optima():
     def geometry(*args, **values):
         k = _jit(*args, **values)
