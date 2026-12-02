@@ -586,6 +586,23 @@ def _bias_slab_num_records_bytes(seqlen_q, seqlen_kv, stride_b_seq_q, elem_bytes
     return arith.minui(as_mlir_value(tight), as_mlir_value(loose))
 
 
+def _bias_grad_slab_num_records_bytes(seqlen_q, seqlen_kv, stride_db_seq_q, elem_bytes):
+    """Byte bound for a dB slab: `_bias_slab_num_records_bytes`'s, except that
+    a zero row stride bounds it at 0.
+
+    The two differ exactly where a bias and its gradient do. A bias may be a
+    broadcast (`expand()`, stride 0), so its bound has to stay `seqlen_k`
+    there. A dB never may (`check_score_tensor` refuses a zero-stride one), so
+    a zero `stride_db_seq_q` means the null tensor of a call that wants no bias
+    gradient -- and the gfx950 dQ kernel stores dB whenever there is a bias
+    (`store_db` follows BIAS_TYPE). An empty slab drops those stores; the
+    bias's bound would let them through to address 0.
+    """
+    tight = (seqlen_q * fx.Index(stride_db_seq_q) - fx.Index(stride_db_seq_q) + seqlen_kv) * fx.Index(elem_bytes)
+    untightened = seqlen_q * fx.Index(stride_db_seq_q) * fx.Index(elem_bytes)
+    return arith.minui(as_mlir_value(tight), as_mlir_value(untightened))
+
+
 def check_score_tensor(name, t, num_seqs, num_head_q, max_seqlen_q, max_seqlen_k, dtype, gradient=False):
     """Host check for a bias or dB tensor against the varlen bias contract.
 

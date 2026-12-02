@@ -238,7 +238,7 @@ from .dualwave_helpers import (
     ParitySoftmaxHelper,
     traits_cache_key,
     ParityStoreHelper,
-    _bias_slab_num_records_bytes,
+    _bias_grad_slab_num_records_bytes,
     _score_column_runs,
     check_score_tensor,
     exp2_wait_state,
@@ -428,7 +428,9 @@ class BwdDqKernelContext(ParityKernelContext):
             # or past `num_records`, and the bound below only shrinks, which
             # moves it further out of range rather than back into it.
             self.db_oob_off = self.seqlen_q_v * fx.Index(self.stride_db_seq_q)
-            # Bounded through the forward's own helper, and for its reason: a
+            # Bounded like the bias (`_bias_grad_slab_num_records_bytes`), and
+            # for its reason -- with one difference: a zero row stride is the
+            # null dB of a call without a bias gradient, and bounds at 0. A
             # BSHD caller's `stride_db_seq_q` is `num_heads * seqlen_k`, so
             # `seqlen_q * stride_db_seq_q` overshoots this head's slab by the
             # other heads of the last row -- which for the last (batch, head)
@@ -444,7 +446,7 @@ class BwdDqKernelContext(ParityKernelContext):
             self.db_rsrc = buffer_ops.create_buffer_resource(
                 self.DB,
                 max_size=False,
-                num_records_bytes=_bias_slab_num_records_bytes(
+                num_records_bytes=_bias_grad_slab_num_records_bytes(
                     self.seqlen_q_v, self.seqlen_kv_v, self.stride_db_seq_q, traits.BF16_BYTES
                 ),
                 base_byte_offset=as_mlir_value(
