@@ -73,6 +73,10 @@ BUILDS = {
     "d120_f16": (120, "f16"),
     "d256_bf16": (256, "bf16"),
     "d512_bf16": (512, "bf16"),
+    # f16 at the 512 rung: gfx950's dropout dK/dV build there miscompiled (wrong
+    # dK/dV) with the Philox multiply #273 introduced, and no other JIT test
+    # runs it with dropout.
+    "d512_f16": (512, "f16"),
 }
 DTYPES = {"bf16": torch.bfloat16, "f16": torch.float16}
 # Max abs error over the reference's max magnitude, floored at 1.
