@@ -43,6 +43,11 @@ FlycAttnFwdContext::flyc_idropout_p() const {
   return flyc_idropout_p_of(params->ENABLE_DROPOUT, params->dropout_p);
 }
 
+int32_t
+FlycAttnFwdContext::flyc_bias_zero_cols() const {
+  return 0;
+}
+
 float
 FlycAttnFwdContext::flyc_dropout_scale() const {
   return flyc_dropout_scale_of(params->ENABLE_DROPOUT, params->dropout_p);

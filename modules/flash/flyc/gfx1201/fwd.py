@@ -531,6 +531,10 @@ def build_flash_attn_func_aiw_module_primary(meta, knobs):
     # Host-side: `fp_mode` is const_expr, so this is a Python object the kernel
     # body captures rather than a traced value.
     fastmath = utils.FastMath(FP_MODE)
+    # Bias-free prefix tiles (bias_zero_cols) must round like biased ones, where
+    # the scale multiply cannot fuse into the following add.
+    fastmath_scale_nc = utils.FastMath(FP_MODE)
+    fastmath_scale_nc.flags = fastmath.flags & ~type(fastmath.flags).contract
 
     # Two softmax corrections, unconditional. Both come from AOTriton's
     # hard-won list and there is no reason to keep the un-corrected form
@@ -766,6 +770,7 @@ def build_flash_attn_func_aiw_module_primary(meta, knobs):
         stride_b_batch: fx.Int64,
         stride_b_head: fx.Int64,
         stride_b_seq_q: fx.Int64,
+        bias_zero_cols: fx.Int32,
     ):
         elem_type = elem_numeric_cls.ir_type
         elem_dtype = elem_numeric_cls
@@ -1464,7 +1469,7 @@ def build_flash_attn_func_aiw_module_primary(meta, knobs):
 
         loop_results = init_args
 
-        def kv_loop_body(kv_block_start, inner_iter_args, _MASK_STEPS, next_kv_start=None):
+        def kv_loop_body(kv_block_start, inner_iter_args, _MASK_STEPS, next_kv_start=None, _BIAS=True):
             """One KV tile. `_MASK_STEPS` is a Python bool resolved at trace
             time, so the masked and unmasked regions emit different code.
 
@@ -1586,9 +1591,12 @@ def build_flash_attn_func_aiw_module_primary(meta, knobs):
 
                 # Scale before the row max, so m_i lives in the scaled
                 # domain and the exponent is a plain subtract.
-                s_raw = [fastmath.mul(v, c_sm_scale_log2e) for v in s_raw]
+                if const_expr(BIAS_TYPE and not _BIAS):
+                    s_raw = [fastmath_scale_nc.mul(v, c_sm_scale_log2e) for v in s_raw]
+                else:
+                    s_raw = [fastmath.mul(v, c_sm_scale_log2e) for v in s_raw]
 
-                if const_expr(BIAS_TYPE):
+                if const_expr(BIAS_TYPE and _BIAS):
                     # ---- Bias, after the scale and before the mask ----
                     #
                     # After the scale because m_i and the exponent live in the
@@ -1954,7 +1962,17 @@ def build_flash_attn_func_aiw_module_primary(meta, knobs):
                 )
         else:
             # Region 1: tiles that are wholly live -- no masking emitted at all.
-            for kv_block_start, inner_iter_args in range(fx.Index(0), _full_end, BLOCK_N_OUT, init=init_args):
+            # With a bias, its first part covers the leading `bias_zero_cols`
+            # keys, where the caller guarantees the bias is exactly 0 (a key
+            # prefix mask): x + 0 == x, so that part skips the bias load and add.
+            _bias_from = fx.Index(0)
+            if const_expr(BIAS_TYPE):
+                _bz_end = (fx.Index(bias_zero_cols) // fx.Index(BLOCK_N_OUT)) * fx.Index(BLOCK_N_OUT)
+                _bias_from = fx.Index(_bz_end if _bz_end < _full_end else _full_end)
+                for kv_block_start, inner_iter_args in range(fx.Index(0), _bias_from, BLOCK_N_OUT, init=init_args):
+                    loop_results = yield kv_loop_body(kv_block_start, inner_iter_args, False, _BIAS=False)
+                init_args = loop_results
+            for kv_block_start, inner_iter_args in range(_bias_from, _full_end, BLOCK_N_OUT, init=init_args):
                 loop_results = yield kv_loop_body(kv_block_start, inner_iter_args, False)
 
             # Region 2: the tail, where columns can be past seqlen_k or past the
@@ -2111,6 +2129,7 @@ def build_flash_attn_func_aiw_module_primary(meta, knobs):
         stride_b_batch: fx.Int64,
         stride_b_head: fx.Int64,
         stride_b_seq_q: fx.Int64,
+        bias_zero_cols: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         nseq_idx = fx.Index(num_seqlens if num_seqlens != fx.Int32(0) else batch_size)
@@ -2170,6 +2189,7 @@ def build_flash_attn_func_aiw_module_primary(meta, knobs):
             stride_b_batch,
             stride_b_head,
             stride_b_seq_q,
+            bias_zero_cols,
             value_attrs=fmha.kernel_attrs(BLOCK_SIZE, sched_strategy=SCHED_STRATEGY),
         )
 
@@ -2243,6 +2263,7 @@ def build_flash_attn_func_aiw_module_primary(meta, knobs):
         window=None,
         varlen=None,
         bias=None,
+        bias_zero_cols=0,
         dropout_p=None,
         philox_seed=0,
         philox_offset1=None,
@@ -2307,6 +2328,7 @@ def build_flash_attn_func_aiw_module_primary(meta, knobs):
                 _sb0,
                 _sb1,
                 _sb2,
+                int(bias_zero_cols) if BIAS_TYPE else 0,
             ),
             _hold,
             stream,

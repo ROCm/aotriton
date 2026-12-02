@@ -221,6 +221,9 @@ def _flyc_fwd_disabled(f):
 # non-adjacent real positions (7-8 and the very last) are found correctly
 # regardless.
 @ati.scalar(['Workspace', 'BlockTable', 'block_table_stride'], options=[0])
+# `bias_zero_cols` is a runtime kernel argument with no operator operand yet;
+# AOT passes 0, so AOT kernels always take the full bias path.
+@ati.scalar('bias_zero_cols', 'i32', wires_to=ati.context_helper('flyc_bias_zero_cols'))
 #
 # --- the layout word, and the count derived from it ---------------------------
 #
