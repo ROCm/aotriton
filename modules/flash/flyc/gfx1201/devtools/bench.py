@@ -10,6 +10,8 @@
 dispatcher's plan: one body directly (`gfx1201.fwd_sharded:
 build_fwd_sharded_module_primary`), or a candidate next to the shipped one. `--save f.pt`
 stores the outputs; `--compare f.pt` reports whether they are bitwise equal.
+`--bias` times a bias build on a dense (B, H, Sq, Sk) bias (and dB for dQ); mind
+its size, B * H * Sq * Sk elements.
 Interleave old and new runs and take medians: the GPU is power-capped.
 """
 
@@ -47,6 +49,7 @@ def main():
     p.add_argument('--head_dim', type=int, default=128)
     p.add_argument('--causal', action='store_true')
     p.add_argument('--dtype', default='bf16', choices=['bf16', 'f16'])
+    p.add_argument('--bias', action='store_true', help='a bias build, with a dense (B, H, Sq, Sk) bias')
     p.add_argument('--builder', default=None, help='module:function with the dispatcher builder ABI')
     p.add_argument('--iters', type=int, default=20)
     p.add_argument('--reps', type=int, default=5, help='timed repetitions; the median is reported')
@@ -62,7 +65,8 @@ def main():
                              block_dmodel=None,
                              head_dim=a.head_dim,
                              dtype_str=a.dtype,
-                             causal_type=2 if a.causal else 0)
+                             causal_type=2 if a.causal else 0,
+                             bias=a.bias)
     meta, knobs = dispatcher.plan(arch, meta)
     if a.builder:
         module, func = a.builder.split(':')
@@ -77,6 +81,8 @@ def main():
     v = torch.randn_like(k)
     scale = a.head_dim ** -0.5
     common = dict(seqlen_k=sk, scale=scale)
+    if a.bias:
+        common['bias'] = torch.randn(a.batch, a.heads, a.seqlen, sk, device='cuda', dtype=dt)
     if a.kernel == 'fwd':
         o = torch.full_like(q, float('nan'))
         lse = torch.full((a.batch * a.heads, a.seqlen), float('nan'), device='cuda')
@@ -93,6 +99,11 @@ def main():
         if a.kernel == 'dq':
             dq = torch.full_like(q, float('nan'))
             outs = (dq,)
+            if a.bias:
+                # The dQ kernel's dB argument; gfx950 names it `db`.
+                db = torch.full_like(common['bias'], float('nan'))
+                common['db' if arch == 'gfx950' else 'dbias'] = db
+                outs = (dq, db)
 
             def run():
                 fn(q, k, v, do, dq, lse, delta, a.batch, a.seqlen, **common)
@@ -130,7 +141,7 @@ def main():
     pairs = causal_pairs(a.seqlen, sk) if a.causal else a.seqlen * sk
     flops = 2 * GEMMS[a.kernel] * a.batch * a.heads * pairs * a.head_dim
     print(f'{a.kernel} {arch} B{a.batch} H{a.heads} S{a.seqlen}/{sk} D{a.head_dim} causal={int(a.causal)} '
-          f'{a.dtype} nonfinite={nonfinite}: {ms:.3f} ms {flops / ms / 1e9:.1f} TFLOPS')
+          f'{a.dtype}{" bias" if a.bias else ""} nonfinite={nonfinite}: {ms:.3f} ms {flops / ms / 1e9:.1f} TFLOPS')
 
 
 if __name__ == '__main__':
