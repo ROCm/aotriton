@@ -80,13 +80,13 @@ def scores(ctx, s_accs, kv_start, masked, qt):
 @flyc.jit
 def _bias(ctx, s, kv_start, masked, qt):
     """After the scale (the max lives in base 2) and before the mask (a column
-    past seqlen_k stays -inf rather than -inf + bias). The row is clamped: a
+    past seqlen_k stays -inf rather than -inf + bias). Rows and columns are
+    local to the sequence (`ctx.b_base` is its slot). The row is clamped: a
     block's dead rows still run this load."""
     fm = ctx.fastmath
     elem = ctx.elem
     bq = ctx.q_rows[qt] if (ctx.q_row_i32s[qt] < ctx.seqlen_q) else fx.Index(0)
     b_row = ctx.b_base + bq * fx.Index(ctx.stride_b_seq_q)
-    b_col0 = ctx.k_row_off
     if const_expr(masked):
         # A masked tile reads one element at a time, its address clamped: a
         # group's eight columns can run past seqlen_k, and a v8 would issue the
@@ -96,7 +96,7 @@ def _bias(ctx, s, kv_start, masked, qt):
         for i in range_constexpr(len(s)):
             bcol = kv_i32 + fx.Int32(utils.acc_elem_column(i)) + klane_off
             bin_ = bcol < ctx.seqlen_k
-            bsafe = b_col0 + fx.Index(fx.Int32(bcol) if bin_ else fx.Int32(0))
+            bsafe = fx.Index(fx.Int32(bcol) if bin_ else fx.Int32(0))
             braw = fx.Float32(fx.as_dsl_value(tensor_io.load_elem(ctx.b_ptr, b_row + bsafe, elem)).to(fx.Float32))
             bs = fx.Float32(braw if bin_ else fx.Float32(0.0))
             s[i] = fm.add(s[i], fm.mul(bs, fx.Float32(LOG2E)))
@@ -105,7 +105,7 @@ def _bias(ctx, s, kv_start, masked, qt):
         for o in range_constexpr(len(s) // 8):
             c0 = (o // 2) * 32 + (o % 2) * 16
             bv = tensor_io.load_vec(ctx.b_ptr,
-                                    b_row + b_col0 + fx.Index(kv_start) + fx.Index(c0) + ctx.klane * fx.Index(8),
+                                    b_row + fx.Index(kv_start) + fx.Index(c0) + ctx.klane * fx.Index(8),
                                     fx.Index(0),
                                     8,
                                     elem)

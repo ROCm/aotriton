@@ -398,12 +398,13 @@ def build_fwd_sharded_module_primary(meta, knobs):
         _k_batch_v = fx.Index(k_batch)
         _q_row_off_v = fx.Index(q_row_off)
         _k_row_off_v = fx.Index(k_row_off)
-        # Bias (B, H, Sq, Sk): rows at the Q decode's offset, columns at the K one's.
+        # Bias (Z, Hq, Max_seqlen_q, Max_seqlen_k), the BHSS contract: slot z is
+        # the grid's sequence index, not either side's batch decode, and the rows
+        # and columns are local to the sequence (no Q or K token offset). Any
+        # stride on the first two axes, 0 included (a broadcast).
         if const_expr(tr.bias):
             ctx.b_ptr = utils.pointer_to_llvm_ptr(B)
-            ctx.b_base = (_q_batch_v * fx.Index(stride_b_batch)
-                          + head_q * fx.Index(stride_b_head)
-                          + _q_row_off_v * fx.Index(stride_b_seq_q))
+            ctx.b_base = fx.Index(z_i32) * fx.Index(stride_b_batch) + head_q * fx.Index(stride_b_head)
             ctx.stride_b_seq_q = stride_b_seq_q
 
         # Dropout: the Triton kernels' stream; this block's plane (philox.py).
@@ -467,7 +468,6 @@ def build_fwd_sharded_module_primary(meta, knobs):
         ctx.klane = klane
         ctx.seqlen_q = seqlen_q_i32
         ctx.seqlen_k = seqlen_k_i32
-        ctx.k_row_off = _k_row_off_v
 
         # The band, resolved per sequence (causal sentinels, VarlenBits bit 18
         # `principal_diagonal_choice`); i32 throughout, bounds go negative.

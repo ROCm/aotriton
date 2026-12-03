@@ -116,15 +116,6 @@ CASES = {
 
 # Known failures, per arch: `predicate(test, case_name, pass_name) -> reason or
 # None`, `test` one of 'bias', 'refusal'. Strict, so a fix shows up as an XPASS.
-def _gfx1201(test, case, pass_name):
-    if test == "refusal":
-        return "gfx1201 flyc has no BHSS shape or dB stride check yet"
-    if CASES[case].layout != "dense":
-        return ("gfx1201 flyc refuses a bias under varlen (host._refuse_varlen_bias), pending the "
-                "BHSS contract of https://github.com/ROCm/aotriton/pull/282")
-    return None
-
-
 def _gfx942(test, case, pass_name):
     if test == "refusal":
         return "gfx942 flyc has no BHSS shape or dB stride check"
@@ -135,7 +126,7 @@ def _gfx942(test, case, pass_name):
     return None
 
 
-KNOWN = {"gfx942": _gfx942, "gfx1201": _gfx1201}
+KNOWN = {"gfx942": _gfx942}
 
 
 def _expect(request, test, case, pass_name):

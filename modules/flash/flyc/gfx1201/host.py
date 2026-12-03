@@ -35,19 +35,14 @@ def _bias_args(bias_type, bias):
     return (fmha.ptr_arg(bias), bias.stride(0), bias.stride(1), bias.stride(2))
 
 
-def _refuse_varlen_bias(bias_type, varlen):
-    """Refuse a bias under a non-dense varlen word.
-
-    What a bias means under varlen is undefined until its semantics are settled:
-    the Triton kernels, the flyc arches and the padded (num_seqs, Hq, max_sq,
-    max_sk) proposal index it differently. Dense calls, including a dense word
-    carrying only the principal-diagonal bit, are unaffected."""
-    # TODO: unify with Triton kernel behavior after
-    # https://github.com/ROCm/aotriton/pull/282
-    if bias_type and not fmha.varlen_is_dense(varlen):
-        raise ValueError("gfx1201 flyc: a bias under varlen is undefined until its semantics are "
-                         "settled (https://github.com/ROCm/aotriton/pull/282); pass a dense "
-                         "call or no bias")
+def _check_bias(name, t, Q, batch_size, num_seqlens, max_seqlen_q, max_seqlen_k, gradient=False):
+    """The BHSS check (`fmha.check_score_tensor`) of a bias or dB, under any
+    VarlenBits word: `(Z, Hq, max_seqlen_q, max_seqlen_k)`, Z the grid's
+    sequence count (`num_seqlens` for a packed Q side, else `batch_size`), and
+    the max lengths the decode's. Sequence z reads slot z at rows and columns
+    local to it; a broadcast is a zero stride on axis 0 or 1."""
+    num_seqs = int(num_seqlens) or int(batch_size)
+    fmha.check_score_tensor(name, t, num_seqs, Q.shape[1], max_seqlen_q, max_seqlen_k, Q.dtype, gradient=gradient)
 
 
 def make_fwd_launch(launch,
@@ -88,7 +83,6 @@ def make_fwd_launch(launch,
               philox_seed_output=None,
               philox_offset_output=None):
         """Every kernel argument but the stream, in launch order."""
-        _refuse_varlen_bias(bias_type, varlen)
         seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
         ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("O", O)], q_heads=("O",))
         lse_p = fmha.lse_args(lse, seqlen_q, varlen, meta[0])
@@ -101,6 +95,8 @@ def make_fwd_launch(launch,
                                                           batch_size,
                                                           num_seqlens)
         bp, sb0, sb1, sb2 = _bias_args(bias_type, bias)
+        if bias_type:
+            _check_bias("bias", bias, Q, batch_size, num_seqlens, mq, mk)
         # `hold` keeps a materialised philox scalar alive across the launch;
         # see `fmha.u64_scalar`. Returned so the caller's frame owns it.
         ps, po1, po2, ip, dsc, hold = fmha.dropout_args(dropout,
@@ -205,7 +201,6 @@ def make_dq_launch(launch,
               bias=None,
               dbias=None):
         """Every kernel argument but the stream, in launch order."""
-        _refuse_varlen_bias(bias_type, varlen)
         seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
         ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("DO", DO), ("DQ", DQ)],
                                            q_heads=("DO", "DQ"))
@@ -228,6 +223,11 @@ def make_dq_launch(launch,
                                                         philox_offset2,
                                                         Q.device)
         bp, dbp, bs, dbs = fmha.bias_args(bias_type, True, bias, dbias, Q)
+        if bias_type:
+            _check_bias("bias", bias, Q, batch_size, num_seqlens, mq, mk)
+            # All three leading strides zero is the null dB, which the kernel
+            # never stores (`store_db`): no slot is shared, so it is not refused.
+            _check_bias("dB", dbias, Q, batch_size, num_seqlens, mq, mk, gradient=any(dbs))
         # Q, K, V, B, DO, DQ, DB, LSE, Delta: `ptrs` is (Q, K, V, DO, DQ), so the
         # bias splices in ahead of DO and dB joins DQ as the second output.
         return ((*ptrs[:3],
@@ -320,7 +320,6 @@ def make_bwd_dkdv_launch(launch,
               philox_offset2=0,
               bias=None):
         """Every kernel argument but the stream, in launch order."""
-        _refuse_varlen_bias(bias_type, varlen)
         seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
         ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("DO", DO), ("DK", DK), ("DV", DV)],
                                            q_heads=("DO",),
@@ -339,6 +338,8 @@ def make_bwd_dkdv_launch(launch,
                                                         stream)
         # No dB here (the dQ kernel's): the DB slot is discarded.
         bp, _, bs, _ = fmha.bias_args(bias_type, False, bias, None, Q)
+        if bias_type:
+            _check_bias("bias", bias, Q, batch_size, num_seqlens, mq, mk)
         # Q, K, V, B, DO, DK, DV, LSE, Delta.
         return ((*ptrs[:3],
                  bp,

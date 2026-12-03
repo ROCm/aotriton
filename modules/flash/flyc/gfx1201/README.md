@@ -135,17 +135,18 @@ switch-over: `v_prefetch_dist=0`, a `v_lds_layout` that does not match the
 prefetch distance, `row_subtiles=2` outside the main body, and K distance 0
 with shards.
 
-Bias under varlen is undefined until its semantics are settled: the Triton
-kernels, the flyc arches and the padded `(num_seqs, Hq, max_sq, max_sk)`
-proposal index it differently. Here the forward reads the packed bias column
-`k_row_off + k` and dQ and dK/dV read `k`. The JIT launch glue (`host.py`,
-`_refuse_varlen_bias`) refuses a bias under any non-dense varlen word with a
-`ValueError`, in all three kernels; dense calls, including a dense word that
-carries only the principal-diagonal bit, are unaffected. Through the AOT
-library the combination is not checked and is undefined behavior for the
-caller. The `test_varlen_bias_refused` tests hold the refusal.
-TODO: unify with Triton kernel behavior after
-https://github.com/ROCm/aotriton/pull/282.
+A bias, under varlen too, follows the BHSS contract (`include/aotriton/flash.h`,
+at `attn_fwd_params::B`; Triton's and gfx950's kernels): bias and dB are
+`(Z, Hq, Max_seqlen_q, Max_seqlen_k)`, Z the grid's sequence count (the batch
+of a dense call), and sequence z reads `B[z, h, i, j]` with `i` and `j` local to
+it. The forward, dQ (bias and dB) and dK/dV base the bias at slot z, the grid's
+sequence index rather than either side's batch decode, and add no Q or K token
+offset. A broadcast (1HSS, B1SS, 11SS) is a zero stride on axis 0 or 1, which
+the kernels honour as is. The JIT launch glue checks the shape, dtype and
+contiguous last axis, and refuses a dB whose zero stride on axis 0 or 1 is
+shared by more than one sequence or head (`fmha_utils.check_score_tensor`,
+shared with gfx950); a dB with all three leading strides zero is the null dB
+and is never stored. `../tests/test_varlen_bias.py` holds the contract.
 
 ## Lessons from the gfx1201 rewrite
 

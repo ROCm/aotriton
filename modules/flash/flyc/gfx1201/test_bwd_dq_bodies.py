@@ -60,12 +60,6 @@ from fmha_meta import FmhaInputMetadata  # noqa: E402
 
 HEAD_DIMS = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 384, 512)
 
-# A bias under varlen is undefined until its semantics are settled; the launch
-# glue refuses it (host._refuse_varlen_bias).
-# TODO: unify with Triton kernel behavior after
-# https://github.com/ROCm/aotriton/pull/282
-VARLEN_BIAS_REFUSED = "bias under varlen is undefined"
-
 
 @functools.cache
 def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=()):
@@ -83,7 +77,8 @@ def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=()):
 
 def _run(tag, key, args, dq, dbias, kwargs, db_owned=None):
     """One launch on NaN-filled dQ and dB; every owned element written. `db_owned`
-    lists the (row slice, column slice) blocks of dB a varlen launch owns."""
+    lists the blocks of dB (index tuples) a varlen launch owns: each sequence's
+    slot, its local rows and columns."""
     fn = _build(*key)[0]
     dq.fill_(float("nan"))
     if dbias is not None:
@@ -93,8 +88,8 @@ def _run(tag, key, args, dq, dbias, kwargs, db_owned=None):
     torch.cuda.synchronize()
     assert_written(tag, dQ=dq)
     if dbias is not None:
-        for rows, cols in db_owned or [(slice(None), slice(None))]:
-            assert_written(tag, dB=dbias[..., rows, cols])
+        for block in db_owned or [(...,)]:
+            assert_written(tag, dB=dbias[block])
 
 
 def _dense_case(head_dim,
@@ -208,19 +203,12 @@ def test_bias_no_db(head_dim):
     check_dq(f"dQ {tag}", dq, r["dq"], r["live"])
 
 
-def _varlen_case(head_dim,
-                 seqs,
-                 p=0,
-                 causal_type=0,
-                 window=None,
-                 bias=False,
-                 dropout=False,
-                 lse_layout="ht",
-                 refused=False):
+def _varlen_case(head_dim, seqs, p=0, causal_type=0, window=None, bias=False, dropout=False, lse_layout="ht"):
     """A compact batch of `seqs` (H4 Hk2), each sequence against its own fp64
-    reference, with each LSE variant of rows that see no key. The dropout stream's
-    planes are (sequence, head), its rows and columns local, pitched by the max
-    lengths. `refused`: the launch must raise the varlen-bias refusal instead."""
+    reference, with each LSE variant of rows that see no key. The bias (and dB) is
+    BHSS, (sequences, H, max_sq, max_sk) with rows and columns local to each
+    sequence. The dropout stream's planes are (sequence, head), its rows and
+    columns local, pitched by the max lengths."""
     h, hk = 4, 2
     cu_q, cu_k, varlen = varlen_batch(seqs, p, LSE_LAYOUTS[lse_layout])
     tq, tk = cu_q[-1], cu_k[-1]
@@ -231,7 +219,7 @@ def _varlen_case(head_dim,
     v = torch.randn_like(k)
     do = torch.randn_like(q)
     dq = torch.empty_like(q)
-    bias_t = torch.randn(1, h, tq, tk, device="cuda", dtype=torch.bfloat16) if bias else None
+    bias_t = torch.randn(len(seqs), h, mq, mk, device="cuda", dtype=torch.bfloat16) if bias else None
     keep_all = dropout_keep(len(seqs) * h, mq, mk).view(len(seqs), h, mq, mk) if dropout else None
     scale = head_dim ** -0.5
     lse = torch.empty(h, tq, device="cuda")
@@ -246,7 +234,7 @@ def _varlen_case(head_dim,
                           do[0, :, qs],
                           scale,
                           mask=band(causal_type, window, p, sq, sk),
-                          bias=None if bias_t is None else bias_t[0, :, qs, ks],
+                          bias=None if bias_t is None else bias_t[z, :, :sq, :sk],
                           keep=None if keep_all is None else keep_all[z, :, :sq, :sk])
         lse[:, qs], delta[:, qs], live[:, qs] = r["lse"], r["delta"], r["live"]
         refs.append((qs, ks, r))
@@ -255,44 +243,37 @@ def _varlen_case(head_dim,
         kw["window"] = window
     dbias = None
     if bias:
-        dbias = torch.empty(1, h, tq, tk, device="cuda", dtype=torch.bfloat16)
+        dbias = torch.empty(len(seqs), h, mq, mk, device="cuda", dtype=torch.bfloat16)
         kw["bias"] = bias_t
     if dropout:
         kw.update(dropout_kwargs())
     key = (head_dim, "bf16", causal_type, bias, dropout, h, ())
-    owned = [(qs, ks) for qs, ks, _ in refs]
+    owned = [(z, slice(None), slice(0, sq), slice(0, sk)) for z, (sq, sk) in enumerate(seqs)]
     for lse_name, lse_in in dead_lse_variants(lse, live):
         rows = (lse_in, delta)
         if lse_layout == "th":
             rows = tuple(t.t().contiguous() for t in rows)
         tag = f"{key} w={window} p={p} varlen lse={lse_name} {lse_layout}"
-        if refused:
-            with pytest.raises(ValueError, match=VARLEN_BIAS_REFUSED):
-                _run(tag, key, (q, k, v, do, dq, *rows, 1, mq), dq, dbias, kw, owned)
-            return
         _run(tag, key, (q, k, v, do, dq, *rows, 1, mq), dq, dbias, kw, owned)
         for z, (qs, ks, r) in enumerate(refs):
             check_dq(f"dQ {tag} seq{z}", dq[0, :, qs], r["dq"], r["live"])
             if bias:
-                check_dq(f"dB {tag} seq{z}", dbias[0, :, qs, ks], r["ds"])
+                check_dq(f"dB {tag} seq{z}", dbias[owned[z]], r["ds"])
 
 
 @pytest.mark.parametrize("lse_layout", tuple(LSE_LAYOUTS))
-@pytest.mark.parametrize("feature", ("plain", "dropout"))
+@pytest.mark.parametrize("feature", ("plain", "dropout", "bias"))
 @pytest.mark.parametrize("causal_type", (0, 2))
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
 def test_varlen(head_dim, causal_type, feature, lse_layout):
+    if feature == "bias" and causal_type:
+        pytest.skip("bias and causal are mutually exclusive")
     _varlen_case(head_dim,
                  SEQS,
                  causal_type=causal_type,
+                 bias=feature == "bias",
                  dropout=feature == "dropout",
                  lse_layout=lse_layout)
-
-
-@pytest.mark.parametrize("head_dim", HEAD_DIMS)
-def test_varlen_bias_refused(head_dim):
-    """A bias build launched on a compact batch raises before any launch."""
-    _varlen_case(head_dim, SEQS, bias=True, refused=True)
 
 
 @pytest.mark.parametrize("dropout", (False, True))

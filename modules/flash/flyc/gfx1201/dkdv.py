@@ -446,7 +446,7 @@ def build_dkdv_narrow_module_primary(meta, knobs):
             _, _, q_addr = utils.make_addr_pair(q_st, head_q, _q_batch_v, ctx.q_row_off, **_addr_kw_q)
             _, _, do_addr = utils.make_addr_pair(do_st, head_q, _q_batch_v, ctx.q_row_off, **_addr_kw_q)
             if const_expr(tr.bias):
-                ctx.b_head = _q_batch_v * fx.Index(stride_b_batch) + head_q * fx.Index(stride_b_head)
+                ctx.b_head = fx.Index(z_i32) * fx.Index(stride_b_batch) + head_q * fx.Index(stride_b_head)
                 ctx.stride_b_seq_q = stride_b_seq_q
             if const_expr(tr.dropout):
                 # The (batch, query head) plane's first offset, taken per

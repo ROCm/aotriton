@@ -54,7 +54,6 @@ from .jit_common import (  # noqa: F401
 import tuning_fwd  # noqa: E402
 from fmha_meta import FmhaInputMetadata  # noqa: E402
 
-from . import host  # noqa: E402
 from . import tuning_fwd as gfx1201_tuning_fwd  # noqa: E402
 
 # body -> the head dims (compiled tiles) the policy gives it.
@@ -173,7 +172,8 @@ def test_off_ladder(d, feature):
 
 
 def _check_varlen(tag, q, k, v, out, lse, cu_q, cu_k, scale, bias=None, mask_of=None, keep_of=None):
-    """Each sequence of a compact batch (HT LSE) against its own fp64 reference."""
+    """Each sequence of a compact batch (HT LSE) against its own fp64 reference;
+    `bias` is BHSS, sequence z's slot at local rows and columns."""
     h, hk = q.shape[1], k.shape[1]
     for z in range(len(cu_q) - 1):
         qs, ks = slice(cu_q[z], cu_q[z + 1]), slice(cu_k[z], cu_k[z + 1])
@@ -182,47 +182,19 @@ def _check_varlen(tag, q, k, v, out, lse, cu_q, cu_k, scale, bias=None, mask_of=
                                      k[0, :, ks].repeat_interleave(h // hk, 0),
                                      v[0, :, ks].repeat_interleave(h // hk, 0),
                                      scale,
-                                     bias=None if bias is None else bias[0, :, qs, ks],
+                                     bias=None if bias is None else bias[z, :, :sq, :sk],
                                      keep=None if keep_of is None else keep_of(z, sq, sk),
                                      mask=None if mask_of is None else mask_of(sq, sk))
         check_fwd(f"{tag} seq{z}", out[0, :, qs], lse[:, qs], ref, ref_lse)
 
 
-# A bias under varlen is undefined until its semantics are settled; the launch
-# glue refuses it (host._refuse_varlen_bias).
-# TODO: unify with Triton kernel behavior after
-# https://github.com/ROCm/aotriton/pull/282
-VARLEN_BIAS_REFUSED = "bias under varlen is undefined"
-
-
-def test_varlen_bias_refusal_is_varlen_only():
-    """Only a non-dense varlen word refuses a bias: `varlen=None` and dense words,
-    under either principal diagonal, pass."""
-    for varlen in (None, dense_varlen(0), dense_varlen(1)):
-        host._refuse_varlen_bias(1, varlen)
-    _, _, varlen = varlen_batch(SEQS)
-    host._refuse_varlen_bias(0, varlen)
-    with pytest.raises(ValueError, match=VARLEN_BIAS_REFUSED):
-        host._refuse_varlen_bias(1, varlen)
-
-
-@pytest.mark.parametrize("head_dim", ALL_HEAD_DIMS)
-def test_varlen_bias_refused(head_dim):
-    """A bias build launched on a compact batch raises before any launch."""
-    _varlen_case(head_dim, 0, "bias", refused=True)
-
-
-@pytest.mark.parametrize("feature", ("plain", "dropout"))
+@pytest.mark.parametrize("feature", ("plain", "bias", "dropout"))
 @pytest.mark.parametrize("causal_type", (0, 2))
 @pytest.mark.parametrize("head_dim", ALL_HEAD_DIMS)
 def test_varlen(head_dim, causal_type, feature):
-    _varlen_case(head_dim, causal_type, feature)
-
-
-def _varlen_case(head_dim, causal_type, feature, refused=False):
-    """A compact batch (H4 Hk2): the dropout stream's planes are (sequence, head),
-    its rows and columns local, pitched by the max lengths. `refused`: the launch
-    must raise the varlen-bias refusal instead."""
+    """A compact batch (H4 Hk2): the bias is BHSS, (sequences, H, max_sq, max_sk)
+    with rows and columns local to each sequence; the dropout stream's planes are
+    (sequence, head), its rows and columns local, pitched by the max lengths."""
     bias, dropout = feature == "bias", feature == "dropout"
     if bias and causal_type:
         pytest.skip("bias and causal are mutually exclusive")
@@ -236,7 +208,7 @@ def _varlen_case(head_dim, causal_type, feature, refused=False):
     v = torch.randn_like(k)
     out = torch.empty_like(q)
     lse = torch.empty(h, tq, device="cuda")
-    bias_t = torch.randn(1, h, tq, tk, device="cuda", dtype=torch.bfloat16) if bias else None
+    bias_t = torch.randn(len(SEQS), h, mq, mk, device="cuda", dtype=torch.bfloat16) if bias else None
     kw = dict(seqlen_k=mk, num_seqlens=len(SEQS), varlen=varlen, scale=head_dim ** -0.5)
     keep_of = None
     if bias:
@@ -249,10 +221,6 @@ def _varlen_case(head_dim, causal_type, feature, refused=False):
             return keep_all[z, :, :sq, :sk]
     key = (head_dim, "bf16", causal_type, bias, dropout, h)
     tag = f"{key} varlen"
-    if refused:
-        with pytest.raises(ValueError, match=VARLEN_BIAS_REFUSED):
-            _run(tag, key, BODY_OF[head_dim], (q, k, v, 1, mq), out, lse, **kw)
-        return
     _run(tag, key, BODY_OF[head_dim], (q, k, v, 1, mq), out, lse, **kw)
     _check_varlen(tag,
                   q,

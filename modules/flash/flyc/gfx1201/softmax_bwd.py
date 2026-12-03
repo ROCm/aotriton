@@ -119,13 +119,13 @@ def p_ds(ctx, qs, operands):
 
 @flyc.jit
 def _bias(ctx, s, q_row, q_ok):
-    """After the scale, before exp2, as in the forward (bias * log2(e)). Both
-    indices clamped: a dead row or column still loads, the mask removes it."""
+    """After the scale, before exp2, as in the forward (bias * log2(e)). BHSS: slot z, local row and column
+    (`ctx.b_head` is the slot and head). Both clamped: a dead row or column still loads, the mask removes it."""
     fm = ctx.fastmath
     kv_row = ctx.kv_row
     bq = fx.Index(q_row) if q_ok else fx.Index(0)
     bk = kv_row if (ctx.kv_row_i32 < ctx.seqlen_k) else fx.Index(0)
-    boff = ctx.b_head + (ctx.q_row_off + bq) * fx.Index(ctx.stride_b_seq_q) + bk
+    boff = ctx.b_head + bq * fx.Index(ctx.stride_b_seq_q) + bk
     bv = fx.Float32(fx.as_dsl_value(tensor_io.load_elem(ctx.b_ptr, boff, ctx.elem)).to(fx.Float32))
     return fm.add(s, fm.mul(bv, fx.Float32(LOG2E)))
 

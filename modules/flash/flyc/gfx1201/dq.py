@@ -418,18 +418,20 @@ def build_dq_module_primary(meta, knobs):
         _q_gate = q_ap.rows.gate(q_row, q_row_in_tile)
         _q_in = _q_gate[0]
 
-        # Bias and dB (B, H, Sq, Sk): one row per lane, at the absolute Q row
-        # (clamped: a dead row still runs the loads), columns from the row's
-        # start. dB is wanted iff its strides are not all zero (a null DB).
+        # Bias and dB (Z, Hq, Max_seqlen_q, Max_seqlen_k), the BHSS contract:
+        # slot z is the grid's sequence index, and the row (clamped: a dead row
+        # still runs the loads) and the columns are local to the sequence. One
+        # row per lane. dB is wanted iff its strides are not all zero (a null DB).
         if const_expr(tr.bias):
             _bq = fx.Index(q_row) if _q_in else fx.Index(0)
+            _seq_v = fx.Index(z_i32)
             ctx.b_ptr = utils.pointer_to_llvm_ptr(B)
-            ctx.b_row = (_q_batch_v * fx.Index(stride_b_batch)
+            ctx.b_row = (_seq_v * fx.Index(stride_b_batch)
                          + head_q * fx.Index(stride_b_head)
-                         + (_q_row_off_v + _bq) * fx.Index(stride_b_seq_q))
-            ctx.db_row = (_q_batch_v * fx.Index(stride_db_batch)
+                         + _bq * fx.Index(stride_b_seq_q))
+            ctx.db_row = (_seq_v * fx.Index(stride_db_batch)
                           + head_q * fx.Index(stride_db_head)
-                          + (_q_row_off_v + _bq) * fx.Index(stride_db_seq_q))
+                          + _bq * fx.Index(stride_db_seq_q))
             ctx.db_ptr = utils.pointer_to_llvm_ptr(DB)
             ctx.store_db = ((fx.Int64(stride_db_batch) != fx.Int64(0))
                             | (fx.Int64(stride_db_head) != fx.Int64(0))
