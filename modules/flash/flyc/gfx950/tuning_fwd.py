@@ -938,11 +938,15 @@ def _seqlen_optima_128(meta: FmhaInputMetadata, windowed):
             yield ati.derives('exact_kv_tiles', to=False, when=long_q_long_k)
 
 
-# Tiles 64, 192 and 256 (2026-11-24 sweep, same method as 128 over every
-# other tile: 242 functionals' Sq x Sk grids, one full run, two racing runs;
-# causal bottom-right re-swept on the window build). Forward cells within 3%
-# of the best build over all 28600: 90.2% (policy when swept) -> 93.9%; no
-# functional worse; the other tiles keep their one build.
+# BLOCK_DMODEL 64, 192 and 256 (2026-11-24 sweep, same method as 128, over
+# every other BLOCK_DMODEL: 242 functionals' Sq x Sk grids, one full run, two
+# racing runs; causal bottom-right re-swept on the window build). Forward cells
+# within 3% of the best build over all 28600: 90.2% (policy when swept) ->
+# 93.9%; no functional worse. Per BLOCK_DMODEL, cells within 3% (policy ->
+# best rule set): 32 99.5 -> 99.5, 64 85.6 -> 96.3, 96 98.0 -> 98.4,
+# 160 99.5 -> 99.5, 192 78.0 -> 93.4, 224 96.1 -> 98.2 (geomean gain ~0.3%,
+# under the 3% bar), 256 84.4 -> 97.6, 384 98.5 -> 99.4, 512 99.5 -> 99.5.
+# Only 64, 192 and 256 cleared the bar; the others keep their one build.
 def _seqlen_optima_64(meta: FmhaInputMetadata, windowed):
     """Tile 64: short Q takes BLOCK_M 64, long Q over short K family A."""
     if windowed:

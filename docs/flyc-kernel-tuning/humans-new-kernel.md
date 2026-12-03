@@ -158,6 +158,12 @@ each.
 - **The acceptance bar used so far:** keep a change only if it is at least 3%
   faster in geomean over the group's cells and no cell is more than 3%
   slower. Write the geomean and the worst cell next to the table entry.
+- **Sweep every group, then record the ones that got no rule.** The gfx950
+  forward sweep covered every `BLOCK_DMODEL` rung. Only 64/128/192/256 cleared
+  the bar; at the others the one build was already within 3% of the best on
+  96-99.5% of cells. The comment above `_SEQLEN_OPTIMA` gives the per-rung
+  numbers, so a missing table entry reads as "measured, not needed" rather
+  than "never measured".
 - **Compare like with like.** Within one process, interleave the arms and
   alternate their order: a fixed slot in a round carries its own bias.
 - **Accuracy first.** The default configuration never trades precision for
