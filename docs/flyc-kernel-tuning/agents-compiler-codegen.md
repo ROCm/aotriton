@@ -48,6 +48,10 @@ Rationale is in [humans-compiler-codegen.md](humans-compiler-codegen.md).
 - The generator never calls a description's `build`.
 - `runtime_rules.verify` passes, so the boxes partition the domain and AOT's
   pick equals JIT's at every refinement cell.
+- Each build's selector branch stays an OR of ANDs of single-value bounds,
+  each bound a rule's `when` or its negation. That form is what lets any
+  Boolean combination of rule conditions reach C++ (rationale:
+  humans-compiler-codegen.md, "Why this form").
 - `KernelSignature.psel_section` is read only after
   `DedupPonRegistry.finalize` (it raises otherwise).
 - Generation is deterministic: indices follow `gen_functionals` order.

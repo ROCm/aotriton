@@ -78,6 +78,33 @@ there is no "no kernel" path. Each bound is spelled with whichever constant has
 more trailing zero bits (`<= 64` rather than `< 65`, `> 96` rather than
 `>= 97`, `< 1024` rather than `<= 1023`), because people read these files.
 
+#### Why this form: rule conditions in, OR of ANDs out
+
+Each build's branch condition is an OR of ANDs (`Σ_OR Π_AND`, disjunctive
+normal form), and every comparison in it traces back to one `ati.derives`: its
+`when`, or the negation of its `when`. In the example above, `hdim_qk <= 224`
+is the head-dim floor rule's `when`. `max_seqlen_q > 32` and `max_seqlen_k >
+128 && max_seqlen_q <= 32` are the two disjoint pieces of the negated
+short-sequence rule, "NOT (`max_seqlen_q <= 32` AND `max_seqlen_k <= 128`)".
+`builds` produces these conditions by cutting every runtime value at every
+bound any rule mentions. Each cell of that grid is a conjunction, cells with
+the same override set are merged, and the branch for a build is the
+disjunction of its cells.
+
+That is the reason to trust the design's expressiveness:
+
+- Any Boolean combination of the rules' conditions, with AND, OR and NOT,
+  can be written in this form. A policy is therefore never limited by what
+  the selector can say. It is limited only by its atoms, which are interval
+  comparisons on one runtime value each.
+- A policy author never writes the OR of ANDs. They write independent rules,
+  one knob and one `when` each. The generator does the Boolean algebra, and
+  `verify` proves that the result partitions every call and agrees with JIT.
+- Richer `when` grammars (an OR inside one rule, or the CNF "3-SAT" rules
+  under [Common extensions](#3-common-extensions)) leave the selector
+  unchanged. They change which cells a rule holds on, not the shape of the
+  output.
+
 A runtime value's C++ expression comes from the kernel's own argument wiring
 (`kdesc.runtime_value_cxx`): a params field or a context helper's cached
 result. In `AOTRITON_BUILD_FOR_TUNING` builds, a tuner's Manual

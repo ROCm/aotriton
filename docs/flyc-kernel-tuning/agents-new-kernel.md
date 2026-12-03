@@ -37,6 +37,9 @@ AOTriton and giving it a tuned schedule. Rationale is in
 
 - Yield `ati.derives('<knob>', to=<literal>, when=<pred or tuple of preds>)`.
   Predicates are `ati.eq/lt/le/gt/ge('<runtime value>', <int>)` only.
+- `when` forms: one predicate; a tuple of predicates (AND, including two on
+  the same value for a range); `None` (every call of the functional). An OR is
+  several rules with the same knob and value, each excluding the others' calls.
 - Runtime values: only names in the family's `RUNTIME_VALUES` (flash:
   `fmha_meta.py`; `hdim_qk`, `max_seqlen_q`, `max_seqlen_k`). Each must be an
   `i32` `@ati.scalar` of the kernel.
