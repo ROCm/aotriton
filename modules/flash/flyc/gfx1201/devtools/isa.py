@@ -12,9 +12,10 @@ through the dispatchers, and a diff of two such dumps.
 
 `dump` compiles every build of the matrix through `tuning_<kernel>.plan` (the
 knobs the policy ships, plus a build's overrides) and `tuning_<kernel>.builder`,
-each in its own process with `FLYDSL_DUMP_IR` on, and keeps `22_final_isa.s`
-as `<out>/<build>.s` and the final LLVM IR, debug metadata stripped, as
-`<out>/<build>.ll`. One tiny launch per build: compiling is the point. `--flyc`
+each in its own process with `FLYDSL_DUMP_IR` on, and keeps `NN_final_isa.s`
+as `<out>/<build>.s` and the final LLVM IR (`NN_llvm_ir.ll`), debug metadata
+stripped, as `<out>/<build>.ll`. The stage number NN depends on the FlyDSL
+release's pass list (22 and 21 on 0.4.2, 17 and 16 on 0.5.4). One tiny launch per build: compiling is the point. `--flyc`
 builds another tree's kernels (an older commit's worktree), so two commits
 compare build by build. `--jobs` builds run at once, launched round robin on
 `--gpus`.
@@ -286,12 +287,13 @@ def dump(flyc, kernels, out, which, jobs, gpus, only=None):
         while procs and (block or len(procs) >= jobs):
             p, name, tmp = procs.pop(0)
             rc = p.wait()
-            isa = [os.path.join(r, f) for r, _, fs in os.walk(tmp) for f in fs if f == '22_final_isa.s']
+            isa = [os.path.join(r, f) for r, _, fs in os.walk(tmp) for f in fs if f.endswith('_final_isa.s')]
             if rc or len(isa) != 1:
                 failed.append((name, rc, len(isa)))
             else:
                 shutil.copy(isa[0], os.path.join(out, name + '.s'))
-                strip_debug(os.path.join(os.path.dirname(isa[0]), '21_llvm_ir.ll'), os.path.join(out, name + '.ll'))
+                ll = [f for f in os.listdir(os.path.dirname(isa[0])) if f.endswith('_llvm_ir.ll')]
+                strip_debug(os.path.join(os.path.dirname(isa[0]), ll[0]), os.path.join(out, name + '.ll'))
             shutil.rmtree(tmp, ignore_errors=True)
             if not block:
                 break

@@ -437,8 +437,9 @@ caught it, and what to check before the next move.
 ### Checking that options reach LLVM
 
 - JIT with `FLYDSL_DUMP_IR=1 FLYDSL_DUMP_DIR=<dir>` and
-  `FLYDSL_RUNTIME_ENABLE_CACHE=0` writes `21_llvm_ir.ll` and
-  `22_final_isa.s` per kernel.
+  `FLYDSL_RUNTIME_ENABLE_CACHE=0` writes `NN_llvm_ir.ll` and
+  `NN_final_isa.s` per kernel. NN follows the release's pass list: 21 and 22
+  on 0.4.2, 16 and 17 on 0.5.4.
 - In the IR, check the function attributes (`"amdgpu-waves-per-eu"`,
   `"amdgpu-flat-work-group-size"`, `denormal_fpenv`, `passthrough` entries)
   and the `fast`/`contract` flags on `fmul`/`fadd`/`fma`/`maxnum`.
