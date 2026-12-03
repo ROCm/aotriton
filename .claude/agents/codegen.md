@@ -98,13 +98,17 @@ C++ runtime reconstruction → AKS2 lookup. Any break in this chain is a bug.
 ### FlyDSL (flyc) kernels
 
 A flyc description (`modules/flash/aot/flyc_*.py`, `@ati.flyc.kernel`) returns
-`(build, asdict(knobs))`. The generator only reads the knob dict: `flyc_source`
+`tuning_<k>.aot_builds(arch, meta)`: `(build, asdict(knobs))`, or one
+`(boxes, build, knobs)` per build when per-call rules give the functional
+several (`ir/runtime_rules.py`, `ir/flyc/builds.py`). The generator only reads the knob dict: `flyc_source`
 (kernel file relative to `modules/<family>/flyc/`, e.g. `gfx950/fwd.py`) and
 `flyc_kernel_name` locate the kernel for `ir/flyc/kdesc.py`, and the rest becomes
 the psel the C++ `grid_calculator()` reads (`block_m`, `block_kv`,
 `GRID_AXIS_ORDER`). Knobs come from the unified entries in
 `modules/flash/flyc/tuning_*.py`, which must stay flydsl-free; see
-`docs/FlyDSL.md`.
+`docs/FlyDSL.md`. Before changing the flyc selector, build naming or knob
+storage (`codegen/flytune.py`, `codegen/flyc.py`, `DedupPonRegistry`, `Pon`),
+read `docs/flyc-kernel-tuning/agents-compiler-codegen.md`.
 
 ### Kernel sources are not build dependencies
 

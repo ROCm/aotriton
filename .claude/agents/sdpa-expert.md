@@ -52,9 +52,10 @@ FlyDSL ("flyc") attention kernels live in `modules/flash/flyc/` (see `docs/FlyDS
 ```
 modules/flash/flyc/
 ├── tuning_fwd.py, tuning_dq.py, tuning_dkdv.py
-│                                 # unified entries: resolve_knobs(arch, meta,
-│                                 #   *, overrides=None) (AOT), plan(arch, meta,
-│                                 #   *, overrides=None) -> (meta, knobs) (JIT),
+│                                 # unified entries: aot_builds(arch, meta) (AOT;
+│                                 #   one or several builds), plan(arch, meta, *,
+│                                 #   overrides=None, max_seqlen_q, max_seqlen_k)
+│                                 #   -> (meta, knobs) (JIT), resolve_knobs,
 │                                 #   builder(arch, meta, knobs), arches()
 ├── fmha_meta.py                  # FmhaInputMetadata: the one input metadata,
 │                                 #   every kernel and arch; causal_type only
@@ -81,6 +82,10 @@ them from `plan`. Masking is `causal_type` (AOTriton's CAUSAL_TYPE); gfx950's
 non-window causal build is bottom-right, so it refuses 1. JIT tests run from
 `modules/flash/flyc` (`python -m pytest tests`, one GPU per suite) with
 `ROCM_PATH=$(rocm-sdk path --root)` and `AOTRITON_FLYDSL_KERNEL_ROOT` set.
+
+Tuning a flyc kernel (knobs, per-call `variants(meta)` rules, the coverage
+sweep, acceptance bar): read `docs/flyc-kernel-tuning/agents-new-kernel.md`
+before changing a `tuning_*.py` or a knobs class.
 
 ## SDPA math reference
 

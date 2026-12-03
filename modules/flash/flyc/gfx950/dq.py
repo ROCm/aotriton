@@ -238,8 +238,9 @@ from .dualwave_helpers import (
     ParitySoftmaxHelper,
     traits_cache_key,
     ParityStoreHelper,
-    _bias_slab_num_records_bytes,
+    _bias_grad_slab_num_records_bytes,
     _score_column_runs,
+    check_score_tensor,
     exp2_wait_state,
     mfma_operand_wait_state,
     wire_ptr,
@@ -427,7 +428,9 @@ class BwdDqKernelContext(ParityKernelContext):
             # or past `num_records`, and the bound below only shrinks, which
             # moves it further out of range rather than back into it.
             self.db_oob_off = self.seqlen_q_v * fx.Index(self.stride_db_seq_q)
-            # Bounded through the forward's own helper, and for its reason: a
+            # Bounded like the bias (`_bias_grad_slab_num_records_bytes`), and
+            # for its reason -- with one difference: a zero row stride is the
+            # null dB of a call without a bias gradient, and bounds at 0. A
             # BSHD caller's `stride_db_seq_q` is `num_heads * seqlen_k`, so
             # `seqlen_q * stride_db_seq_q` overshoots this head's slab by the
             # other heads of the last row -- which for the last (batch, head)
@@ -443,17 +446,11 @@ class BwdDqKernelContext(ParityKernelContext):
             self.db_rsrc = buffer_ops.create_buffer_resource(
                 self.DB,
                 max_size=False,
-                num_records_bytes=_bias_slab_num_records_bytes(
+                num_records_bytes=_bias_grad_slab_num_records_bytes(
                     self.seqlen_q_v, self.seqlen_kv_v, self.stride_db_seq_q, traits.BF16_BYTES
                 ),
                 base_byte_offset=as_mlir_value(
-                    self._slab_byte_base(
-                        self.stride_db_batch,
-                        self.stride_db_head,
-                        self.stride_db_seq_q,
-                        self.q_row_off,
-                        self.q_head_idx,
-                    )
+                    self._score_slab_byte_base(self.stride_db_batch, self.stride_db_head, self.q_head_idx)
                 ),
             )
 
@@ -538,7 +535,8 @@ class BwdDqKernelContext(ParityKernelContext):
         super().init_tile_bounds(**kwargs)
         traits = self.traits
         if const_expr(traits.CAUSAL):
-            # `causal_end_raw_i32` is `q_start + BLOCK_M + delta_i32`, and
+            # `causal_end_raw_i32` is `min(q_start + BLOCK_M, seqlen_q) +
+            # delta_i32` (see `ParityKernelContext.init_tile_bounds`), and
             # `delta_i32` is the resolved *right* bound under a window -- which
             # is why re-pointing it generalises the tile count as well as the
             # mask.
@@ -1764,6 +1762,8 @@ def build_fmha_bwd_dq_gfx950_module_primary(meta, knobs):
         # `bits == 0`, which the decode answers with dense addressing; a dense
         # word (`fmha.varlen_dense`) differs only in bits 18:16.
         _vl = fmha.varlen_args(bool(knobs.strides_constexpr), varlen, seqlen_q, seqlen_k, Q, batch_size, num_seqlens)
+        # The grid's sequence count: the bias and dB batch extent.
+        num_seqs = int(num_seqlens) or int(batch_size)
 
         # **`(batch * heads, tokens)`, and the shape is shared with dK/dV.**
         # Both backward kernels take the same two row tensors and read them
@@ -1802,22 +1802,13 @@ def build_fmha_bwd_dq_gfx950_module_primary(meta, knobs):
         if db is not None and not STORE_DB:
             raise ValueError("this build was not compiled for dB; pass store_db=True to the knobs")
         if db is not None:
-            # **dB follows Q's batch and row layout, not a dense one.** Its
-            # descriptor is rebased at the same `(batch, head, row origin)` dQ
-            # uses, so under a packed Q the rows are packed too and the batch
-            # extent is Q's. Only the KV axis is sized independently, to
-            # `max_seqlen_k`, because a row's live columns are a per-sequence
-            # prefix of it.
-            want = (int(Q.shape[0]), num_head_q, int(Q.shape[2]), int(seqlen_k))
-            if tuple(db.shape) != want:
-                raise ValueError(
-                    f"dB must follow Q's batch and row layout with a seqlen_k column axis, {want}; "
-                    f"got {tuple(db.shape)}"
-                )
-            if db.stride(3) != 1:
-                raise ValueError(f"dB needs a contiguous seqlen_k axis; strides are {tuple(db.stride())}")
-            if db.dtype != Q.dtype:
-                raise ValueError(f"dB must match Q's dtype ({Q.dtype}), got {db.dtype}")
+            # **dB is the bias's gradient, so it has the bias's shape and its
+            # addressing**: rows and columns local to each sequence, one slot
+            # per sequence (`bwd_kernel_dq.py`). A slot shared through a zero
+            # stride is refused: the sequences (or heads) sharing it would
+            # race on the same rows where the right answer is their sum. See
+            # `check_score_tensor`.
+            check_score_tensor("dB", db, num_seqs, num_head_q, _vl[5], _vl[6], Q.dtype, gradient=True)
         # **The seed and offset the forward *reported*, not what its caller
         # passed.** Under a captured graph the caller's offset is a pointer the
         # forward re-reads, so the two need not be equal -- and the mask has to
@@ -1851,11 +1842,7 @@ def build_fmha_bwd_dq_gfx950_module_primary(meta, knobs):
             # believes it is being applied.
             raise ValueError("this build was not compiled for bias; pass bias=True to the builder")
         if bias is not None:
-            want = (int(Q.shape[0]), num_head_q, int(Q.shape[2]), int(seqlen_k))
-            if tuple(bias.shape) != want:
-                raise ValueError(f"bias must follow Q's batch and row layout, {want}; got {tuple(bias.shape)}")
-            if bias.stride(3) != 1:
-                raise ValueError(f"bias needs a contiguous seqlen_k axis; strides are {tuple(bias.stride())}")
+            check_score_tensor("bias", bias, num_seqs, num_head_q, _vl[5], _vl[6], Q.dtype)
         bias_t = bias if bias is not None else DQ
         # `_seq_q` is the *query* axis, matching `stride_db_seq_q` two lines
         # down and the 24 other occurrences the rename settled on. `_seq`

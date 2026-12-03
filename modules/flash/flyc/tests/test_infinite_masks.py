@@ -73,6 +73,10 @@ BUILDS = {
     "d120_f16": (120, "f16"),
     "d256_bf16": (256, "bf16"),
     "d512_bf16": (512, "bf16"),
+    # f16 at the 512 rung: gfx950's dropout dK/dV build there miscompiled (wrong
+    # dK/dV) with the Philox multiply #273 introduced, and no other JIT test
+    # runs it with dropout.
+    "d512_f16": (512, "f16"),
 }
 DTYPES = {"bf16": torch.bfloat16, "f16": torch.float16}
 # Max abs error over the reference's max magnitude, floored at 1.
@@ -104,7 +108,9 @@ def _shape_id(s):
 
 
 @functools.cache
-def _build(pass_name, build, causal_type, bias, dropout):
+def _build(pass_name, build, causal_type, bias, dropout, runtime=()):
+    """`runtime`: the call's `(name, value)` runtime values, for the forward's
+    per-call rules (a tuple, so the build cache can key on it)."""
     head_dim, dtype_str = BUILDS[build]
     meta = FmhaInputMetadata(num_heads=NUM_HEADS,
                              block_dmodel=None,
@@ -113,7 +119,7 @@ def _build(pass_name, build, causal_type, bias, dropout):
                              causal_type=causal_type,
                              bias=bias,
                              dropout=dropout)
-    return jit_arch.build(PASSES[pass_name], ARCH, meta)[0]
+    return jit_arch.build(PASSES[pass_name], ARCH, meta, **dict(runtime))[0]
 
 
 @dataclass
@@ -345,7 +351,13 @@ def _run(pass_name, build, pb, causal_type, label):
     head_dim, dtype_str = BUILDS[build]
     sm_scale = 1.0 / math.sqrt(head_dim)
     bias = pb.bias is not None
-    fwd = _build("fwd", build, causal_type, bias, pb.dropout)
+    _, max_seqlen_q, kw = pb.call_args()
+    fwd = _build("fwd",
+                 build,
+                 causal_type,
+                 bias,
+                 pb.dropout,
+                 runtime=(("max_seqlen_q", max_seqlen_q), ("max_seqlen_k", kw["seqlen_k"])))
     keeps = _keep_masks(fwd, pb, sm_scale) if pb.dropout else [None] * pb.num_seqs
     refs = [_reference(pb, z, sm_scale, keeps[z]) for z in range(pb.num_seqs)]
     if pb.dropout:

@@ -215,6 +215,11 @@ struct AOTRITON_API attn_fwd_params {
   T4       Q;
   T4       K;
   T4       V;
+  // Bias, in every VarlenBits mode (not checked here):
+  //   shape      (Z, Hq, Max_seqlen_q, Max_seqlen_k); Z is the batch, or the
+  //              number of sequences when varlen (TE/cuDNN's `bhss`)
+  //   indexing   sequence z reads B[z, h, i, j], i and j local to the sequence
+  //   broadcast  1HSS, B1SS, 11SS: pass a zero batch and/or head stride
   T4       B;
   T2       A;
   float    Sm_scale;
@@ -265,6 +270,11 @@ struct AOTRITON_API attn_bwd_params {
   T4        DK;
   T4        DV;
   T4        DQ;
+  // Bias gradient: B's shape and indexing, but never zero strides (not
+  // checked here) -- sequences or heads sharing a slot would race on it. For
+  // a broadcast B, pass a full-shape DB and reduce it over the broadcast axes.
+  // Zero DB first: a slot is written only over its own sequence's
+  // seqlen_q x seqlen_k, and that sum needs the rest of each slot to be 0.
   T4        DB;
   T2        L;
   mutable LT2       D;              // Lazy Tensor must be mutable

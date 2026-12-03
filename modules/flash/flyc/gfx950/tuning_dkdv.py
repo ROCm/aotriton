@@ -363,6 +363,56 @@ _FEATURE_OVERRIDES = {
 }
 
 
+# **Per-build register-pressure settings.** `tight_registers` and the machine
+# scheduler, for builds whose spills the rung-level tables do not settle.
+# Keyed on the whole build (dtype, head_dim rung, causal, dropout, padded head,
+# bias), because a spill is a register-allocation outcome of one build: after
+# the FlyDSL 0.4.2 rebase, 54 of 216 dK/dV builds spill, and a neighbouring
+# build of the same rung (other dtype, other mask) often spills nothing or is
+# not slowed by it -- bf16 hd64 dropout spills 408 B and runs 1.6x slower for
+# it, while f16 spills 392 B at a 4% cost.
+#
+# Every entry is a measured win, not a scratch count: the coverage sweep timed
+# `tight_registers` both ways and `iterative-minreg` against the policy's split
+# backward (devtools/coverage_sweep.py --dkdv_variants; seqlen 16/128/1024/4096,
+# square and lopsided cells, gfx950), and an entry is here only where it is
+# >= 3% faster in geomean with no cell more than 3% slower. The comment gives
+# that geomean and the worst cell. iterative-minreg is not a general fix: it is
+# up to 1.7x *slower* on the bias builds of hd 448/512, which is why it is never
+# a default. Not measured, so not here: the dropout+bias builds.
+_BUILD_OVERRIDES = {
+    ('bf16', 64, False, True, True, False): {"tight_registers": True},  # 1.09x, worst cell 1.02x (hd 48)
+    ('bf16', 64, False, True, False, False): {"tight_registers": True},  # 1.61x, worst cell 1.46x (hd 64)
+    ('f16', 64, False, True, False, False): {"sched_strategy": "iterative-minreg"},  # 1.04x, worst cell 0.99x (hd 64)
+    ('bf16', 160, False, True, True, False): {"tight_registers": True},  # 1.30x, worst cell 1.20x (hd 144)
+    ('bf16', 160, False, False, True, False): {"sched_strategy": "iterative-minreg"},  # 1.16x, worst cell 1.11x (hd 144)
+    ('f16', 160, True, True, True, False): {"tight_registers": True},  # 1.04x, worst cell 1.01x (hd 144)
+    ('f16', 160, False, True, True, False): {"sched_strategy": "iterative-minreg"},  # 1.15x, worst cell 1.03x (hd 144)
+    ('f16', 160, False, False, True, False): {"tight_registers": True},  # 1.06x, worst cell 1.00x (hd 144)
+    ('bf16', 160, False, True, False, False): {"tight_registers": True},  # 1.14x, worst cell 1.10x (hd 160)
+    ('bf16', 224, True, False, True, False): {"sched_strategy": "iterative-minreg"},  # 1.07x, worst cell 1.01x (hd 208)
+    ('bf16', 224, False, True, True, False): {"sched_strategy": "iterative-minreg"},  # 1.25x, worst cell 1.05x (hd 208)
+    ('f16', 224, True, True, True, False): {"sched_strategy": "iterative-minreg"},  # 1.05x, worst cell 0.99x (hd 208)
+    ('bf16', 224, True, True, False, False): {"tight_registers": False},  # 1.11x, worst cell 1.02x (hd 224)
+    ('bf16', 224, False, True, False, False): {"sched_strategy": "iterative-minreg"},  # 1.05x, worst cell 1.00x (hd 224)
+    ('f16', 224, True, True, False, False): {"sched_strategy": "iterative-minreg"},  # 1.24x, worst cell 1.05x (hd 224)
+    ('f16', 224, False, True, False, False): {"sched_strategy": "iterative-minreg"},  # 1.19x, worst cell 0.98x (hd 224)
+    ('bf16', 512, True, True, True, False): {"sched_strategy": "iterative-minreg"},  # 1.05x, worst cell 1.00x (hd 448)
+    ('f16', 512, False, False, True, False): {"sched_strategy": "iterative-minreg"},  # 1.05x, worst cell 1.01x (hd 448)
+    ('bf16', 512, True, True, False, False): {"sched_strategy": "iterative-minreg"},  # 1.06x, worst cell 1.00x (hd 512)
+    ('f16', 512, True, True, False, False): {"sched_strategy": "iterative-minreg"},  # 1.04x, worst cell 1.00x (hd 512)
+}
+
+
+def _build_override(meta, knob):
+    return _BUILD_OVERRIDES.get(_sched_key(meta), {}).get(knob)
+
+
+def _sched_key(meta):
+    return (meta.dtype_str, meta.block_dmodel, bool(meta.causal), bool(meta.dropout),
+            bool(meta.padded_head), bool(meta.bias))
+
+
 def _geometry_for(block_dmodel, meta):
     """`(waves, waves_per_eu, shards, rows, block_q, tight)` for a build."""
     key = (block_dmodel, bool(meta.causal), bool(meta.bias))
@@ -553,6 +603,7 @@ class BwdDkDvKnobs(BwdDkDvKnobFields):
             ._with_geometry(meta)
             ._with_buffers(meta)
             ._with_register_pressure(meta)
+            ._with_scheduler(meta)
             ._checked_against_traits(meta)
         )
 
@@ -672,7 +723,16 @@ class BwdDkDvKnobs(BwdDkDvKnobFields):
         """
         if self.tight_registers is not None:
             return self
-        return replace(self, tight_registers=_geometry_for(meta.block_dmodel, meta)[5])
+        tight = _build_override(meta, "tight_registers")
+        if tight is None:
+            tight = _geometry_for(meta.block_dmodel, meta)[5]
+        return replace(self, tight_registers=tight)
+
+    def _with_scheduler(self, meta):
+        """The machine scheduler, from `_BUILD_OVERRIDES`; "" (LLVM's) elsewhere."""
+        if self.sched_strategy is not None:
+            return self
+        return replace(self, sched_strategy=_build_override(meta, "sched_strategy") or "")
 
     def _checked_against_traits(self, meta):
         """`resolve`'s last step: prove the traits are buildable, return `self`.

@@ -56,39 +56,19 @@ TritonKernel::invoke(std::string_view kernel_name,
                      hipStream_t stream) {
   AOTRITON_LOG(LOG_DEBUG, "Invoking TritonKernel %p with kernel_name = \"%.*s\"",
                static_cast<const void*>(this), int(kernel_name.size()), kernel_name.data());
-  hipDevice_t device_id;
-  AOTRITON_HIP_CHECK_RETURN(hipStreamGetDevice(stream, &device_id));
-  std::string stem_name;
-  auto lazy = [&]() -> OnDeviceKernel::OnDiskKernelInfo {
-    stem_name = construct_stem_name(kernel_name, func_name, ksig_psel_, ksig_copt_, arch_name);
-    return { flatzip_path, aks2_entry, stem_name, kernel_name };
+  auto build_stem_name = [&]() {
+    return construct_stem_name(kernel_name, func_name, ksig_psel_, ksig_copt_, arch_name);
   };
-  auto [func, essentials, err] = get_kernel(device_id, lazy);
+  return load_and_launch(kernel_name,
+                         flatzip_path,
+                         aks2_entry,
+                         build_stem_name,
+                         grid,
+                         args,
 #if AOTRITON_BUILD_FOR_TUNING
-  if (peek_kernel_image)
-    return hipSuccess;
+                         peek_kernel_image,
 #endif
-  if (err != hipSuccess) {
-    AOTRITON_LOG(LOG_ERROR,
-                 "TritonKernel: no kernel image for \"%.*s\" (entry %.*s) in %s -- "
-                 "refusing to launch, returning %d",
-                 int(kernel_name.size()), kernel_name.data(),
-                 int(aks2_entry.size()), aks2_entry.data(),
-                 pstring_to_utf8(flatzip_path).data(),
-                 static_cast<int>(err));
-    return err;
-  }
-  return hipModuleLaunchKernel(func,
-                               grid.x,
-                               grid.y,
-                               grid.z,
-                               essentials.block.x,
-                               essentials.block.y,
-                               essentials.block.z,
-                               essentials.shared_memory_size,
-                               stream,
-                               args.data(),
-                               0);
+                         stream);
 }
 
 hipError_t
