@@ -979,6 +979,25 @@ def _seqlen_optima_256(meta: FmhaInputMetadata, windowed):
         yield ati.derives('exact_kv_tiles', to=False, when=ati.ge('max_seqlen_k', 256))
 
 
+# BLOCK_DMODEL 384 re-swept 2026-12-04 (MI355X: head dims 384 and 320, both dtypes,
+# every mask and feature, Sq x Sk over 1..65536; one full run, two racing runs).
+# Unpadded, the policy is within 3% of the best build in 91.7-100% of each
+# functional's cells and at most 1.1% behind in geomean. The one box past the bar,
+# family A for Sq >= 32768 over Sk <= 256 (+1.3..4.5% on bottom-right windows),
+# costs top-left windows 37-40% on the same window build, so it is not taken.
+# Padded (measured at 320): bf16 windows without dropout take BLOCK_M 32 for
+# Sq <= 16 over Sk 64..1024, +3.2/3.9/3.8% geomean over the four window masks in
+# the three runs, worst cell -1.2%; f16 there is 0.8% slower, so it keeps the policy.
+_BLOCK_M_32 = (4, 32, 64, 64)
+
+
+def _seqlen_optima_384(meta: FmhaInputMetadata, windowed):
+    """Tile 384: padded bf16 windows without dropout take BLOCK_M 32 for short Q."""
+    if windowed and meta.padded_head and meta.dtype_str == 'bf16' and not meta.dropout:
+        yield from _geometry(_BLOCK_M_32,
+                             when=(ati.le('max_seqlen_q', 16), ati.ge('max_seqlen_k', 64), ati.le('max_seqlen_k', 1024)))
+
+
 def _no_rules(meta: FmhaInputMetadata, windowed):
     return
     yield
@@ -989,6 +1008,7 @@ _SEQLEN_OPTIMA = {
     128: _seqlen_optima_128,
     192: _seqlen_optima_192,
     256: _seqlen_optima_256,
+    384: _seqlen_optima_384,
 }
 
 
