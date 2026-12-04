@@ -8,6 +8,8 @@
 #include <flash/shim.bwd_kernel_dk_dv.h>
 #include <flash/shim.bwd_kernel_dq.h>
 #include <flash/shim.bwd_preprocess.h>
+#include <flash/flyc.flyc_bwd_dkdv.h>
+#include <flash/flyc.flyc_bwd_dq.h>
 #include <flash/iface.op_attn_bwd.h>
 #include <aotriton/_internal/log.h>
 
@@ -48,6 +50,13 @@ dim3 BwdKernelDqContext::grid_calculator() const {
 
 attn_bwd_params::attn_bwd_params()
 {
+}
+
+// Whether both flyc backward kernels exist for these inputs; looks up, launches nothing.
+static bool flyc_bwd_available(const OpAttnBwdContext& context, Gpu gpu) {
+  FlycBwdDkdvContext dkdv(context, true);
+  FlycBwdDqContext dq(context, true);
+  return dkdv.lookup_optimal(gpu) == hipSuccess && dq.lookup_optimal(gpu) == hipSuccess;
 }
 
 hipError_t AOTRITON_API
@@ -251,7 +260,9 @@ attn_bwd(const attn_bwd_params& in,
                    static_cast<int>(context.backend_index));
       return hipErrorInvalidValue;
     }
-    context.backend_index = OpAttnBwdContext::kMetro_TritonSplit;
+    // flyc reads the wider Out at the cost of a bf16 one; split covers what it does not.
+    context.backend_index = flyc_bwd_available(context, gpu) ? OpAttnBwdContext::kMetro_Flyc
+                                                              : OpAttnBwdContext::kMetro_TritonSplit;
   }
   AOTRITON_LOG(LOG_DEBUG, "v3::flash::attn_bwd context.backend_index = %d", static_cast<int>(context.backend_index));
   err = context.launch(gpu, stream);
