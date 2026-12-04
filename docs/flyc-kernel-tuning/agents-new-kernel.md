@@ -37,6 +37,10 @@ AOTriton and giving it a tuned schedule. Rationale is in
 
 - Yield `ati.derives('<knob>', to=<literal>, when=<pred or tuple of preds>)`.
   Predicates are `ati.eq/lt/le/gt/ge('<runtime value>', <int>)` only.
+- `to` is any PON literal, a string included: `to='wide'` pins the string
+  (a call has no choice variables, so it is not a `VarRef` here). A rule can
+  therefore switch a string knob such as a body, as long as every value builds
+  through the same `FLYC_SOURCE`/`FLYC_KERNEL_NAME` and kernel ABI.
 - `when` forms: one predicate; a tuple of predicates (AND, including two on
   the same value for a range); `None` (every call of the functional). An OR is
   several rules with the same knob and value, each excluding the others' calls.

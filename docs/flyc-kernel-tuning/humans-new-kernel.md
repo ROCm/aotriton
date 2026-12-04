@@ -105,7 +105,10 @@ A helper like `_geometry` is only a convenience for knobs that must move
 together. What the generator sees is still plain `ati.derives` rules, here
 five of them.
 
-- A rule pins literal knob values (`to=`) where its `when` holds. `when` is
+- A rule pins literal knob values (`to=`) where its `when` holds; a string
+  `to=` is the string (in a compile-time `ati.derives` it would name another
+  choice variable, but a call has none), so one functional can switch between
+  kernel bodies per call, e.g. gfx942's forward bodies. `when` is
   one predicate, or a tuple of them (AND), over runtime values, compared with
   integers: `ati.eq/lt/le/gt/ge`.
 - **Runtime values are the kernel's own `i32` arguments**, declared with their
