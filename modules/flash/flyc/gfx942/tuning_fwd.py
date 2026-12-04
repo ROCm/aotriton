@@ -16,6 +16,8 @@ from dataclasses import fields, replace
 
 from fmha_knobs import GRID_AXIS_HEAD_FASTEST, GRID_AXIS_TILE_FASTEST, knobs_of  # noqa: F401  (the kernels read the grid axes here)
 from fmha_meta import FmhaInputMetadata
+import ati_bootstrap  # noqa: F401  (aotriton from this checkout)
+import aotriton.template_instantiation as ati
 from .knobs import FmhaKnobs
 
 # The compiled head dims, served by three bodies with different register plans
@@ -23,7 +25,7 @@ from .knobs import FmhaKnobs
 #   narrow  <= 128: 8 waves x 32 rows, 2 waves/SIMD
 #   wide    <= 256: 4 waves x 32 rows, 1 wave/SIMD
 #   xwide   > 256:  8 waves x 16 rows, 16x16x16 MFMA
-# 384 is JIT-only: AOT builds the shipped ladder (aot/_flyc_common.py).
+# AOT builds the forward's ladder in aot/_flyc_common.py.
 LADDER = (32, 64, 96, 128, 160, 192, 224, 256, 384, 512)
 
 
@@ -142,6 +144,22 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: FmhaKnobs | None = None) -
     defaults = dict(policy(meta.block_dmodel, meta.causal, name), body=name, block_m=None)
     k = resolve_fields(k, defaults)
     return derive(k, 'block_m', block_m(name, k.num_waves, meta.causal)).with_flyc_fields()
+
+
+# Per-call rules (`ati.derives` yielded, `ir/runtime_rules.py`).
+#
+# BLOCK_DMODEL 384 (2026-12-04 sweep, MI325X: head dims 384 and 320, both dtypes,
+# every mask and feature, Sq x Sk over 1..65536, candidates waves_per_eu {1, 2} x
+# grid order; one full run, then two racing runs). Unpadded, without mask or bias,
+# Sq 256..1024 takes the head-fastest grid: per functional +3.1..4.9% geomean in
+# all three runs, worst cell -1.7%. Elsewhere it is within noise, or 2% behind at
+# Sq, Sk >= 14352; padded (320) it gains 1.7..3.2%, under the 3% bar.
+def variants(meta: FmhaInputMetadata):
+    """The per-call rules of `meta`'s functional."""
+    if meta.block_dmodel == 384 and not meta.padded_head and not meta.causal and not meta.bias:
+        yield ati.derives('GRID_AXIS_ORDER',
+                          to=GRID_AXIS_HEAD_FASTEST,
+                          when=(ati.ge('max_seqlen_q', 256), ati.le('max_seqlen_q', 1024)))
 
 
 # Unified entry (flyc/tuning_fwd.py): the shared metadata.

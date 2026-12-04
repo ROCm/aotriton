@@ -72,13 +72,14 @@ FLYC_HEAD_DIMS_BY_ARCH = {
 # The BLOCK_DMODEL marker's options: one decorator stack serves every arch.
 FLYC_HEAD_DIM_OPTIONS = sorted(set().union(*FLYC_HEAD_DIMS_BY_ARCH.values()))
 
-# The forward's ladders: the shared ones, plus 384 on gfx950. The mid-block
+# The forward's ladders: the shared ones, plus 384 on the MFMA arches. The mid-block
 # attention of diffusion VAEs (Wan, Qwen-Image) is one 384-wide head over
 # H/8 x W/8 tokens, where the padded 512 tile takes about 3x as long as the 384
 # one. Forward only: VAE inference has no backward pass.
 FLYC_FWD_HEAD_DIMS_BY_ARCH = {
     **FLYC_HEAD_DIMS_BY_ARCH,
     'gfx950': FLYC_MFMA_HEAD_DIMS | {384},
+    'gfx942': FLYC_MFMA_HEAD_DIMS | {384},
 }
 FLYC_FWD_HEAD_DIM_OPTIONS = sorted(set().union(*FLYC_FWD_HEAD_DIMS_BY_ARCH.values()))
 
