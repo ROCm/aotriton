@@ -9,6 +9,23 @@ MAIN_DTYPES = ['*fp16:16', '*bf16:16', '*fp32:16']
 # The arches that use gfx1250's tech-preview tuning database.
 GFX1250_ARCHES = ('gfx1250', 'gfx1250-strict')
 
+# Arches whose attention forward may write an fp32 Out for fp16/bf16 inputs.
+# The tuning build scripts set it empty: those functionals reuse the input dtype's tuning.
+FP32_OUT_ARCHES = tuple(a.strip() for a in os.getenv('AOTRITON_FLASH_FP32_OUT_ARCHES',
+                                                     default='gfx942,gfx950').split(',')
+                        if a.strip())
+
+
+def out_dtype_disabled(f, io='Q'):
+    """True unless Out has the dtype of tensor `io`, or is fp32 for fp16/bf16 `io`
+    on FP32_OUT_ARCHES. Kernels without an Out axis inherit it through whole-metro
+    cites (bwd_kernel_dq), and it excludes nothing there."""
+    if 'Out' not in f.compact_choices:
+        return False
+    if check_value(f, ['Out']) == check_value(f, [io]):
+        return False
+    return check_value(f, ['Out']) != '*fp32:16' or f.arch not in FP32_OUT_ARCHES
+
 
 def block_dmodel_values():
     """The BLOCK_DMODEL axis values, overridable via AOTRITON_FLASH_BLOCK_DMODEL."""

@@ -19,7 +19,9 @@ import numpy as np
 
 import aotriton.template_instantiation as ati
 from aotriton.gpu_targets import AOTRITON_ARCH_WARPSIZE
-from ._common import flash_disabled, block_dmodel_values, MAIN_DTYPES, check_value, GFX1250_ARCHES
+from ._common import (
+    flash_disabled, out_dtype_disabled, block_dmodel_values, MAIN_DTYPES, check_value, GFX1250_ARCHES,
+)
 
 
 @dataclass
@@ -236,19 +238,20 @@ def gen_autotune_configs(f):
 
 def _attn_fwd_disabled(f):
     """Compiler/numerical correctness exclusions; fwd gfx950 bad head dim is {16}."""
-    return flash_disabled(f, gfx950_bad_hdims={16})
+    return flash_disabled(f, gfx950_bad_hdims={16}) or out_dtype_disabled(f)
 
 
 @ati.start
 # --- dtype variables (named; tensors below reference them by string) ---
 @ati.type_var('T_io', dtype=MAIN_DTYPES, signature_name='Q')
+@ati.type_var('T_out', dtype=MAIN_DTYPES, signature_name='Out')
 @ati.type_var('T_seq', dtype=['*i32:16'])
 @ati.type_var('T_u64', dtype=['*u64'])
 # --- main tensors (rank 4, last stride contiguous) ---
 @ati.tensor('Q',   'T_io', strides='stride_q?', contiguous=-1)
 @ati.tensor('K',   'T_io', strides='stride_k?', contiguous=-1)
 @ati.tensor('V',   'T_io', strides='stride_v?', contiguous=-1)
-@ati.tensor('Out', 'T_io', strides='stride_o?', contiguous=-1)
+@ati.tensor('Out', 'T_out', strides='stride_o?', contiguous=-1)
 @ati.tensor('B',   'T_io', strides='stride_b?', contiguous=-1)
 @ati.tensor('A',   'T_io', strides='stride_a?', contiguous=-1)   # rank 2
 @ati.tensor('L', '*fp32:16', rank=2)
@@ -297,6 +300,7 @@ def _attn_fwd_disabled(f):
 @ati.tune.binning(Max_seqlen_q=ati.tune.binning.le,
                   Max_seqlen_k=ati.tune.binning.le)
 @ati.tune.fallback(PADDED_HEAD=False)
+@ati.tune.tuned_as(T_out='T_io')
 # --- perf-value derives ---
 @ati.derives('PERSISTENT_TYPE', to=2, when=ati.ne('CAUSAL_TYPE', 0))
 @ati.derives('NUM_XCDS', to=8, when=lambda f: f.arch in ('gfx942', 'gfx950'))

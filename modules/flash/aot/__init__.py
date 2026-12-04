@@ -110,6 +110,7 @@ def metro_bwd_flyc(params):
 @ati.start
 # Operator-level partial tuning, declared EXPLICITLY (not inherited from a kernel).
 @ati.tune.fallback(PADDED_HEAD=False)
+@ati.tune.tuned_as(T_out='T_io')
 @ati.tune.binning(Max_seqlen_q=ati.tune.binning.le,
                   Max_seqlen_k=ati.tune.binning.le)
 # flyc, index 2 -- the metro, not the bare kernel, so the encoded_softmax debug

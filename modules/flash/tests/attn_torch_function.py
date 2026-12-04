@@ -84,6 +84,20 @@ BWD_IMPL, BWD_IMPL_IDX = _resolve_impl('BWD_IMPL', OpAttnBwdBackend, 'op_attn_bw
 # hipErrorPeerAccessUnsupported so callers can skip unsupported configurations.
 PROBE_UNSUPPORTED = bool(int(os.getenv('PROBE_UNSUPPORTED', default='0')))
 
+# FWD_FP32_OUT=1 makes every fp16/bf16 attention() write an fp32 O, keep it for
+# the backward and return it rounded to the input dtype (AttentionExtraArgs.fp32_out).
+FWD_FP32_OUT = bool(int(os.getenv('FWD_FP32_OUT', default='0')))
+
+
+def out_dtype_of(dtype, attn_extra_args):
+    """The dtype attention() stores O in: fp32 for fp16/bf16 when fp32_out is on."""
+    fp32_out = attn_extra_args.fp32_out
+    if fp32_out is None:
+        fp32_out = FWD_FP32_OUT
+    if fp32_out and dtype in (torch.float16, torch.bfloat16):
+        return torch.float32
+    return dtype
+
 from aotriton_flash import lazy_dq_acc, lazy_delta
 
 
@@ -128,6 +142,9 @@ class AttentionExtraArgs:
     # gfx950 kernels, so pinning them to whatever q/k/v happen to use would
     # leave most of that arithmetic reading one layout forever.
     output_layouts : dict[str, tuple[int, int, int]] | None = None
+    # Store O in fp32 for fp16/bf16 inputs (attn_fwd_params kVersion 6). None
+    # follows FWD_FP32_OUT. The backward reads that O; the caller gets it rounded.
+    fp32_out : bool | None = None
 
 
 def _alloc_output(tname, dims, *, dtype, device, attn_extra_args, narrow_to, like):
@@ -227,9 +244,14 @@ class _attention(torch.autograd.Function):
         # `like=None`: O has always been allocated BHSD regardless of what q/k/v
         # are stored as, and only an explicit `output_layouts['o']` moves it.
         # See `_alloc_output` for the slack.
-        o = _alloc_output('o', (q.shape[0], q.shape[1], q.shape[2], v.shape[3]),
-                          dtype=q.dtype, device=q.device,
-                          attn_extra_args=attn_extra_args, narrow_to=_pvo, like=None)
+        o_dims = (q.shape[0], q.shape[1], q.shape[2], v.shape[3])
+        o = _alloc_output('o',
+                          o_dims,
+                          dtype=out_dtype_of(q.dtype, attn_extra_args),
+                          device=q.device,
+                          attn_extra_args=attn_extra_args,
+                          narrow_to=_pvo,
+                          like=None)
 
         # def round_to_16x(x):
         #     return ((x + 15) // 16) * 16
@@ -347,7 +369,18 @@ class _attention(torch.autograd.Function):
         if attn_extra_args.is_testing:
             assert not torch.isnan(M).any(), f'L tensor has NaN'
         ret3 = M if attn_extra_args.return_logsumexp else ctx.tuning_result
-        return o, encoded_softmax, ret3
+        if o.dtype == q.dtype:
+            return o, encoded_softmax, ret3
+        # What a caller keeping an fp32 O for its backward would return.
+        o_ret = _alloc_output('o',
+                              o_dims,
+                              dtype=q.dtype,
+                              device=q.device,
+                              attn_extra_args=attn_extra_args,
+                              narrow_to=_pvo,
+                              like=None)
+        o_ret.copy_(o)
+        return o_ret, encoded_softmax, ret3
 
     @staticmethod
     def backward_v3(ctx, do, _, __):

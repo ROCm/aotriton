@@ -39,7 +39,8 @@ COMMON_MISTAKES_DTYPES = [dtype for dtype in DTYPES if dtype != torch.float32]
 # measured 2.6x-17x on the same inputs, so 2x is both honest and wide.
 COMMON_MISTAKES_FLOOR_MULT = 2.0
 
-def _common_mistakes_reference(q, k, v, dout, sm_scale, mask, round_to=None, flush_subnormals=False):
+def _common_mistakes_reference(q, k, v, dout, sm_scale, mask, round_to=None, flush_subnormals=False,
+                               round_stored_out=True):
     '''fp64 attention forward and backward from the same low-precision inputs.
 
     With round_to=None this is the exact answer. With round_to=dtype it rounds
@@ -52,6 +53,9 @@ def _common_mistakes_reference(q, k, v, dout, sm_scale, mask, round_to=None, flu
     normal. gfx90a's fp16 MFMA flushes subnormal inputs, which is where most of
     P lands once seqlen_k is in the hundreds; without it fp16 dV measures
     2.5x a floor that no hardware-conforming kernel can reach.
+
+    round_stored_out=False models a backward that reads an fp32 O (sum of R(P) V),
+    not the rounded one (attn_fwd_params kVersion 6).
 
     A fully masked row has no softmax. Its contract is P = 0 there, so O = 0 and
     dQ = 0, and the LSE is -inf here (the kernel may store +inf).
@@ -68,10 +72,11 @@ def _common_mistakes_reference(q, k, v, dout, sm_scale, mask, round_to=None, flu
     s = s.masked_fill(~mask, float('-inf'))
     lse = torch.logsumexp(s, dim=-1, keepdim=True)
     p = torch.where(mask, torch.exp(s - lse), 0.0)
-    o = R(R(p) @ v)
+    o32 = R(p) @ v
+    o = R(o32)
     dp = dout @ v.transpose(-1, -2)
     # From the O the kernel stored, which is what its backward reads.
-    delta = (dout * o).sum(dim=-1, keepdim=True)
+    delta = (dout * (o if round_stored_out else o32)).sum(dim=-1, keepdim=True)
     ds = p * (dp - delta)
     dq = R((R(ds) @ k) * sm_scale)
     dk = R((R(ds).transpose(-1, -2) @ q) * sm_scale)

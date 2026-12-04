@@ -81,6 +81,9 @@ python -c 'import triton, triton.language' || { echo "Error: the active venv has
 echo "Triton: $(python -c 'import triton; print(triton.__version__, triton.__file__)')"
 export PYTHONPATH="${TRITON_SITE:+$(realpath "$TRITON_SITE"):}$VENV_SITE${PYTHONPATH:+:$PYTHONPATH}"
 
+# fp32-Out attn_fwd functionals reuse the input dtype's tuning rows; none are tuned.
+export AOTRITON_FLASH_FP32_OUT_ARCHES=
+
 BUILD_DIR="$WORKDIR/build/$ARCH"
 INSTALL_DIR="$WORKDIR/installed/$ARCH"
 mkdir -p "$BUILD_DIR" "$INSTALL_DIR"

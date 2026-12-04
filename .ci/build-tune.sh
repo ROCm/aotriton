@@ -24,6 +24,8 @@ common_build_usage_if_requested "$@"
 . "${SCRIPT_DIR}/common-build.sh"
 
 CB_PROG=build-tune.sh
+# fp32-Out attn_fwd functionals reuse the input dtype's tuning rows; none are tuned.
+export AOTRITON_FLASH_FP32_OUT_ARCHES=
 CB_EXTRA_LONGOPTS=shim
 common_build_parse "$@"
 common_build_take_arch

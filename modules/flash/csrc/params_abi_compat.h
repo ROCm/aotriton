@@ -35,7 +35,7 @@
 // 0.13b tag field-for-field. There is no plan to reach further back.
 //
 // THE TWO FAMILIES HAVE INDEPENDENT LINEUPS, DELIBERATELY. Forward goes
-// 3 -> 4 -> 5 while backward goes 6 -> 7 -> 8; the numbers have never been in step and are not
+// 3 -> 4 -> 5 -> 6 while backward goes 6 -> 7 -> 8 -> 9; the numbers have never been in step and are not
 // meant to be, because the two structs change for unrelated reasons. Hence two
 // separate version lists rather than one shared constant -- a single "supported
 // version" would force a bump on the family that did not change.
@@ -67,8 +67,8 @@ namespace AOTRITON_NS::v3::flash::internal {
 // whatever feature prompted them stops paying off as they pile up -- nobody
 // recalls which Fedora or Firefox release a codename stands for either. The
 // current version is `attn_*_params::kVersion` and the old ones are numbers.
-#define AOTRITON_FLASH_FWD_LEGACY_VERSIONS(X) X(3) X(4)
-#define AOTRITON_FLASH_BWD_LEGACY_VERSIONS(X) X(6) X(7)
+#define AOTRITON_FLASH_FWD_LEGACY_VERSIONS(X) X(3) X(4) X(5)
+#define AOTRITON_FLASH_BWD_LEGACY_VERSIONS(X) X(6) X(7) X(8)
 
 // ---------------------------------------------------------------------------
 // Per-version params translation.
@@ -251,6 +251,78 @@ struct versioned_attn_bwd_params<7> {
   static attn_bwd_params translate_to_current(const versioned_attn_bwd_params<7>& old);
 };
 
+// attn_fwd_params exactly as kVersion 5 declared it: the current layout. Out
+// had to have Q's dtype; kVersion 6 lets it be fp32 for fp16/bf16 inputs.
+template<>
+struct versioned_attn_fwd_params<5> {
+  T4       Q;
+  T4       K;
+  T4       V;
+  T4       B;
+  T2       A;
+  float    Sm_scale;
+  T2       L;
+  T4       Out;
+  T1       seqinfo_q0;
+  T1       seqinfo_k0;
+  int32_t  Max_seqlen_q = 0;
+  int32_t  Max_seqlen_k = 0;
+  T1       seqinfo_q1;
+  T1       seqinfo_k1;
+  float    dropout_p;
+  T0       philox_seed_ptr;
+  T0       philox_offset1;
+  uint64_t philox_offset2;
+  T0       philox_seed_output;
+  T0       philox_offset_output;
+  T4       encoded_softmax;
+  T0       persistent_atomic_counter;
+  int8_t   causal_type;
+  int32_t  window_left;
+  int32_t  window_right;
+  VarlenBits varlen_bits = {};
+
+  static bool well_formed(const versioned_attn_fwd_params<5>&) { return true; }
+  static attn_fwd_params translate_to_current(const versioned_attn_fwd_params<5>& old);
+};
+
+// attn_bwd_params exactly as kVersion 8 declared it: the current layout, with
+// the same Out dtype rule as fwd kVersion 5.
+template<>
+struct versioned_attn_bwd_params<8> {
+  T4        Q;
+  T4        K;
+  T4        V;
+  T4        B;
+  float     Sm_scale;
+  T4        Out;
+  T4        DO;
+  T4        DK;
+  T4        DV;
+  T4        DQ;
+  T4        DB;
+  T2        L;
+  mutable LT2       D;
+  T1        seqinfo_q0;
+  T1        seqinfo_k0;
+  int32_t   Max_seqlen_q = 0;
+  int32_t   Max_seqlen_k = 0;
+  T1        seqinfo_q1;
+  T1        seqinfo_k1;
+  float     dropout_p;
+  T0        philox_seed_ptr;
+  T0        philox_offset1;
+  uint64_t  philox_offset2;
+  int8_t    causal_type;
+  int32_t   window_left;
+  int32_t   window_right;
+  mutable LT4       DQ_ACC;
+  VarlenBits varlen_bits = {};
+
+  static bool well_formed(const versioned_attn_bwd_params<8>&) { return true; }
+  static attn_bwd_params translate_to_current(const versioned_attn_bwd_params<8>& old);
+};
+
 // Translate a kVersion 3 params object into the current one.
 //
 // Every field is copied by NAME, not by layout, so the two structs are free to
@@ -422,6 +494,72 @@ versioned_attn_bwd_params<7>::translate_to_current(const versioned_attn_bwd_para
   p.varlen_bits.lse_layout = old.varlen_bits.lse_layout;
   p.varlen_bits.principal_diagonal_choice = VarlenPrincipalDiagonal::TOP_LEFT;
   p.varlen_bits.reserved = old.varlen_bits.reserved >> 1;
+  return p;
+}
+
+inline attn_fwd_params
+versioned_attn_fwd_params<5>::translate_to_current(const versioned_attn_fwd_params<5>& old) {
+  attn_fwd_params p;
+  p.Q = old.Q;
+  p.K = old.K;
+  p.V = old.V;
+  p.B = old.B;
+  p.A = old.A;
+  p.Sm_scale = old.Sm_scale;
+  p.L = old.L;
+  p.Out = old.Out;
+  p.seqinfo_q0 = old.seqinfo_q0;
+  p.seqinfo_k0 = old.seqinfo_k0;
+  p.Max_seqlen_q = old.Max_seqlen_q;
+  p.Max_seqlen_k = old.Max_seqlen_k;
+  p.seqinfo_q1 = old.seqinfo_q1;
+  p.seqinfo_k1 = old.seqinfo_k1;
+  p.dropout_p = old.dropout_p;
+  p.philox_seed_ptr = old.philox_seed_ptr;
+  p.philox_offset1 = old.philox_offset1;
+  p.philox_offset2 = old.philox_offset2;
+  p.philox_seed_output = old.philox_seed_output;
+  p.philox_offset_output = old.philox_offset_output;
+  p.encoded_softmax = old.encoded_softmax;
+  p.persistent_atomic_counter = old.persistent_atomic_counter;
+  p.causal_type = old.causal_type;
+  p.window_left = old.window_left;
+  p.window_right = old.window_right;
+  p.varlen_bits = old.varlen_bits;
+  return p;
+}
+
+inline attn_bwd_params
+versioned_attn_bwd_params<8>::translate_to_current(const versioned_attn_bwd_params<8>& old) {
+  attn_bwd_params p;
+  p.Q = old.Q;
+  p.K = old.K;
+  p.V = old.V;
+  p.B = old.B;
+  p.Sm_scale = old.Sm_scale;
+  p.Out = old.Out;
+  p.DO = old.DO;
+  p.DK = old.DK;
+  p.DV = old.DV;
+  p.DQ = old.DQ;
+  p.DB = old.DB;
+  p.L = old.L;
+  p.D = old.D;
+  p.seqinfo_q0 = old.seqinfo_q0;
+  p.seqinfo_k0 = old.seqinfo_k0;
+  p.Max_seqlen_q = old.Max_seqlen_q;
+  p.Max_seqlen_k = old.Max_seqlen_k;
+  p.seqinfo_q1 = old.seqinfo_q1;
+  p.seqinfo_k1 = old.seqinfo_k1;
+  p.dropout_p = old.dropout_p;
+  p.philox_seed_ptr = old.philox_seed_ptr;
+  p.philox_offset1 = old.philox_offset1;
+  p.philox_offset2 = old.philox_offset2;
+  p.causal_type = old.causal_type;
+  p.window_left = old.window_left;
+  p.window_right = old.window_right;
+  p.DQ_ACC = old.DQ_ACC;
+  p.varlen_bits = old.varlen_bits;
   return p;
 }
 
