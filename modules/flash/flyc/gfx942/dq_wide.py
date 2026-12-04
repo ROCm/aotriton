@@ -389,10 +389,8 @@ def build_fmha_bwd_dq_gfx942_wide(head_dim,
         # layout; the narrow body's (ds_swizzle) differs, so sharing would not pay.
         if const_expr(bias):
             b_rsrc, b_mis = bias_slab(B,
-                                      q_batch,
+                                      z_i32,
                                       head,
-                                      q_row_off,
-                                      k_row_off,
                                       stride_b_batch,
                                       stride_b_head,
                                       stride_b_seq_q,
@@ -403,8 +401,7 @@ def build_fmha_bwd_dq_gfx942_wide(head_dim,
             store_db = ((fx.Int64(stride_db_batch) != fx.Int64(0))
                         | (fx.Int64(stride_db_head) != fx.Int64(0))
                         | (fx.Int64(stride_db_seq_q) != fx.Int64(0)))
-            db_elems = (fx.Int64(q_batch) * stride_db_batch + fx.Int64(head) * stride_db_head
-                        + fx.Int64(q_row_off) * stride_db_seq_q + fx.Int64(k_row_off))
+            db_elems = fx.Int64(z_i32) * stride_db_batch + fx.Int64(head) * stride_db_head
             db_span = smax(fx.Int64(sq_i32 - fx.Int32(1)) * stride_db_seq_q + fx.Int64(sk_i32), fx.Int64(0))
             db_addr = fx.Int64(fx.ptrtoint(DB)) + db_elems * fx.Int64(2)
             db_rsrc = buffer_ops.create_buffer_resource_from_addr(db_addr, num_records_bytes=db_span * fx.Int64(2))

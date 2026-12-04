@@ -343,10 +343,8 @@ def build_fmha_fwd_gfx942(head_dim,
         # dword-aligned, so the shift picks the bf16/f16 pairs out.
         if const_expr(bias):
             ctx.b_rsrc, b_mis = bias_slab(B,
-                                          q_batch,
+                                          z_i32,
                                           head,
-                                          q_row_off,
-                                          k_row_off,
                                           stride_b_batch,
                                           stride_b_head,
                                           stride_b_seq_q,

@@ -349,14 +349,15 @@ def mask_band(s_vals, rel0, offsets, band_span, fill):
     return [(fx.Uint32(rel0 + fx.Int32(off)) > fx.Uint32(band_span)).select(fill, s) for s, off in zip(s_vals, offsets)]
 
 
-def bias_slab(ptr, batch, head, q_row_off, k_row_off, sb, sh, ss, sq, sk):
+def bias_slab(ptr, seq, head, sb, sh, ss, sq, sk):
     """(raw buffer resource, misalignment in bytes) of one head's (Sq, Sk) bias slab, Sk
-    contiguous. Rows offset by Q's varlen start, columns by K's (as gfx1201). Odd-pitch rows
+    contiguous. The varlen bias contract (`flash.h`): sequence `seq` (grid z) owns slot
+    `seq`, rows and columns local to the sequence, whatever the layout. Odd-pitch rows
     start mid-dword, so the base is aligned down. The range ends on the slab's last element
     and is never rounded up: the caller owns nothing past it
     (gfx950.dualwave_helpers._bias_slab_num_records_bytes). A dword not wholly in range reads 0,
     so a read that can reach that element must go 2 bytes at a time (bias_load4's `exact`)."""
-    elems = fx.Int64(batch) * sb + fx.Int64(head) * sh + fx.Int64(q_row_off) * ss + fx.Int64(k_row_off)
+    elems = fx.Int64(seq) * sb + fx.Int64(head) * sh
     addr = fx.Int64(fx.ptrtoint(ptr)) + elems * fx.Int64(2)
     mis = fx.Int32(addr & fx.Int64(3))
     span = smax(fx.Int64(sq - fx.Int32(1)) * ss + fx.Int64(sk), fx.Int64(0))

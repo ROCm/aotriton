@@ -326,7 +326,7 @@ def test_varlen(head_dim, layout, lse_layout, window):
 
 @pytest.mark.parametrize("head_dim", (64, 128, 192, 256, 512))
 def test_varlen_bias(head_dim):
-    """Packed bias (1, H, sum(Sq), sum(Sk)), every body: sequence z reads its [q_off:, k_off:] block."""
+    """Per-sequence bias (num_seqs, H, max Sq, max Sk) (`flash.h`): sequence z reads slot z, rows and columns local, every body."""
     import tuning_dkdv
     from fmha_meta import FmhaInputMetadata
 
@@ -342,7 +342,7 @@ def test_varlen_bias(head_dim):
     k = _rand(1, h, tk, head_dim)
     v = _rand(1, h, tk, head_dim)
     do = _rand(1, h, tq, head_dim)
-    bias = _rand(1, h, tq, tk, scale=4.0)
+    bias = _rand(len(SEQS), h, max(lq), max(lk), scale=4.0)
     scale = head_dim ** -0.5
     varlen = abi.varlen_compact(cu_q, cu_k, max(lq), max(lk), lse_tokens=tq, lse_layout=abi.VARLEN_LSE_LAYOUT_HT)
     lse = torch.full((h, tq), float("nan"), device="cuda")
@@ -350,7 +350,7 @@ def test_varlen_bias(head_dim):
     refs = []
     for z in range(len(SEQS)):
         qs, ks = slice(int(cu_q[z]), int(cu_q[z + 1])), slice(int(cu_k[z]), int(cu_k[z + 1]))
-        r = _reference(q[0, :, qs], k[0, :, ks], v[0, :, ks], do[0, :, qs], scale, dt, bias=bias[0, :, qs, ks])
+        r = _reference(q[0, :, qs], k[0, :, ks], v[0, :, ks], do[0, :, qs], scale, dt, bias=bias[z, :, :lq[z], :lk[z]])
         lse[:, qs] = r[4]
         delta[:, qs] = r[5]
         refs.append((ks, r))

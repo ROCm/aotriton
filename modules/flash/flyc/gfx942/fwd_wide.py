@@ -368,10 +368,8 @@ def build_fmha_fwd_gfx942_wide(head_dim,
             # Bias: this row's slab of B and the lane's byte position in it.
             if const_expr(bias):
                 ctx.b_rsrc, b_mis = bias_slab(B,
-                                              q_batch,
+                                              z_i32,
                                               head,
-                                              q_row_off,
-                                              k_row_off,
                                               stride_b_batch,
                                               stride_b_head,
                                               stride_b_seq_q,
