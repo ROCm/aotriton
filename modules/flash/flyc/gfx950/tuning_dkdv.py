@@ -374,7 +374,7 @@ _FEATURE_OVERRIDES = {
 #
 # Every entry is a measured win, not a scratch count: the coverage sweep timed
 # `tight_registers` both ways and `iterative-minreg` against the policy's split
-# backward (devtools/coverage_sweep.py --dkdv_variants; seqlen 16/128/1024/4096,
+# backward (flyc/devtools/coverage_sweep.py --dkdv_variants; seqlen 16/128/1024/4096,
 # square and lopsided cells, gfx950), and an entry is here only where it is
 # >= 3% faster in geomean with no cell more than 3% slower. The comment gives
 # that geomean and the worst cell. iterative-minreg is not a general fix: it is

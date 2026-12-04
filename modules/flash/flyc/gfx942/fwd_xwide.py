@@ -76,6 +76,8 @@ class FwdXwideTraits:
     grid_axis_order: int
     bias: bool
     dropout: bool
+    # Padded builds: hdim_qk always exceeds this (a per-call rule; 0 = unknown).
+    hdim_qk_floor: int = 0
 
     # make_fwd_launch's names
     @property
@@ -98,12 +100,17 @@ class FwdXwideTraits:
     def pad_floor(self):
         return 0 if self.padded else self.head_dim
 
+    @property
+    def qk_floor(self):
+        """Q/K columns below this are real in every call: masks start above it."""
+        return self.hdim_qk_floor if self.padded else self.head_dim
+
     def gemms(self):
         """(QK, PV) on 16x16x16: K rows XOR-swizzled by DMA; V^T in chunks by v_perm."""
         qk = flex_gemm.trait_ab(self.dtype,
                                 BLOCK_N,
                                 self.head_dim,
-                                self.pad_floor,
+                                self.qk_floor,
                                 self.block_size,
                                 0,
                                 'k',
@@ -131,7 +138,8 @@ def build_fmha_fwd_gfx942_xwide(head_dim,
                                      waves_per_eu=2,
                                      rescale_threshold=0.0,
                                      grid_axis_order=None,
-                                     padded_head=False):
+                                     padded_head=False,
+                                     hdim_qk_floor=0):
     """build_fmha_fwd_gfx942's interface and kernel ABI, for head dims 384 and 512.
     A causal build runs q tiles longest first."""
     assert head_dim % 128 == 0 and 256 <= head_dim <= 512, head_dim
@@ -150,7 +158,8 @@ def build_fmha_fwd_gfx942_xwide(head_dim,
                         rescale_threshold=rescale_threshold,
                         grid_axis_order=grid_axis_order,
                         bias=bias,
-                        dropout=dropout)
+                        dropout=dropout,
+                        hdim_qk_floor=hdim_qk_floor)
     # The grid extent the tuning policy records.
     assert tr.block_m == tuning.block_m('xwide', num_waves, tr.causal), tr.block_m
     qk, pv = tr.gemms()
@@ -345,10 +354,8 @@ def build_fmha_fwd_gfx942_xwide(head_dim,
         # Bias: this row's slab of B and the lane's byte position in it.
         if const_expr(bias):
             ctx.b_rsrc, b_mis = bias_slab(B,
-                                          q_batch,
+                                          z_i32,
                                           head,
-                                          q_row_off,
-                                          k_row_off,
                                           stride_b_batch,
                                           stride_b_head,
                                           stride_b_seq_q,

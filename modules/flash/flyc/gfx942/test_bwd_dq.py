@@ -287,7 +287,7 @@ VARLEN_BIAS_SEQS = ((1, 300), (64, 320), (130, 130), (300, 37), (37, 200))
 
 @pytest.mark.parametrize("head_dim", (64, 128))
 def test_varlen_bias(head_dim):
-    """Packed bias and dB (1, H, sum(Sq), sum(Sk)): sequence z owns its [q_off:, k_off:] block."""
+    """Per-sequence bias (num_seqs, H, max Sq, max Sk) (`flash.h`): sequence z reads slot z, rows and columns local; dB alike."""
     h = 2
     lq = [a for a, _ in VARLEN_BIAS_SEQS]
     lk = [c for _, c in VARLEN_BIAS_SEQS]
@@ -299,7 +299,7 @@ def test_varlen_bias(head_dim):
     k = torch.randn(1, h, tk, head_dim, device="cuda", dtype=DTYPE)
     v = torch.randn_like(k)
     do = torch.randn_like(q)
-    bias = torch.randn(1, h, tq, tk, device="cuda", dtype=DTYPE)
+    bias = torch.randn(len(VARLEN_BIAS_SEQS), h, max(lq), max(lk), device="cuda", dtype=DTYPE)
     dbias = torch.full_like(bias, float("nan"))
     varlen = abi.varlen_compact(cu_q, cu_k, max(lq), max(lk), lse_tokens=tq, lse_layout=abi.VARLEN_LSE_LAYOUT_HT)
     lse = torch.zeros(h, tq, device="cuda")
@@ -309,7 +309,7 @@ def test_varlen_bias(head_dim):
         qs, ks = slice(int(cu_q[z]), int(cu_q[z + 1])), slice(int(cu_k[z]), int(cu_k[z + 1]))
         keep = _keep_mask(0, None, 0, sq, sk)
         dq_ref, ds_ref, lz, dz, _ = _reference(q[0, :, qs], k[0, :, ks], v[0, :, ks], do[0, :, qs], head_dim ** -0.5,
-                                               keep, bias=bias[0, :, qs, ks])
+                                               keep, bias=bias[z, :, :sq, :sk])
         lse[:, qs], delta[:, qs] = lz, dz
         refs.append((qs, ks, dq_ref, ds_ref))
     dq = torch.full_like(q, float("nan"))
@@ -330,7 +330,7 @@ def test_varlen_bias(head_dim):
     torch.cuda.synchronize()
     for z, (qs, ks, dq_ref, ds_ref) in enumerate(refs):
         _check(f"hd={head_dim} varlen bias seq{z} dQ", dq[0, :, qs], dq_ref)
-        err = (dbias[0, :, qs, ks].double() - ds_ref).abs().max().item()
+        err = (dbias[z, :, :lq[z], :lk[z]].double() - ds_ref).abs().max().item()
         tol = 2 ** -8 * max(1.0, ds_ref.abs().max().item())
         assert err <= tol, f"hd={head_dim} varlen bias seq{z}: dB off by {err:.3e}"
 

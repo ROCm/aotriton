@@ -24,7 +24,6 @@ Two things are specific to this kernel:
   re-derived for the grid the way `flyc_bwd_dkdv.py` re-derives `block_n`.
 """
 
-from dataclasses import asdict
 
 import aotriton.template_instantiation as ati
 from ._flyc_common import FLYC_HEAD_DIM_OPTIONS, FlycBwdHints, flyc_bwd_disabled, flyc_input_metadata
@@ -106,14 +105,8 @@ def flyc_bwd_dq(arch, choices, hints):
     function of `choices` alone) -- true here on both arches for the same reason
     it is there.
     """
-    from tuning_dq import resolve_knobs
+    # `(build, knobs)`, or one `(boxes, build, knobs)` per build when the
+    # arch's per-call rules split the functional (`tuning_fwd.aot_builds`).
+    from tuning_dq import aot_builds
 
-    meta = flyc_input_metadata(choices)
-    knobs = resolve_knobs(arch, meta)
-
-    def build():
-        """Deferred: imports flydsl, so only `aotriton.flyc_compile` calls it."""
-        from tuning_dq import builder
-        return builder(arch, meta, knobs)
-
-    return build, asdict(knobs)
+    return aot_builds(arch, flyc_input_metadata(choices))

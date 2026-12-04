@@ -462,14 +462,13 @@ def build_fmha_bwd_dkdv_gfx942_xwide(head_dim,
             side_dma_voff = (lane < fx.Index(BM)).select(fx.Int32(lane) * pitch_b, fx.Int32(OOB_VOFF))
 
             if const_expr(bias):
-                b_elems = (fx.Int64(q_batch) * stride_b_batch + fx.Int64(head_q) * stride_b_head
-                           + fx.Int64(q_row_off) * stride_b_seq_q)
-                b_span = smax(fx.Int64(sq_i32 - fx.Int32(1)) * stride_b_seq_q + fx.Int64(k_row_off + sk_i32),
-                              fx.Int64(0))
+                # Slot z, rows and columns local to the sequence (varlen bias contract, `flash.h`).
+                b_elems = fx.Int64(z_i32) * stride_b_batch + fx.Int64(head_q) * stride_b_head
+                b_span = smax(fx.Int64(sq_i32 - fx.Int32(1)) * stride_b_seq_q + fx.Int64(sk_i32), fx.Int64(0))
                 b_rsrc = rocdl.get_buffer_rsrc(buffer_ops.create_buffer_resource_from_addr(
                     fx.Int64(fx.ptrtoint(B)) + b_elems * fx.Int64(2), num_records_bytes=b_span * fx.Int64(2)))
                 b_rs_b = fx.Int32(stride_b_seq_q) * fx.Int32(2)
-                b_voff = [fx.Int32(gq * 4) * b_rs_b + (k_row_off + kv) * fx.Int32(2) for kv in soft_kv]
+                b_voff = [fx.Int32(gq * 4) * b_rs_b + kv * fx.Int32(2) for kv in soft_kv]
 
             if const_expr(dropout):
                 ph_base, ph_stride = philox_plane(rng, ph_off, z_i32, num_head_q, head_q, max_seqlen_q, max_seqlen_k)
@@ -526,7 +525,11 @@ def build_fmha_bwd_dkdv_gfx942_xwide(head_dim,
                 def fix(g, t, x8):
                     if const_expr(not tr.padded):
                         return x8
-                    return Vec(masked8(x8, fx.Int32(32 * (h * NT_P + t)) + fx.Int32(gq * 8), hdim_own))
+                    # The lane's group from the lane id: a loop-invariant mask is hoisted
+                    # out of the tile loop and spills (B4 H32 S4k hd200: 14.5 -> 10.4 ms,
+                    # hd240: 23.0 -> 11.9). The wide and xxwide bodies lose with it.
+                    gq_now = (utils.lane_now() >> fx.Int32(4)) & fx.Int32(3)
+                    return Vec(masked8(x8, fx.Int32(32 * (h * NT_P + t)) + gq_now * fx.Int32(8), hdim_own))
                 return fix
 
             def keep_bits(q0, i):

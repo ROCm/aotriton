@@ -105,7 +105,10 @@ A helper like `_geometry` is only a convenience for knobs that must move
 together. What the generator sees is still plain `ati.derives` rules, here
 five of them.
 
-- A rule pins literal knob values (`to=`) where its `when` holds. `when` is
+- A rule pins literal knob values (`to=`) where its `when` holds; a string
+  `to=` is the string (in a compile-time `ati.derives` it would name another
+  choice variable, but a call has none), so one functional can switch between
+  kernel bodies per call, e.g. gfx942's forward bodies. `when` is
   one predicate, or a tuple of them (AND), over runtime values, compared with
   integers: `ati.eq/lt/le/gt/ge`.
 - **Runtime values are the kernel's own `i32` arguments**, declared with their
@@ -142,8 +145,9 @@ the code generator, not a user's launch.
 ## 6. Measure before you write a rule
 
 Every number in a policy table should come from a sweep. The flash family's is
-`modules/flash/flyc/gfx950/devtools/coverage_sweep.py`; a new family writes its
-own on the same pattern. It enumerates groups (flash: kernel, head dim, dtype,
+`modules/flash/flyc/devtools/coverage_sweep.py`, shared by every arch (each
+arch lists its own candidate builds in `<arch>/devtools/coverage_arch.py`); a
+new family writes its own on the same pattern. It enumerates groups (flash: kernel, head dim, dtype,
 mask, feature) and a grid of runtime values (flash: seqlen_q x seqlen_k). For each group it
 compiles every candidate build, checks each against a reference, and times
 each.

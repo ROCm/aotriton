@@ -81,6 +81,8 @@ class FwdWideTraits:
     # (B4 H32 S8k: 387 -> 400 causal, 440 -> 449); 192 and 224 lose non-causal.
     staged_o: bool = False
     valu_per_mfma: int = 3          # sched_group_barrier slot size
+    # Padded builds: hdim_qk always exceeds this (a per-call rule; 0 = unknown).
+    hdim_qk_floor: int = 0
 
     # make_fwd_launch's names
     @property
@@ -114,13 +116,25 @@ class FwdWideTraits:
         max(hdim_qk, hdim_vo), so the other one can be anything."""
         return 0 if self.padded else self.head_dim
 
+    @property
+    def lane_masks(self):
+        """Padded: rebuild the Q/K column masks per tile rather than hold them. Only the
+        224 rung gains (B4 H32 S8k hd200, floor 192: 334 -> 363 TFLOPS, causal 227 ->
+        324); 160 and 256 lose (hd136 346 -> 311, hd240 415 -> 398)."""
+        return self.padded and self.head_dim == 224
+
+    @property
+    def qk_floor(self):
+        """Q/K columns below this are real in every call: masks start above it."""
+        return self.hdim_qk_floor if self.padded else self.head_dim
+
     def gemms(self):
         """(QK, PV): S^T = K.Q^T, K double-buffered by row DMA; O^T += V^T.P^T,
         V^T single-buffered, loaded 4 rows x 8 columns per thread."""
         qk = flex_gemm.trait_ab(self.dtype,
                                 self.block_n,
                                 self.head_dim,
-                                self.pad_floor,
+                                self.qk_floor,
                                 self.block_size,
                                 0,
                                 'k',
@@ -147,7 +161,8 @@ def build_fmha_fwd_gfx942_wide(head_dim,
                                     waves_per_eu=1,
                                     rescale_threshold=0.0,
                                     grid_axis_order=None,
-                                    padded_head=False):
+                                    padded_head=False,
+                                    hdim_qk_floor=0):
     """build_fmha_fwd_gfx942's interface and kernel ABI, for wide heads."""
     assert head_dim % 32 == 0 and 128 <= head_dim <= 256, head_dim
     host_causal_type, causal_type = host.builder_causal_types(causal, causal_type, bias)
@@ -170,7 +185,8 @@ def build_fmha_fwd_gfx942_wide(head_dim,
                        dropout=dropout,
                        k_early=head_dim <= 224,
                        vt_early=head_dim <= 224,
-                       staged_o=head_dim == 256)
+                       staged_o=head_dim == 256,
+                       hdim_qk_floor=hdim_qk_floor)
     # The grid extent the tuning policy records.
     assert tr.grid_block_m == tuning.block_m('wide', num_waves, tr.causal), tr.grid_block_m
     qk, pv = tr.gemms()
@@ -340,7 +356,10 @@ def build_fmha_fwd_gfx942_wide(head_dim,
             v_load_plan = gemm_load_plan(pv, tid, v_stride_b)
             k_read_plan = gemm_read_plan(qk, lm, lh)
             vt_read_plan = gemm_read_plan(pv, lm, lh)
-            ctx.k_masks = flex_gemm.a_col_masks(qk, hdim_qk, lh)
+            if const_expr(tr.lane_masks):
+                ctx.k_masks = flex_gemm.LaneColMasks.rows_a(qk, hdim_qk, lambda lane: (lane >> fx.Int32(5)) & fx.Int32(1))
+            else:
+                ctx.k_masks = flex_gemm.a_col_masks(qk, hdim_qk, lh)
 
             # Softmax constants: scores go to base 2; swap_addr reaches the other row half.
             ctx.c_scale = fx.Float32(sm_scale) * fx.Float32(softmax.LOG2E)
@@ -368,10 +387,8 @@ def build_fmha_fwd_gfx942_wide(head_dim,
             # Bias: this row's slab of B and the lane's byte position in it.
             if const_expr(bias):
                 ctx.b_rsrc, b_mis = bias_slab(B,
-                                              q_batch,
+                                              z_i32,
                                               head,
-                                              q_row_off,
-                                              k_row_off,
                                               stride_b_batch,
                                               stride_b_head,
                                               stride_b_seq_q,

@@ -42,7 +42,7 @@ def test_what_a_call_cannot_evaluate_is_rejected():
     with pytest.raises(ValueError, match='not a callable'):
         _box(lambda f: True)
     with pytest.raises(ValueError, match='literal'):
-        box(ati.derives('x', to='BLOCK_DMODEL', when=None), DOMAINS)
+        box(ati.derives('x', to=lambda f: 1, when=None), DOMAINS)
 
 
 def test_overlapping_rules_on_one_target_are_rejected():
@@ -94,3 +94,19 @@ def test_a_bound_past_the_domain_end_is_clipped():
     assert builds(rules, DOMAINS) == [([{}], {'x': 1})]
     with pytest.raises(ValueError, match='holds for no call'):
         _box(ati.eq('seqlen_k', HI + 1))
+
+
+def test_a_string_to_is_a_literal():
+    """A call has no choice variables, so `to='wide'` pins the string itself."""
+    rules = [ati.derives('body', to='wide', when=ati.le('seqlen_q', 64)),
+             ati.derives('num_waves', to=2, when=ati.le('seqlen_q', 64)),
+             ati.derives('body', to='narrow', when=(ati.gt('seqlen_q', 64), ati.le('seqlen_q', 128)))]
+    assert overrides_at(rules, {'seqlen_q': 16}, DOMAINS) == {'body': 'wide', 'num_waves': 2}
+    assert overrides_at(rules, {'seqlen_q': 100}, DOMAINS) == {'body': 'narrow'}
+    assert overrides_at(rules, {'seqlen_q': 4096}, DOMAINS) == {}
+    found = verify(rules, DOMAINS)
+    assert sorted(over.items() for _, over in found) == sorted([{'body': 'wide', 'num_waves': 2}.items(),
+                                                                {'body': 'narrow'}.items(),
+                                                                {}.items()])
+    with pytest.raises(ValueError, match='overlapping'):
+        check(rules + [ati.derives('body', to='xwide', when=ati.le('seqlen_q', 8))], DOMAINS)

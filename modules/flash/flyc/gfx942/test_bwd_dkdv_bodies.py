@@ -180,7 +180,13 @@ def _varlen_case(body,
     do = torch.randn_like(q)
     dk = torch.empty_like(k)
     dv = torch.empty_like(v)
-    bias_t = torch.randn(1, h, tq, tk, device='cuda', dtype=dt) if bias else None
+    # Per sequence (num_seqs, H, max Sq, max Sk), rows and columns local (`flash.h`).
+    bias_t = torch.randn(len(seqs),
+                         h,
+                         max(a for a, _ in seqs),
+                         max(c for _, c in seqs),
+                         device='cuda',
+                         dtype=dt) if bias else None
     scale = head_dim ** -0.5
     lse = torch.empty(h, tq, device='cuda')
     delta = torch.empty(h, tq, device='cuda')
@@ -195,7 +201,7 @@ def _varlen_case(body,
                                   scale,
                                   dt,
                                   live=live,
-                                  bias=None if bias_t is None else bias_t[:, :, qs, ks])
+                                  bias=None if bias_t is None else bias_t[z:z + 1, :, :sq, :sk])
         lse[:, qs] = r[4][0]
         delta[:, qs] = r[5][0]
         refs.append((ks, r, None if live is None else ~live.any(0)))
