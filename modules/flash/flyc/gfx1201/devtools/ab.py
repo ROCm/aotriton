@@ -20,8 +20,10 @@ The cases: `isa.py`'s build matrix (every head dim of the ladders, each
 feature in bf16 and f16, the knob arms), plus, per head dim, bottom-right
 causal, a numeric window under the bottom-right diagonal, and a compact
 varlen batch (plain, BHSS bias, dropout). Shapes are ragged (Sq 157, Sk 211:
-tails and rows without keys) with GQA (Hq 4, Hk 2); dQ and dK/dV take random
-LSE and Delta, one LSE row +inf.
+tails and rows without keys) with GQA (Hq 4, Hk 2), except under
+`strides_constexpr`, whose folded strides are a contiguous BHSD tensor with
+Sq == Sk and no GQA; dQ and dK/dV take random LSE and Delta, one LSE row
++inf.
 
 Use it to check a change that must not move numerics (a refactor, a port, a
 schedule change claimed exact). The compiled ISA of the two trees may differ;
@@ -95,6 +97,8 @@ def run_case(b, out):
     meta, knobs = dispatcher.plan('gfx1201', meta, overrides=b.get('overrides') or None)
     fn = dispatcher.builder('gfx1201', meta, knobs)
     dt = torch.bfloat16 if b['dtype'] == 'bf16' else torch.float16
+    folded = bool((b.get('overrides') or {}).get('strides_constexpr'))
+    hk = H if folded else HK
     gen = torch.Generator(device='cuda')
     gen.manual_seed(int(hashlib.sha256(case_name(b).encode()).hexdigest()[:15], 16))
 
@@ -119,6 +123,8 @@ def run_case(b, out):
         z = nseq
     else:
         batch, sq_t, sk_t, mq, mk = 2, SQ, SK, SQ, SK
+        if folded:
+            sk_t = mk = SQ
         kw = dict(varlen=fmha.varlen_dense(principal_diagonal=fmha.VARLEN_PRINCIPAL_DIAGONAL_BOTTOM_RIGHT)
                   if b.get('window') else None)
         z = batch
@@ -128,11 +134,11 @@ def run_case(b, out):
 
     def tensor(heads, rows, d, width=None):
         # The D pitch covers ceil8(d): allocate it padded and slice.
-        w = -(-max(d, width or d) // 8) * 8
+        w = max(d, width or d) if folded else -(-max(d, width or d) // 8) * 8
         return randn(batch, heads, rows, w)[..., :d]
 
     def nan_like(heads, rows, d):
-        w = -(-d // 8) * 8
+        w = d if folded else -(-d // 8) * 8
         return torch.full((batch, heads, rows, w), float('nan'), device='cuda', dtype=dt)
 
     if b['bias']:
@@ -144,8 +150,8 @@ def run_case(b, out):
                   philox_offset2=77)
     saved = {}
     if b['kernel'] == 'fwd':
-        q, k = tensor(H, sq_t, head_dim), tensor(HK, sk_t, head_dim)
-        v = tensor(HK, sk_t, head_dim_v, head_dim)
+        q, k = tensor(H, sq_t, head_dim), tensor(hk, sk_t, head_dim)
+        v = tensor(hk, sk_t, head_dim_v, head_dim)
         o = nan_like(H, sq_t, head_dim_v)
         lse = torch.full((batch * H, sq_t), float('nan'), device='cuda')
         fn(q, k, v, o[..., :head_dim_v], batch, mq, lse=lse, **kw)
@@ -155,7 +161,7 @@ def run_case(b, out):
         lse[0, 3] = float('inf')
         delta = randn(batch * H, sq_t, dtype=torch.float32)
         q, do = tensor(H, sq_t, head_dim), tensor(H, sq_t, head_dim_v)
-        k, v = tensor(HK, sk_t, head_dim), tensor(HK, sk_t, head_dim_v)
+        k, v = tensor(hk, sk_t, head_dim), tensor(hk, sk_t, head_dim_v)
         if b['kernel'] == 'dq':
             dq = nan_like(H, sq_t, head_dim)
             if b['bias']:
@@ -164,8 +170,8 @@ def run_case(b, out):
             fn(q, k, v, do, dq[..., :head_dim], lse, delta, batch, mq, **kw)
             saved['dq'] = dq
         else:
-            dk = nan_like(HK, sk_t, head_dim)
-            dv = nan_like(HK, sk_t, head_dim_v)
+            dk = nan_like(hk, sk_t, head_dim)
+            dv = nan_like(hk, sk_t, head_dim_v)
             fn(q, k, v, do, dk[..., :head_dim], dv[..., :head_dim_v], lse, delta, batch, mq, **kw)
             saved.update(dk=dk, dv=dv)
     torch.cuda.synchronize()
@@ -180,6 +186,7 @@ def worker(flyc, out, kernels, shard, nshards):
     for i, b in enumerate(cases(kernels)):
         if i % nshards != shard:
             continue
+        print(case_name(b), flush=True)
         try:
             run_case(b, out)
         except Exception:
