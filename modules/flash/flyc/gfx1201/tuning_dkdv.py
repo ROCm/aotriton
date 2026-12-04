@@ -503,5 +503,5 @@ def body(knobs: BwdDkDvKnobs) -> str:
 
 
 def entry_build(meta, knobs: BwdDkDvKnobs):
-    from .dkdv import build_dkdv_module_primary
-    return build_dkdv_module_primary(meta, knobs)
+    from .dkdv_layout import build_dkdv_layout_module_primary
+    return build_dkdv_layout_module_primary(meta, knobs)

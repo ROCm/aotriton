@@ -502,3 +502,24 @@ def build_fwd_layout_module_primary(meta, knobs):
                                 padded_head=tr.padded,
                                 sm_scale=tr.sm_scale,
                                 strides_constexpr=tr.strides_constexpr)
+
+
+# The layout bodies of the forward kernel, by `tuning_fwd.body`: module and
+# builder. Every body's kernel has this file's name and parameter list (AOT
+# reads the launch arguments from this file only).
+_BODIES = {
+    "narrow": (f"{__package__}.fwd_narrow_layout", "build_fwd_narrow_layout_module_primary"),
+    "main": (__name__, "build_fwd_layout_module_primary"),
+    "sharded": (f"{__package__}.fwd_sharded_layout", "build_fwd_sharded_layout_module_primary"),
+}
+
+
+def build_fwd_layout_bodies_primary(meta, knobs):
+    """The forward layout body `tuning_fwd.body` selects, built for a resolved
+    (meta, knobs) pair: `fmha_meta.FmhaInputMetadata` and
+    `tuning_fwd.entry_resolve(meta)`."""
+    import importlib
+
+    from .tuning_fwd import body
+    module, builder = _BODIES[body(meta, knobs)]
+    return getattr(importlib.import_module(module), builder)(meta, knobs)
