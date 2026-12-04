@@ -104,23 +104,32 @@ PackedKernel::open(pstring_view flatzip_path, std::string_view aks2_entry) {
   const auto& storage_base = locate_aotriton_images();
   fd_t dirfd = invalid_fd();
   fd_t zipfd = invalid_fd();
+  int open_errno = 0;
+  unsigned long open_win32_error = 0;
 
   auto open_zip = [&]() {
     if (fd_is_valid(zipfd))
       return;
 #if !defined(_WIN32)
-    if (!fd_is_valid(dirfd))
+    if (!fd_is_valid(dirfd)) {
       dirfd = ::open(storage_base.c_str(), O_RDONLY);
-    if (!fd_is_valid(dirfd))
-      return;
+      if (!fd_is_valid(dirfd)) {
+        open_errno = errno;
+        return;
+      }
+    }
     std::string rel_path(flatzip_path);
     zipfd = ::openat(dirfd, rel_path.c_str(), O_RDONLY);
+    if (!fd_is_valid(zipfd))
+      open_errno = errno;
     if (fd_is_valid(dirfd)) { fd_close(dirfd); dirfd = invalid_fd(); }
 #else
     if (storage_base.empty())
       return;
     fs::path full_path = storage_base / std::wstring(flatzip_path);
     zipfd = fd_open(full_path);
+    if (!fd_is_valid(zipfd))
+      open_win32_error = fd_open_last_error();
 #endif
   };
 
@@ -135,22 +144,37 @@ PackedKernel::open(pstring_view flatzip_path, std::string_view aks2_entry) {
     if (!fd_is_valid(zipfd)) {
       AOTRITON_LOG(LOG_DEBUG, "PackedKernel::open: failed to open zip %s",
                    pstring_to_utf8(flatzip_path).data());
-      // A missing kernel-images package is an installation error, not a
-      // runtime condition, and AOTRITON_LOG is compiled off by default
-      // (AOTRITON_DEBUG_LEVEL=0), so without this the installation looks
-      // healthy: every dependent kernel launch fails the same way and the
-      // first thing a user sees is an unrelated downstream error. Surface
-      // the full path that was tried once, even in release builds.
-      static std::atomic_flag warned = ATOMIC_FLAG_INIT;
-      if (!warned.test_and_set(std::memory_order_relaxed)) {
+      // Missing kernel images leave every launch failing with no visible
+      // cause in release builds; warn once with the path and the error.
+      static std::atomic<bool> warned{ false };
+      if (!warned.exchange(true, std::memory_order_relaxed)) {
         const fs::path full = storage_base / pstring_type(flatzip_path);
-        std::fprintf(stderr,
-                     "AOTriton: cannot open kernel image package \"%s\" (errno %d)."
-                     " The kernel images for this GPU are missing from this"
-                     " installation; AOTriton kernels will not be available."
-                     " Install the kernel-images package matching this AOTriton"
-                     " build from https://github.com/ROCm/aotriton/releases\n",
-                     pstring_to_utf8(full.native()).data(), errno);
+        const char* domain = "errno";
+        long err = open_errno;
+        bool missing = open_errno == ENOENT;
+#if defined(_WIN32)
+        domain = "Win32 error";
+        err = static_cast<long>(open_win32_error);
+        missing = open_win32_error == ERROR_FILE_NOT_FOUND ||
+                  open_win32_error == ERROR_PATH_NOT_FOUND;
+#endif
+        std::string err_desc =
+          err != 0 ? domain + (" " + std::to_string(err)) : "unknown error";
+        if (missing) {
+          std::fprintf(stderr,
+                       "AOTriton: cannot open kernel image package \"%s\" (%s)."
+                       " The kernel images for this GPU are missing from this"
+                       " installation; AOTriton kernels will not be available."
+                       " Install the kernel-images package matching this"
+                       " AOTriton build from"
+                       " https://github.com/ROCm/aotriton/releases\n",
+                       pstring_to_utf8(full.native()).data(), err_desc.c_str());
+        } else {
+          std::fprintf(stderr,
+                       "AOTriton: cannot open kernel image package \"%s\" (%s)."
+                       " AOTriton kernels will not be available.\n",
+                       pstring_to_utf8(full.native()).data(), err_desc.c_str());
+        }
       }
       return nullptr;
     }
