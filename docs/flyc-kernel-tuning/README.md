@@ -96,5 +96,5 @@ FlycKernel / Pon        load that build's image by aks2 name; grid_calculator() 
 | runtime | `include/aotriton/_internal/flyc_kernel.h`, `pon.h`; `v3src/hip-dependent/flyc_kernel.cc` |
 | compile driver | `python/flyc_compile.py` |
 | a family's policy | `modules/<family>/flyc/<arch>/tuning_<k>.py`, `knobs.py` (flash gfx950: `tuning_{fwd,dkdv,dq,fused_bwd}.py`) |
-| sweep harness | per family (flash gfx950: `modules/flash/flyc/gfx950/devtools/coverage_{sweep,worker,space,summary}.py`) |
+| sweep harness | per family (flash: `modules/flash/flyc/devtools/coverage_{sweep,worker,space,summary}.py`, each arch's candidates in `<arch>/devtools/coverage_arch.py`) |
 | tests | `python/test/test_{runtime_rules,flyc_builds,override_predicate_tuple,dedup_pon_registry,pon}.py`, `modules/flash/flyc/tests/` |
