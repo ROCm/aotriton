@@ -1,24 +1,49 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""The sharded forward body (`fwd_sharded.py`, head dims 384 and 512) on
-`flex_gemm_layout`: the same schedule, hooks and launch ABI, with the GEMMs'
-lane maps from FlyDSL's layout API (A/B'd against `fwd_sharded.py`).
+"""Flash attention forward for gfx1201, FlyDSL: the sharded body (head dims 384
+and 512) on `flex_gemm` and the `softmax` hooks.
 
-What differs from `fwd_sharded.py`: the lane's place in the WMMA (its Q row,
-its columns of Q, S and O) comes from `flex_gemm_layout`'s coordinate
-partitions rather than `lane16` and `klane`; the K and V^T operand reads and
-the WMMAs are tiled copies and `fx.gemm`, on views whose origin is the
-shard's slice (its head-dim columns of K in QK, its V/O columns of the chunk
-in PV); the scores' columns reach the hooks as `ctx.s_cols`
-(`softmax_layout`).
+The main body's schedule (`fwd.py`) with the head dim split over waves.
+`shards` waves share one 16-row Q tile: in QK each contracts its own slice of
+the head dim, and the partial S^T are summed through LDS (`softmax.reduce`,
+`utils.reduce_s_across_shards`: a private slot per wave, a barrier, the
+peers' slots read back, a barrier) into the S each wave runs the softmax on;
+in PV each owns a slice of the V/O columns. Splitting the head dim spreads the
+resident Q and O over the waves, which is what keeps a wide head in registers.
 
-What stays hand-written: the cross-wave S reduction
-(`utils.reduce_s_across_shards`). It moves each lane's own accumulator values
-through a private LDS slot and back, value e of lane l at e * WAVE + l, so no
-lane map enters it: the WMMA's layout is the same on every shard, and the
-reduction sums like positions. The staging and the schedule are
-`flex_gemm_layout`'s (see there).
+Where V^T would not fit LDS beside K (hd 512), it is staged in `vo_chunks`
+column passes within one iteration; the reduction scratch aliases the V^T
+region, which holds nothing live between the K barrier and the V store.
+
+    prologue: K(first), V(first, chunk 0) -> VGPRs
+    iteration j:  K(j) -> LDS, barrier, K(j+1) -> VGPRs     (flies over QK + softmax)
+                  QK(j) over this wave's slice; S(j) summed over the shards
+                  softmax(j)
+                  per V chunk c:  V(j, c) -> LDS, barrier,
+                                  V(j, c+1) -> VGPRs (V(j+1, 0) after the last)
+                                  PV(j, c) over this wave's columns
+                                  [barrier before the next chunk overwrites V]
+
+On FlyDSL's layout API (`flex_gemm`): the lane's place in the WMMA (its Q row,
+its columns of Q, S and O) comes from coordinate partitions; the K and V^T
+operand reads and the WMMAs are tiled copies and `fx.gemm`, on views whose
+origin is the shard's slice (its head-dim columns of K in QK, its V/O columns
+of the chunk in PV); the scores' columns reach the hooks as `ctx.s_cols`.
+
+Hand-written: the cross-wave S reduction. It moves each lane's own
+accumulator values through a private LDS slot and back, value e of lane l at
+e * WAVE + l, so no lane map enters it: the WMMA's layout is the same on every
+shard, and the reduction sums like positions. And V^T's LDS store
+(`store_by_copy=False`: a v8 store at the A copy's coordinates, not the copy:
+the copy's per-block views cost 54 more spilled VGPRs at hd 512, -20%).
+
+This body is the forward at K prefetch distance 1, transposed V, with more
+than one shard or V chunk (the policy's head dims 384 and 512), with the kernel
+name, launch ABI and call interface of `fwd.py`. Its knobs: `shards`,
+`block_n`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`, `lpt_tile_order`,
+`flat_work_group_size`, `d_offset` (a V/O column window),
+`strides_constexpr` (folded strides) and `unsafe_no_kv_clamp`.
 """
 
 import math
@@ -33,12 +58,12 @@ import fmha_utils as fmha
 import flyc_polyfill as common_utils
 from philox import Philox
 
-from . import flex_gemm_layout as flex_gemm
+from . import flex_gemm
 from . import host
-from . import softmax_layout as softmax
+from . import softmax
 from . import tensor_io
 from . import utils
-from .flex_gemm_layout import (
+from .flex_gemm import (
     gemm_load,
     gemm_load_plan,
     gemm_read_plan,
@@ -198,12 +223,12 @@ def chunk_columns(cols, chunks, chunk_cols):
     return out
 
 
-def build_fwd_sharded_layout_module_primary(meta, knobs):
-    """`fwd_sharded.build_fwd_sharded_module_primary` on `flex_gemm_layout`:
-    the same traits, kernel name, launch ABI and call interface."""
+def build_fwd_sharded_module_primary(meta, knobs):
+    """The sharded body's `@flyc.jit` launch and call interface
+    (`host.make_fwd_launch`, `fwd.py`'s) for a resolved (meta, knobs) pair."""
     tr = sharded_traits(meta, knobs)
     qk, pv = tr.gemms()
-    tag = 'fwd_sharded_layout_' + flex_gemm.cache_tag(tr, flex_gemm, softmax, tensor_io, utils)
+    tag = 'fwd_sharded_' + flex_gemm.cache_tag(tr, flex_gemm, softmax, tensor_io, utils)
     elem = flex_gemm.elem_type(tr.dtype)
     block_n = tr.block_n
     block_m = tr.block_m

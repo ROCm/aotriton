@@ -525,5 +525,5 @@ def body(meta: FmhaInputMetadata, knobs: FmhaKnobs) -> str:
 
 
 def entry_build(meta, knobs: FmhaKnobs):
-    from .fwd_layout import build_fwd_layout_bodies_primary
-    return build_fwd_layout_bodies_primary(meta, knobs)
+    from .fwd import build_fwd_module_primary
+    return build_fwd_module_primary(meta, knobs)

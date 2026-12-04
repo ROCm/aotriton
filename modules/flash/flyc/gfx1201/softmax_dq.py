@@ -34,7 +34,7 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 from kernels.common import buffer_ops
 
-from . import softmax_layout
+from . import softmax
 from . import tensor_io
 from . import utils
 
@@ -73,7 +73,7 @@ def scores(ctx, s, kv_start, masked):
     if const_expr(ctx.traits.bias):
         s = _bias(ctx, s, kv_start, masked)
     if const_expr(masked):
-        s = softmax_layout.mask(ctx, s, kv_start, 0)
+        s = softmax.mask(ctx, s, kv_start, 0)
     return s
 
 

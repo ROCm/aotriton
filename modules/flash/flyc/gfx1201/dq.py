@@ -1,23 +1,56 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""The dQ body (`dq.py`) on `flex_gemm_layout`: the same traits, schedule,
-hooks and launch ABI, every head dim of the ladder (16-512, sharded at 384 and
-512), with the GEMMs' lane maps from FlyDSL's layout API (phase 4, A/B'd
-against `dq.py` by `test_dq_layout_ab.py`).
+"""Attention backward dQ for gfx1201, FlyDSL: one body for every head dim of the
+ladder (16-512) on `flex_gemm` and the `softmax_dq` hooks.
 
-What differs from `dq.py`: the lane's place in the WMMA (its Q row, its columns
-of Q, dO, S, dP and dQ) comes from `flex_gemm_layout`'s coordinate partitions
-rather than `lane16` and `klane`; the K, V and K^T operand reads and the WMMAs
-are tiled copies and `fx.gemm` (K^T derived from the K tile: a tiled copy on
-the tile's transposed view; the knob arm `kt_lds_layout='transposed'`:
-`TrLoadA`, its LDS store the A copy run backwards); the scores' columns reach
-the hooks as `ctx.s_cols` (`softmax_dq_layout`).
+    dQ = sm_scale * dS.K,  dS = P * (dP - delta),  dP = dO.V^T,  P = exp2(S * c - lse2)
 
-Stays hand-written, as in `dq.py`: the shards' S + dP reduction through LDS
-(`utils.reduce_s_across_shards`: a per-value scratch exchange in a fixed
-summation order, no WMMA layout in it), the LSE and delta loads, global loads
-and the schedule.
+Three GEMMs per KV tile on 16x16x16 WMMAs, Q and dO resident in VGPRs:
+
+    S^T  = K.Q^T     over the head dim; A = K, row-major in LDS (`RowA`)
+    dP^T = V.dO^T    over the head dim; A = V, row-major in LDS (`RowA`)
+    dQ^T += K^T.dS^T over the tile; A = K^T, derived from the K tile on read
+                     (`DerivedA`), or the knob arm `kt_lds_layout='transposed'`:
+                     a second copy loaded by `global_load_tr_b128` (`TrLoadA`)
+
+S^T's and dP^T's accumulators are dS^T's operand layout, and dQ^T's is the
+forward's O layout: no lane exchange anywhere.
+
+    iteration j:  barrier
+                  K(j), V(j) -> LDS            [K^T(j) -> LDS]
+                  barrier
+                  S(j), dP(j)                  [shards: S + dP summed across them]
+                  P, dropout on dP, dS         [dB = dS]
+                  dQ += K^T(j).dS(j)
+
+Distance 0 (the policy's): each tile is loaded and stored under one guard. The
+knob arm `kv_prefetch_dist=1` carries K(j+1), V(j+1) in VGPRs across the back
+edge instead, issued right after tile j is stored.
+
+One body, not narrow + sharded. Head-dim shards (384 and 512: `shards` waves
+share a Q row sub-tile, each owning a slice of the head dim) change two things
+only: a column offset, which one value carries for all three GEMMs and the
+store (the S/dP contraction axis is dQ's output axis), and the S + dP reduction,
+which is a hook slot between the GEMMs and the softmax (`softmax_dq.reduce`).
+The schedule, staging and hooks are the same, so two bodies would be one body
+twice. (gfx942 split its dQ because the wide body's schedule differs.)
+
+On FlyDSL's layout API (`flex_gemm`): the lane's place in the WMMA (its Q row,
+its columns of Q, dO, S, dP and dQ) comes from coordinate partitions; the K, V
+and K^T operand reads and the WMMAs are tiled copies and `fx.gemm` (K^T
+derived from the K tile: a tiled copy on the tile's transposed view; under
+`kt_lds_layout='transposed'` its LDS store is the A copy run backwards); the
+scores' columns reach the hooks as `ctx.s_cols`. Hand-written: the shards'
+S + dP reduction through LDS (`utils.reduce_s_across_shards`: a per-value
+scratch exchange in a fixed summation order, no WMMA layout in it), the LSE
+and delta loads, global loads and the schedule.
+
+The dQ kernel's only body, hence its entry (`build_dq_module_primary`) and
+`knobs.FLYC_SOURCE`. It takes every knob of `BwdDqKnobs`: `num_waves`,
+`shards`, `block_n`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`,
+`lpt_tile_order`, `flat_work_group_size`, and the two arms the policy does not
+pick, `kt_lds_layout='transposed'` and `kv_prefetch_dist=1`.
 """
 
 import math
@@ -32,13 +65,13 @@ import fmha_utils as fmha
 import flyc_polyfill as common_utils
 from philox import Philox
 
-from . import flex_gemm_layout as flex_gemm
+from . import flex_gemm
 from . import host
-from . import softmax_dq_layout
-from . import softmax_layout
+from . import softmax
+from . import softmax_dq
 from . import tensor_io
 from . import utils
-from .flex_gemm_layout import (
+from .flex_gemm import (
     gemm_load,
     gemm_load_plan,
     gemm_load_stage,
@@ -180,13 +213,13 @@ def dq_traits(meta, knobs):
 
 
 
-def build_dq_layout_module_primary(meta, knobs):
-    """`dq.build_dq_module_primary` on `flex_gemm_layout`: the same traits,
-    kernel name, launch ABI and call interface."""
+def build_dq_module_primary(meta, knobs):
+    """The dQ kernel's `@flyc.jit` launch and call interface (`host.make_dq_launch`)
+    for a resolved (meta, knobs) pair."""
     tr = dq_traits(meta, knobs)
     sg, dpg, dqg = tr.gemms()
     red_f32_per_wave, red_aliases_v, red_byte0, _ = tr.reduction()
-    tag = 'dq_layout_' + flex_gemm.cache_tag(tr, flex_gemm, softmax_dq_layout, softmax_layout, tensor_io, utils)
+    tag = 'dq_' + flex_gemm.cache_tag(tr, flex_gemm, softmax, softmax_dq, tensor_io, utils)
     elem = flex_gemm.elem_type(tr.dtype)
     block_n = tr.block_n
     block_m = tr.block_m
@@ -344,7 +377,7 @@ def build_dq_layout_module_primary(meta, knobs):
         v_st = (fx.Index(stride_v_batch), fx.Index(stride_v_head), fx.Index(stride_v_seq))
         do_st = (fx.Index(stride_do_batch), fx.Index(stride_do_head), fx.Index(stride_do_seq))
         dq_st = (fx.Index(stride_dq_batch), fx.Index(stride_dq_head), fx.Index(stride_dq_seq))
-        ctx.sm_log2e = fastmath.mul(sm_scale, fx.Float32(softmax_dq_layout.LOG2E))
+        ctx.sm_log2e = fastmath.mul(sm_scale, fx.Float32(softmax_dq.LOG2E))
 
         # Q, dO and dQ are indexed by the query head, K and V by their KV head.
         _q_batch_v = fx.Index(q_batch)
@@ -441,7 +474,7 @@ def build_dq_layout_module_primary(meta, knobs):
         _lse_tok = common_utils.smin(q_row_off + q_row_i32, lse_tokens - fx.Int32(1))
         _tok_row = fx.Index(common_utils.smax(_lse_tok, fx.Int32(0)))
         _lse_off, _ = fmha.lse_row_addressing(varlen_bits, _q_batch_v, head_q, num_head_q, lse_tokens, _tok_row)
-        ctx.lse2, ctx.delta = softmax_dq_layout.lse_delta(fastmath, LSE, Delta, _lse_off, _q_in)
+        ctx.lse2, ctx.delta = softmax_dq.lse_delta(fastmath, LSE, Delta, _lse_off, _q_in)
 
         # Dropout: the Triton kernels' stream; this block's plane (philox.py).
         if const_expr(tr.dropout):
@@ -567,17 +600,17 @@ def build_dq_layout_module_primary(meta, knobs):
             # S(j) and dP(j) over the wave's slice; then summed across shards.
             s_accs = gemm_stream(sg, kv_read_plan, qk_cols, lds_kv, q_packs, col0=shard_off)[0]
             dp_accs = gemm_stream(dpg, kv_read_plan, vo_cols, lds_kv, do_packs, col0=shard_off)[0]
-            s_accs, dp_accs = softmax_dq_layout.reduce(ctx, s_accs, dp_accs)
+            s_accs, dp_accs = softmax_dq.reduce(ctx, s_accs, dp_accs)
             # dS = P * (dP - delta), P from the LSE; dropout masks dP.
-            s, dp = softmax_dq_layout.flatten(s_accs, dp_accs)
-            s = softmax_dq_layout.scores(ctx, s, kv_start, masked)
-            p = softmax_dq_layout.p_from_lse(ctx, s)
+            s, dp = softmax_dq.flatten(s_accs, dp_accs)
+            s = softmax_dq.scores(ctx, s, kv_start, masked)
+            p = softmax_dq.p_from_lse(ctx, s)
             if const_expr(tr.dropout):
-                dp = softmax_dq_layout.dropout(ctx, dp, kv_start)
-            ds = softmax_dq_layout.ds(ctx, p, dp)
+                dp = softmax_dq.dropout(ctx, dp, kv_start)
+            ds = softmax_dq.ds(ctx, p, dp)
             if const_expr(tr.bias):
-                softmax_dq_layout.store_db(ctx, ds, kv_start)
-            ds_packs = softmax_dq_layout.packs(ctx, ds)
+                softmax_dq.store_db(ctx, ds, kv_start)
+            ds_packs = softmax_dq.packs(ctx, ds)
             # dQ(j): K^T over the tile, the wave's slice of output columns.
             ctx.dq = gemm_stream_plain(dqg, kt_read_plan, qk_cols, lds_kv, [ds_packs], [ctx.dq], col0=shard_off)[0]
 

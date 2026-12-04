@@ -1,30 +1,49 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""The dK/dV team body (`dkdv_team.py`: split, hd 192-256; wide, hd 320-512) on
-`flex_gemm_layout`: the same traits, schedule, roles, exchange, hooks and
-launch ABI, with the GEMMs' lane maps from FlyDSL's layout API (phase 4, A/B'd
-against `dkdv_team.py` by `test_dkdv_layout_ab.py`).
+"""dK/dV backward for gfx1201, FlyDSL: the narrow body (one wave per 16 KV
+rows, no team; the policy's head dims 16-160, and any head dim with
+head_dim != head_dim_v) on `flex_gemm` and the `softmax_bwd` hooks.
 
-What differs from `dkdv_team.py`: the lane's place in the WMMA comes from
-`flex_gemm_layout`'s coordinate partitions rather than `lane16` and `klane`;
-the role GEMM (S or dP over the wave's shard), dV and dK are tiled copies and
-`fx.gemm`; P and dS read their Q rows as `ctx.q_rows` / `ctx.l_rows`
-(`softmax_bwd_layout`).
+The forward's loop transposed: a wave's 16 K and V rows stay in VGPRs as B
+operands, and Q blocks stream past through LDS. Four GEMMs per 16-row Q
+sub-tile, all 16x16x16 WMMAs:
 
-The team's run-time role operands stay run-time arguments, as in
-`dkdv_team.py`: the role's A tile (an LDS offset), its shard's first
-contraction column and the wave's first dK/dV output row are the origins of
-the GEMMs' views, so the layouts and traits are static and the GEMM is
-branch-free; the role's K or V pointer, strides and column bound are selected
-on plain values before the resident loads.
+    S    [q][kv]  = Q . K^T       A = Q   row-major (`RowA`)     B = K, resident
+    dP   [q][kv]  = dO . V^T      A = dO  row-major (`RowA`)     B = V, resident
+    dV^T [d][kv] += dO^T . P      A = dO^T (`TrLoadA` or `DerivedA`)   B = P
+    dK^T [d][kv] += Q^T . dS      A = Q^T  (same)                      B = dS
 
-Hand-written, as in `dkdv_team.py`: the exchange (each lane writes its 8 f32
-partials to its wave's slot at lane * 8 and reads the same lane of the
-partner's or of every slot: a lane-to-same-lane relay that never crosses the
-WMMA map, so a layout would only restate `lane * 8 + i`), its barriers
-(including the block_m 32 one between a partner's read and the next sub-tile's
-write), and what `dkdv_layout.py` keeps hand-written.
+S's accumulator is P's operand layout, so no exchange; dK^T and dV^T come out
+with 8 contiguous d per lane, one v8 store each. Q and dO are each read along d
+and along q, hence two LDS orientations: the transposed tile loaded by
+`global_load_tr_b128` ("tile"), or 8 strided reads out of the row-major one
+("derived").
+
+    iteration (query head of the GQA group, Q block):
+        Q, dO -> LDS row-major; [Q^T, dO^T -> LDS]; LSE, Delta -> LDS
+        barrier
+        per Q sub-tile: S, dP; P, dS (`softmax_bwd`); dV; dK
+        barrier
+
+On FlyDSL's layout API (`flex_gemm`): the lane's place in the WMMA (its
+resident K and V row and columns, the Q rows and head-dim columns of its
+accumulators) comes from coordinate partitions; the S, dP, dV and dK operand
+reads and WMMAs are tiled copies and `fx.gemm`; Q^T's and dO^T's LDS stores
+are the A copy run backwards; P and dS read their Q rows as `ctx.q_rows` /
+`ctx.l_rows`. Hand-written: the global loads (clamped rows, per-element
+zeroing), `global_load_tr_b128`, `RowA` staging, LSE and Delta staging (one
+f32 per thread, not a WMMA map), the Q-block runner and the schedule.
+
+Distance 0, one buffer, every iteration masked: the loop has one body. This
+body is the kernel with `split_head_dim` off. Knobs: `block_m` (16 or 32: Q
+sub-tiles per block), `num_waves`, `transposed_source`, `addr_hoist`,
+`sched_strategy`, `fp_mode`, `lpt_tile_order`.
+
+This file is also the dK/dV kernel's entry: `build_dkdv_module_primary` builds
+the body `tuning_dkdv.body` selects, this one or `dkdv_team.py` (under
+`split_head_dim`). Both bodies' kernels have this file's name and parameter
+list, which is where AOT reads the launch arguments (`knobs.FLYC_SOURCE`).
 """
 
 import math
@@ -32,8 +51,6 @@ from dataclasses import dataclass, replace
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
@@ -41,12 +58,12 @@ import fmha_utils as fmha
 import flyc_polyfill as common_utils
 from philox import Philox
 
-from . import flex_gemm_layout as flex_gemm
+from . import flex_gemm
 from . import host
-from . import softmax_bwd_layout as softmax_bwd
+from . import softmax_bwd
 from . import tensor_io
 from . import utils
-from .flex_gemm_layout import (
+from .flex_gemm import (
     gemm_ab_tile,
     gemm_load,
     gemm_load_plan,
@@ -59,21 +76,20 @@ from .flex_gemm_layout import (
 KERNEL_NAME = "fmha_bwd_dkdv_gfx1201_kernel"
 WAVE = flex_gemm.WAVE
 MMA = flex_gemm.MMA
-SLOT_F32 = WAVE * 8          # one exchange slot: a wave's 16x16 f32 partial
 
 
 @dataclass(frozen=True)
-class DkdvTeamTraits:
+class DkdvNarrowTraits:
     """Everything one build fixes. Frozen Python values; the GEMMs derive from it."""
-    head_dim: int            # Q/K and V/dO alike: the roles share one tile shape
+    head_dim: int
+    head_dim_v: int
     padded: bool
     causal: bool             # a band (causal types 1-3: the kernel sees 3)
     bias: bool
     dropout: bool
     dtype: str
     block_m: int             # Q rows per block: block_m / 16 sub-tiles
-    num_waves: int
-    shards: int              # C: contraction shards; a team is 2C waves
+    num_waves: int           # one per 16 KV rows
     transposed: str          # Q^T / dO^T source: "tile" or "derived"
     addr_hoist: bool
     lpt_tile_order: bool
@@ -83,121 +99,100 @@ class DkdvTeamTraits:
     sm_scale: float
 
     @property
-    def team_waves(self):
-        return 2 * self.shards
-
-    @property
     def block_size(self):
         return self.num_waves * WAVE
 
     @property
     def block_n(self):
-        return MMA * (self.num_waves // self.team_waves)
+        return MMA * self.num_waves
 
     def gemms(self):
-        """(role, dO staging, dV, dK). The role GEMM is S (A = Q, at LDS 0) or
-        dP (A = dO, `dO staging`'s tile, same shape) over the wave's shard, one
-        16-row sub-tile per call. dV and dK cover the wave's slice of the head
-        dim. LDS: Q, [Q^T], dO, [dO^T], LSE and Delta, the exchange slots."""
-        hd = self.head_dim
-        role = flex_gemm.trait_ab(self.dtype,
-                                  rows=self.block_m,
-                                  width=hd,
-                                  k=hd // self.shards,
-                                  lds_base=0,
-                                  threads=self.block_size)
-        role = replace(role, out=MMA)
-        dk = self._transposed(rows=role.a, lds_base=role.a.tile_elems)
-        do_base = role.a.tile_elems + (dk.a.tile_elems if self.transposed == "tile" else 0)
-        do_stage = flex_gemm.trait_ab(self.dtype,
-                                      rows=self.block_m,
-                                      width=hd,
-                                      k=hd,
-                                      lds_base=do_base,
-                                      threads=self.block_size)
-        dv = self._transposed(rows=do_stage.a, lds_base=do_base + do_stage.a.tile_elems)
-        return role, do_stage, dv, dk
-
-    def _transposed(self, *, rows, lds_base):
-        own = self.head_dim // self.team_waves
-        if self.transposed == "tile":
-            return flex_gemm.trait_tb(self.dtype,
-                                      rows=self.block_m,
-                                      cols=self.head_dim,
-                                      out=own,
-                                      lds_base=lds_base,
-                                      waves=self.num_waves)
-        return flex_gemm.trait_tb(self.dtype, rows=self.block_m, cols=self.head_dim, out=own, derived_from=rows)
+        """(S, dP, dV, dK). LDS: Q, [Q^T], dO, [dO^T], then LSE and Delta.
+        S and dP compute one 16-row sub-tile per call."""
+        s = flex_gemm.trait_ab(self.dtype,
+                               rows=self.block_m,
+                               width=self.head_dim,
+                               k=self.head_dim,
+                               lds_base=0,
+                               threads=self.block_size)
+        s = replace(s, out=MMA)
+        qt = _transposed(self, rows=s.a, cols=self.head_dim, lds_base=s.a.tile_elems)
+        dp_base = qt.a.tile_elems if self.transposed == "tile" else 0
+        dp = flex_gemm.trait_ab(self.dtype,
+                                rows=self.block_m,
+                                width=self.head_dim_v,
+                                k=self.head_dim_v,
+                                lds_base=s.a.tile_elems + dp_base,
+                                threads=self.block_size)
+        dp = replace(dp, out=MMA)
+        dv = _transposed(self, rows=dp.a, cols=self.head_dim_v, lds_base=dp.a.lds_base + dp.a.tile_elems)
+        return s, dp, dv, qt
 
     @property
     def lds_elems(self):
-        """(LSE/Delta base, exchange base, total), in 16-bit elements, each
-        region 16-byte aligned."""
-        _, do_stage, dv, _ = self.gemms()
-        end = do_stage.a.lds_base + do_stage.a.tile_elems
-        if self.transposed == "tile":
-            end = dv.a.lds_base + dv.a.tile_elems
+        """(LSE/Delta base, total), in 16-bit elements: the f32 rows 16-byte aligned."""
+        s, dp, dv, _ = self.gemms()
+        end = dv.a.lds_base + dv.a.tile_elems if self.transposed == "tile" else dp.a.lds_base + dp.a.tile_elems
         rowq = (end + 7) // 8 * 8
-        pds = (rowq + 4 * self.block_m + 7) // 8 * 8
-        return rowq, pds, pds + self.num_waves * SLOT_F32 * 2
+        return rowq, (rowq + 4 * self.block_m + 7) // 8 * 8
 
 
-def dkdv_team_traits(meta, knobs):
-    """The team body's traits for a resolved (meta, knobs) pair; asserts the
+def _transposed(tr, *, rows, cols, lds_base):
+    """A^T of a row-major tile `rows` (a `RowA`): tr-loaded into its own LDS tile,
+    or derived on read from `rows`."""
+    if tr.transposed == "tile":
+        return flex_gemm.trait_tb(tr.dtype,
+                                  rows=tr.block_m,
+                                  cols=cols,
+                                  out=cols,
+                                  lds_base=lds_base,
+                                  waves=tr.num_waves)
+    return flex_gemm.trait_tb(tr.dtype, rows=tr.block_m, cols=cols, out=cols, derived_from=rows)
+
+
+def dkdv_narrow_traits(meta, knobs):
+    """The narrow body's traits for a resolved (meta, knobs) pair; asserts the
     knobs select this body."""
     hd = meta.block_dmodel
-    c = knobs.contraction_shards
-    assert knobs.split_head_dim, "split_head_dim off: the narrow body"
-    assert hd == meta.block_dmodel_v, (
-        f"the team's roles share one tile shape: head_dim == head_dim_v, got {hd} and {meta.block_dmodel_v}")
-    assert c >= 1 and c & (c - 1) == 0, f"contraction_shards must be a power of two, got {c}"
-    assert knobs.num_waves % (2 * c) == 0, f"num_waves {knobs.num_waves}: not a multiple of the {2 * c}-wave team"
-    assert (hd // 16) % (2 * c) == 0, f"a {2 * c}-wave team needs head_dim / 16 divisible by {2 * c}"
+    hdv = meta.block_dmodel_v
+    assert not knobs.split_head_dim, "split_head_dim: the team body, not the narrow one"
+    assert knobs.contraction_shards == 1, knobs.contraction_shards
     assert knobs.transposed_source in ("tile", "derived"), knobs.transposed_source
-    assert hd % 16 == 0 and hd > 0, hd
+    assert hd % 16 == 0 and hd > 0 and hdv % 16 == 0 and hdv > 0, (hd, hdv)
     assert knobs.block_m % MMA == 0 and knobs.block_m > 0, knobs.block_m
+    assert knobs.num_waves >= 1, knobs.num_waves
     assert meta.dtype_str in ("f16", "bf16"), meta.dtype_str
     assert not (meta.bias and meta.causal), "bias and causal are mutually exclusive, as in the forward"
-    return DkdvTeamTraits(head_dim=hd,
-                          padded=bool(meta.padded_head),
-                          causal=bool(meta.causal_type),
-                          bias=bool(meta.bias),
-                          dropout=bool(meta.dropout),
-                          dtype=meta.dtype_str,
-                          block_m=knobs.block_m,
-                          num_waves=knobs.num_waves,
-                          shards=c,
-                          transposed=knobs.transposed_source,
-                          addr_hoist=bool(knobs.addr_hoist),
-                          lpt_tile_order=bool(knobs.lpt_tile_order),
-                          fp_mode=knobs.fp_mode,
-                          sched_strategy=knobs.sched_strategy,
-                          philox_width=knobs.philox_width,
-                          sm_scale=1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale)
-
-
-@flyc.jit
-def _pick(cond, a, b):
-    """`a` if `cond` else `b`, as the `scf.if` the hand-written kernel emitted."""
-    return a if cond else b
+    return DkdvNarrowTraits(head_dim=hd,
+                            head_dim_v=hdv,
+                            padded=bool(meta.padded_head),
+                            causal=bool(meta.causal_type),
+                            bias=bool(meta.bias),
+                            dropout=bool(meta.dropout),
+                            dtype=meta.dtype_str,
+                            block_m=knobs.block_m,
+                            num_waves=knobs.num_waves,
+                            transposed=knobs.transposed_source,
+                            addr_hoist=bool(knobs.addr_hoist),
+                            lpt_tile_order=bool(knobs.lpt_tile_order),
+                            fp_mode=knobs.fp_mode,
+                            sched_strategy=knobs.sched_strategy,
+                            philox_width=knobs.philox_width,
+                            sm_scale=1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale)
 
 
 
-def build_dkdv_team_layout_module_primary(meta, knobs):
-    """`dkdv_team.build_dkdv_team_module_primary` on `flex_gemm_layout`: the
-    same traits, kernel name, launch ABI and call interface."""
-    tr = dkdv_team_traits(meta, knobs)
-    role_gemm, do_gemm, dv_gemm, dk_gemm = tr.gemms()
-    tag = 'dkdv_team_layout_' + flex_gemm.cache_tag(tr, flex_gemm, softmax_bwd, tensor_io, utils)
+def build_dkdv_narrow_module_primary(meta, knobs):
+    """The narrow body's `@flyc.jit` launch and call interface
+    (`host.make_bwd_dkdv_launch`) for a resolved (meta, knobs) pair."""
+    tr = dkdv_narrow_traits(meta, knobs)
+    s_gemm, dp_gemm, dv_gemm, dk_gemm = tr.gemms()
+    tag = 'dkdv_narrow_' + flex_gemm.cache_tag(tr, flex_gemm, softmax_bwd, tensor_io, utils)
     elem = flex_gemm.elem_type(tr.dtype)
     block_m = tr.block_m
     block_n = tr.block_n
-    shards = tr.shards
-    team = tr.team_waves
     q_subtiles = block_m // MMA
-    rowq_base, pds_base, lds_total = tr.lds_elems
-    # The role's A tile: Q's for S, dO's (same shape and stride) for dP.
-    dorm_off = do_gemm.a.lds_base - role_gemm.a.lds_base
+    rowq_base, lds_total = tr.lds_elems
     # Python objects the kernel captures: built here, not in the kernel, where
     # an assignment would make the AST rewriter treat them as loop state.
     fastmath = utils.FastMath(tr.fp_mode)
@@ -263,7 +258,7 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
     ):
         _ = tag                     # puts every traits field in the JIT cache key
         # ctx: the frozen traits plus the run-time state. `carried` crosses the
-        # Q-block loop's back edge: the wave's dK^T, then dV^T accumulators.
+        # Q-block loop's back edge: the dK^T, then the dV^T accumulators.
         ctx = flex_gemm.Ctx(tr, carried=('dk', 'dv'))
         ctx.fastmath = fastmath
         ctx.elem = elem
@@ -272,6 +267,8 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
         # Flat pointers; Q's and dO's as i64 too, for the transposed loads.
         q_ptr = utils.pointer_to_llvm_ptr(Q)
         q_ptr_i64 = fx.as_ir_value(fx.Int64(fx.ptrtoint(Q)))
+        k_ptr = utils.pointer_to_llvm_ptr(K)
+        v_ptr = utils.pointer_to_llvm_ptr(V)
         do_ptr = utils.pointer_to_llvm_ptr(DO)
         do_ptr_i64 = fx.as_ir_value(fx.Int64(fx.ptrtoint(DO)))
         if const_expr(tr.bias):
@@ -301,15 +298,15 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
         seqlen_q_v = fx.Index(seqlen_q_i32)
         seqlen_k_v = fx.Index(seqlen_k_i32)
 
-        # LDS: the Q/dO tiles, then LSE and Delta and the exchange slots as f32
-        # (indexed in bytes from the shared pointer's 32-bit offset).
+        # LDS: the Q/dO tiles, then LSE and Delta as f32 (indexed in bytes from
+        # the shared pointer's 32-bit offset).
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         lds_qdo = lds.qdo.ptr
         ctx.lds_byte_base = fx.as_ir_value(fx.ptrtoint(lds_qdo))
         ctx.rowq_byte0 = rowq_base * 2
 
-        # A team owns 16 KV rows; within a wave, the lane's place in the WMMA
-        # is the atom's (`flex_gemm.Lane`).
+        # A wave owns 16 KV rows; within it, the lane's place in the WMMA is
+        # the atom's (`flex_gemm.Lane`).
         tid, wave_id, lane, _, _ = utils.wave_lanes(WAVE)
         lanes = flex_gemm.Lane(tr.dtype, lane)
 
@@ -356,69 +353,47 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
         qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
         vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
 
-        # dK, dV: this KV head's.
+        # K, V, dK, dV: this KV head's.
         _addr_kw_k = dict(seqlen_k=seqlen_k_v, seq_last=k_seq_last, hoist=tr.addr_hoist, clamp=True)
+        k_tbase, k_toff, _ = utils.make_addr_pair(k_st, head_k, _k_batch_v, _k_row_off_v, **_addr_kw_k)
+        v_tbase, v_toff, _ = utils.make_addr_pair(v_st, head_k, _k_batch_v, _k_row_off_v, **_addr_kw_k)
         dk_tbase, dk_toff, _ = utils.make_addr_pair(dk_st, head_k, _k_batch_v, _k_row_off_v, **_addr_kw_k)
         dv_tbase, dv_toff, _ = utils.make_addr_pair(dv_st, head_k, _k_batch_v, _k_row_off_v, **_addr_kw_k)
 
         kv_rows = fmha.MaskedAxis(seqlen_k_v)
         k_ap = utils.Aperture(qk_cols, rows=kv_rows)
+        v_ap = utils.Aperture(vo_cols, rows=kv_rows)
 
-        # wave -> (team, slot), slot -> (shard, role): the team owns 16 KV
-        # rows; role 0 holds K and computes S, role 1 V and dP, over shard
-        # slot // 2's 1/C of the contraction; the slot is also the wave's
-        # 1/(2C) slice of dK and dV columns (its first output row, `_own_row0`).
-        # The lane's KV row is its resident B row, its columns per k-step.
-        team_of_wave = wave_id // fx.Index(team)
-        _slot = wave_id % fx.Index(team)
-        role = fx.Int32(_slot % fx.Index(2))
-        _own_row0 = _slot * fx.Index(dk_gemm.out)
-        kv_n, my_cols = flex_gemm.b_coords(role_gemm, lanes)
-        kv_row_in_tile = team_of_wave * fx.Index(MMA) + kv_n[0]
+        # This wave's 16 KV rows: the lane's is its resident B row, and its
+        # K (V) columns per k-step. The wave owns every head-dim column of its
+        # dK and dV.
+        kv_n, k_cols = flex_gemm.b_coords(s_gemm, lanes)
+        _, v_cols = flex_gemm.b_coords(dp_gemm, lanes)
+        kv_row_in_tile = wave_id * fx.Index(MMA) + kv_n[0]
         ctx.kv_row = start_k + kv_row_in_tile
-        ctx.kv_row_i32 = start_k_i32 + fx.Int32(team_of_wave) * fx.Int32(MMA) + fx.Int32(kv_n[0])
-        # The exchange: one slot per wave, this lane's 8 values at lane * 8.
-        _pds_team = fx.Int32(team_of_wave) * fx.Int32(team * SLOT_F32) + fx.Int32(lane) * fx.Int32(8)
-        _pds_mine = _pds_team + fx.Int32(_slot) * fx.Int32(SLOT_F32)
-        _pds_theirs = _pds_team + (fx.Int32(1) - role) * fx.Int32(SLOT_F32)
-        _role_lds_off = fx.Index(role) * fx.Index(dorm_off)
-        # The shard's first contraction column; constant columns at C = 1.
-        _shard_col0 = None
-        if const_expr(shards > 1):
-            _shard_col0 = (_slot // fx.Index(2)) * fx.Index(role_gemm.k)
+        ctx.kv_row_i32 = start_k_i32 + fx.Int32(wave_id) * fx.Int32(MMA) + fx.Int32(kv_n[0])
 
+        k_tile_base = k_tbase(_k_start_addr)
+        v_tile_base = v_tbase(_k_start_addr)
+
+        def fetch_k(row, col):
+            return tensor_io.load_vec(k_ptr, k_tile_base, k_toff(row, col), 8, elem)
+
+        def fetch_v(row, col):
+            return tensor_io.load_vec(v_ptr, v_tile_base, v_toff(row, col), 8, elem)
+
+        # ---- K and V: resident B packs, read as the forward reads Q ----
         # The Index-typed row for the bound, once (an early i32 copy measured 6%).
         _kv_in, _kv_safe = k_ap.rows.gate(ctx.kv_row, kv_row_in_tile)
-
-        # ---- the role's operand: K or V, chosen once, on plain values ----
-        # A method call inside a ternary arm would make its object branch
-        # state, and an !llvm.ptr cannot cross an scf.if: the pointer is
-        # chosen as an i64 and rebuilt, the strides and column bound as values.
-        _role0 = role == fx.Int32(0)
-        _my_addr = fx.Int64(fx.ptrtoint(K)) if _role0 else fx.Int64(fx.ptrtoint(V))
-        my_ptr = _llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<1>"), fx.as_ir_value(_my_addr)).result
-        _my_st = tuple(_a if _role0 else _b for _a, _b in zip(k_st, v_st))
-        my_tbase, my_toff, _ = utils.make_addr_pair(_my_st, head_k, _k_batch_v, _k_row_off_v, **_addr_kw_k)
-        my_tile_base = my_tbase(_k_start_addr)
-        if const_expr(tr.padded):
-            # V's columns end at hdim_vo, not hdim_qk: dO is live up to it.
-            _my_hdim = fx.Int32(hdim_qk) if _role0 else fx.Int32(hdim_vo)
-            my_ap = utils.Aperture(fmha.MaskedAxis(fx.Index(_my_hdim), elem_dtype=elem), rows=kv_rows)
-        else:
-            my_ap = k_ap
-
-        def fetch_my(row, col):
-            return tensor_io.load_vec(my_ptr, my_tile_base, my_toff(row, col), 8, elem)
-
-        # Resident B packs of the wave's shard; constant columns at C = 1.
-        my_packs = flex_gemm.resident_row(role_gemm, my_ap, fetch_my, _kv_in, _kv_safe, my_cols, col0=_shard_col0)
+        k_packs = flex_gemm.resident_row(s_gemm, k_ap, fetch_k, _kv_in, _kv_safe, k_cols)
+        v_packs = flex_gemm.resident_row(dp_gemm, v_ap, fetch_v, _kv_in, _kv_safe, v_cols)
 
         # ---- Q and dO: staging plans (transposed: which 16x16 block a wave loads) ----
         if const_expr(tr.transposed == "tile"):
             qt_plan = gemm_load_plan(dk_gemm, lanes=lanes, wave=wave_id)
             dot_plan = gemm_load_plan(dv_gemm, lanes=lanes, wave=wave_id)
-        q_plan = gemm_load_plan(role_gemm, tid)
-        do_plan = gemm_load_plan(do_gemm, tid)
+        q_plan = gemm_load_plan(s_gemm, tid)
+        do_plan = gemm_load_plan(dp_gemm, tid)
 
         # ---- the band, and the visited Q-block range ----
         if const_expr(tr.causal):
@@ -461,7 +436,7 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
             ctx.idropout_p = idropout_p
             ctx.dropout_scale = dropout_scale
 
-        # ---- carried: the wave's dK^T and dV^T ----
+        # ---- carried: dK^T and dV^T ----
         ctx.dk = [fx.as_ir_value(Vec.filled(8, 0.0, fx.Float32)) for _ in range(dk_gemm.out_tiles)]
         ctx.dv = [fx.as_ir_value(Vec.filled(8, 0.0, fx.Float32)) for _ in range(dv_gemm.out_tiles)]
 
@@ -470,63 +445,12 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
         ctx.seqlen_k = seqlen_k_i32
         # The Q rows of S's values in the sub-tile at `qs` (S's A rows), Int32:
         # global, and within the block (LSE, Delta in LDS).
-        ctx.q_rows = lambda qs: flex_gemm.acc_coords(role_gemm, lanes, 0, ctx.q_row0 + fx.Int32(qs))[0]
-        ctx.l_rows = lambda qs: flex_gemm.acc_coords(role_gemm, lanes, 0, fx.Int32(qs))[0]
-        role_read = gemm_read_plan(role_gemm, lanes)
+        ctx.q_rows = lambda qs: flex_gemm.acc_coords(s_gemm, lanes, 0, ctx.q_row0 + fx.Int32(qs))[0]
+        ctx.l_rows = lambda qs: flex_gemm.acc_coords(s_gemm, lanes, 0, fx.Int32(qs))[0]
+        s_read = gemm_read_plan(s_gemm, lanes)
+        dp_read = gemm_read_plan(dp_gemm, lanes)
         dv_read = gemm_read_plan(dv_gemm, lanes)
         dk_read = gemm_read_plan(dk_gemm, lanes)
-        pds_byte0 = pds_base * 2
-
-        def exchange(mine, qt):
-            """The team's S and dP of sub-tile `qt` from each wave's partial
-            `mine`: write it to the wave's slot, barrier, read. Returns the
-            `softmax_bwd.p_ds` operands."""
-            if const_expr(qt > 0):
-                # The previous sub-tile's reads of these slots must be done
-                # before they are rewritten. Without this barrier (the old kernel)
-                # it races at block_m 32 (two sub-tiles), which the policy never
-                # picks for a team; at one sub-tile per block the block's
-                # trailing barrier orders it.
-                gpu.barrier()
-            for si in range_constexpr(8):
-                utils.lds_f32_store(ctx.lds_byte_base,
-                                    pds_byte0,
-                                    _pds_mine + fx.Int32(si),
-                                    fx.Float32(Vec(mine)[si]))
-            gpu.barrier()
-            if const_expr(shards == 1):
-                # The relay: the partner's slot. Every wave then holds both,
-                # and picks S and dP by role (its own `mine` stays in VGPRs).
-                other = [utils.lds_f32_load(ctx.lds_byte_base, pds_byte0, _pds_theirs + fx.Int32(si))
-                         for si in range_constexpr(8)]
-
-                def relayed(si):
-                    mv = fx.Float32(Vec(mine)[si])
-                    ov = fx.Float32(other[si])
-                    return _pick(_role0, mv, ov), lambda: _pick(_role0, ov, mv)
-
-                return relayed
-            # The reduction: slot 2c + r, so the even slots sum to S, the odd
-            # ones to dP; the own slot is read back, so every wave does the same.
-            s_vals = []
-            dp_vals = []
-            for si in range_constexpr(8):
-                s_sum = None
-                dp_sum = None
-                for c in range_constexpr(shards):
-                    sv = utils.lds_f32_load(ctx.lds_byte_base, pds_byte0, _pds_team + fx.Int32(2 * c * SLOT_F32 + si))
-                    dv = utils.lds_f32_load(ctx.lds_byte_base,
-                                            pds_byte0,
-                                            _pds_team + fx.Int32((2 * c + 1) * SLOT_F32 + si))
-                    s_sum = sv if c == 0 else fastmath.add(s_sum, sv)
-                    dp_sum = dv if c == 0 else fastmath.add(dp_sum, dv)
-                s_vals.append(s_sum)
-                dp_vals.append(dp_sum)
-
-            def reduced(si):
-                return fx.Float32(s_vals[si]), lambda: fx.Float32(dp_vals[si])
-
-            return reduced
 
         # ---- one Q block of one query head; `group` and `block` are Int32 ----
         def iteration(group, block):
@@ -553,8 +477,8 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
             # of a real row, and the P mask keeps them out.
             fetch_q = utils.reader(q_addr, lambda b, o: tensor_io.load_vec(q_ptr, b, o, flex_gemm.VEC, elem))
             fetch_do = utils.reader(do_addr, lambda b, o: tensor_io.load_vec(do_ptr, b, o, flex_gemm.VEC, elem))
-            gemm_load_stage(role_gemm, q_plan, qk_cols, lds_qdo, fetch_q(_q_row_start))
-            gemm_load_stage(do_gemm, do_plan, vo_cols, lds_qdo, fetch_do(_q_row_start))
+            gemm_load_stage(s_gemm, q_plan, qk_cols, lds_qdo, fetch_q(_q_row_start))
+            gemm_load_stage(dp_gemm, do_plan, vo_cols, lds_qdo, fetch_do(_q_row_start))
             if const_expr(tr.transposed == "tile"):
                 fetch_qt = utils.reader(q_addr, lambda b, o: utils.global_load_tr_v8(q_ptr_i64, b, o, v8_type))
                 fetch_dot = utils.reader(do_addr, lambda b, o: utils.global_load_tr_v8(do_ptr_i64, b, o, v8_type))
@@ -587,26 +511,23 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
 
             for qt in range_constexpr(q_subtiles):
                 qs = qt * MMA
-                # The role's partial S or dP of this sub-tile, then the team's
-                # whole S and dP through the exchange.
-                mine = gemm_ab_tile(role_gemm,
-                                    role_read,
-                                    lds_qdo,
-                                    my_packs,
-                                    row0=qs,
-                                    col0=_shard_col0,
-                                    lds_off=_role_lds_off)
-                operands = exchange(mine, qt)
+                # S and dP of this sub-tile: a lane holds one kv column, 8 q rows.
+                s_acc = gemm_ab_tile(s_gemm, s_read, lds_qdo, k_packs, row0=qs)
+                dp_acc = gemm_ab_tile(dp_gemm, dp_read, lds_qdo, v_packs, row0=qs)
+
+                def operands(si):
+                    return fx.Float32(Vec(s_acc)[si]), lambda: fx.Float32(Vec(dp_acc)[si])
+
                 p_vals, ds_vals = softmax_bwd.p_ds(ctx, qs, operands)
                 p_pack, ds_pack = softmax_bwd.packs(ctx, p_vals, ds_vals)
-                ctx.dv = gemm_tb_step(dv_gemm, dv_read, lds_qdo, p_pack, ctx.dv, k0=qs, row0=_own_row0)
-                ctx.dk = gemm_tb_step(dk_gemm, dk_read, lds_qdo, ds_pack, ctx.dk, k0=qs, row0=_own_row0)
+                ctx.dv = gemm_tb_step(dv_gemm, dv_read, lds_qdo, p_pack, ctx.dv, k0=qs)
+                ctx.dk = gemm_tb_step(dk_gemm, dk_read, lds_qdo, ds_pack, ctx.dk, k0=qs)
             # Every wave is done with this block before the next overwrites it.
             gpu.barrier()
 
         ctx.restore(flex_gemm.run_q_blocks(ctx, iteration, _total_i32, _nb_safe_i32))
 
-        # ---- epilogue: the wave's slices of dK * sm_scale and dV, live rows ----
+        # ---- epilogue: dK * sm_scale and dV, one v8 per accumulator, live rows ----
         dk_base = dk_tbase(_k_start_addr)
         dv_base = dv_tbase(_k_start_addr)
 
@@ -616,8 +537,7 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
         def write_dv(row, col, val):
             tensor_io.store_vec(dv_ptr, dv_base, dv_toff(row, col), val, elem)
 
-        # dK^T's and dV^T's A rows from the wave's slice: each output tile's
-        # first head-dim column.
+        # dK^T's and dV^T's A rows: each output tile's first head-dim column.
         flex_gemm.store_kv_grads(fastmath,
                            ctx.dk,
                            ctx.dv,
@@ -626,8 +546,8 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
                            (utils.Aperture(qk_cols), write_dk),
                            (utils.Aperture(vo_cols), write_dv),
                            kv_row_in_tile,
-                           [o[0] for o in flex_gemm.acc_coords(dk_gemm, lanes, 0, _own_row0)],
-                           [o[0] for o in flex_gemm.acc_coords(dv_gemm, lanes, 0, _own_row0)],
+                           [o[0] for o in flex_gemm.acc_coords(dk_gemm, lanes, 0)],
+                           [o[0] for o in flex_gemm.acc_coords(dv_gemm, lanes, 0)],
                            elem=elem)
 
     @flyc.jit
@@ -751,3 +671,22 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
                                      dropout=tr.dropout,
                                      padded_head=tr.padded,
                                      sm_scale=tr.sm_scale)
+
+
+# The bodies of the dK/dV kernel, by `tuning_dkdv.body`: module and builder.
+# Both kernels have this file's name and parameter list (AOT reads the launch
+# arguments from this file only).
+_BODIES = {
+    "narrow": (__name__, "build_dkdv_narrow_module_primary"),
+    "team": (f"{__package__}.dkdv_team", "build_dkdv_team_module_primary"),
+}
+
+
+def build_dkdv_module_primary(meta, knobs):
+    """The dK/dV body `tuning_dkdv.body` selects, built for a resolved
+    (meta, knobs) pair."""
+    import importlib
+
+    from .tuning_dkdv import body
+    module, builder = _BODIES[body(knobs)]
+    return getattr(importlib.import_module(module), builder)(meta, knobs)

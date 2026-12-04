@@ -65,10 +65,10 @@ class FmhaKnobs(FlycQKnobs):
     lpt_tile_order: bool | None = None
     unsafe_no_kv_clamp: bool | None = None
 
-    # Every body of the kernel (`fwd_layout.py`, `fwd_narrow_layout.py`,
-    # `fwd_sharded_layout.py`) has this name and parameter list; AOT reads
-    # the launch arguments from FLYC_SOURCE alone.
-    FLYC_SOURCE = "gfx1201/fwd_layout.py"
+    # Every body of the kernel (`fwd.py`, `fwd_narrow.py`, `fwd_sharded.py`)
+    # has this name and parameter list; AOT reads the launch arguments from
+    # FLYC_SOURCE alone.
+    FLYC_SOURCE = "gfx1201/fwd.py"
     FLYC_KERNEL_NAME = "flash_attn_func_aiw_kernel"
     FLYC_GRID_AXIS_ORDER = GRID_AXIS_HEAD_FASTEST
 
@@ -99,7 +99,7 @@ class BwdDqKnobs(FlycQKnobs):
 
     lpt_tile_order: bool | None = None
 
-    FLYC_SOURCE = "gfx1201/dq_layout.py"
+    FLYC_SOURCE = "gfx1201/dq.py"
     FLYC_KERNEL_NAME = "bwd_dq_kernel"
     FLYC_GRID_AXIS_ORDER = GRID_AXIS_HEAD_FASTEST
 
@@ -134,8 +134,8 @@ class BwdDkDvKnobs(FlycKVKnobs):
     # `kv_off` in `utils.make_addr_pair`.
     addr_hoist: bool | None = None
 
-    # Both bodies of the kernel (`dkdv_layout.py`, `dkdv_team_layout.py`) have this name and
+    # Both bodies of the kernel (`dkdv.py`, `dkdv_team.py`) have this name and
     # parameter list; AOT reads the launch arguments from FLYC_SOURCE alone.
-    FLYC_SOURCE = "gfx1201/dkdv_layout.py"
+    FLYC_SOURCE = "gfx1201/dkdv.py"
     FLYC_KERNEL_NAME = "bwd_dkdv_kernel"
     FLYC_GRID_AXIS_ORDER = GRID_AXIS_TILE_FASTEST

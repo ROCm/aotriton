@@ -39,7 +39,7 @@ from flydsl._mlir import ir
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
-from . import flex_gemm_layout as flex_gemm
+from . import flex_gemm
 from . import tensor_io
 from . import utils
 

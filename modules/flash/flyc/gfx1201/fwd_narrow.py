@@ -1,15 +1,40 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""The forward main body (`fwd.py`) on `flex_gemm_layout`: the same schedule,
-hooks and launch ABI, with the GEMMs' lane maps from FlyDSL's layout API
-(phase 4 pilot, A/B'd against `fwd.py`'s main body).
+"""Flash attention forward for gfx1201, FlyDSL: the narrow body (head dims 16
+and 32) on `flex_gemm` and the `softmax` hooks.
 
-What differs from `fwd.py`: the lane's place in the WMMA (the Q rows it
-holds, its columns of Q, S and O) comes from `flex_gemm_layout`'s coordinate
-partitions rather than `lane16` and `klane`; the K and V^T operand reads and
-the WMMAs are tiled copies and `fx.gemm`; the scores' columns reach the hooks
-as `ctx.s_cols` (`softmax_layout`).
+The main body's GEMMs (`fwd.py`) with the staging a narrow head wants. At
+these widths a wave does 2-4 WMMAs per KV tile against a fixed softmax cost, so
+there is little to hide a load behind: K is staged at distance 0 (loaded and
+stored under one guard, latency exposed), and only V rides the back edge. V is
+staged row-major (`RowA`) and read through `DerivedA`, 8 strided 16-bit reads
+per operand: the tile is too narrow for transposed loads to pay. Non-causal
+builds take a wide KV tile (BLOCK_N 64 or 128) to spread the per-tile softmax
+cost over more columns.
+
+    prologue: V(first) -> VGPRs
+    iteration j:  K(j) -> LDS, barrier
+                  QK(j); softmax(j)
+                  V(j) -> LDS, barrier, V(j+1) -> VGPRs     (flies over PV)
+                  PV(j)
+
+Single-buffered: the K store at the top of j+1 needs no trailing barrier, since
+K and V regions are disjoint and iteration j's V barrier orders it.
+
+On FlyDSL's layout API (`flex_gemm`): the lane's place in the WMMA (its Q row,
+its columns of Q, S and O) comes from coordinate partitions; the K reads and
+the WMMAs are tiled copies and `fx.gemm`, and V^T is a `DerivedA` source: the
+row-major V tile seen through a transposed view, read with a 16-bit copy atom
+(the same 8 strided `ds_load_u16` per operand). K's and V's cooperative
+staging (`RowA`) stays hand-written (see `flex_gemm`).
+
+This body is the forward at K prefetch distance 0, row-major V (the policy's
+head dims 16 and 32), with the kernel name, launch ABI and call interface of
+`fwd.py`. Its knobs: `block_m`, `block_n`, `kv_addr_hoist`, `sched_strategy`
+(the stock scheduler non-causal), `fp_mode`, `lpt_tile_order`,
+`flat_work_group_size`, `d_offset` (a V/O column window),
+`strides_constexpr` (folded strides) and `unsafe_no_kv_clamp`.
 """
 
 import math
@@ -17,26 +42,26 @@ from dataclasses import dataclass
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import Vector as Vec
 
 import fmha_utils as fmha
 import flyc_polyfill as common_utils
 from philox import Philox
 
-from . import flex_gemm_layout as flex_gemm
+from . import flex_gemm
 from . import host
-from . import softmax_layout as softmax
+from . import softmax
 from . import tensor_io
 from . import utils
-from .flex_gemm_layout import (
-    gemm_load,
+from .flex_gemm import (
     gemm_load_plan,
+    gemm_load_stage,
+    gemm_load_unmasked,
     gemm_read_plan,
     gemm_stage,
     gemm_stream,
 )
-from .tuning_fwd import q_tiles_per_block, resolve_shards, vo_chunks
 
 KERNEL_NAME = "flash_attn_func_aiw_kernel"
 WAVE = flex_gemm.WAVE
@@ -44,7 +69,7 @@ MMA = flex_gemm.MMA
 
 
 @dataclass(frozen=True)
-class FwdTraits:
+class NarrowTraits:
     """Everything one build fixes. Frozen Python values; the GEMMs derive from it."""
     head_dim: int            # BLOCK_DMODEL: the QK tile width
     vo_width: int            # BLOCK_DMODEL_V: the V/O window width
@@ -54,9 +79,8 @@ class FwdTraits:
     bias: bool
     dropout: bool
     dtype: str
+    block_m: int
     block_n: int
-    row_subtiles: int        # Q row sub-tiles per wave: one A read feeds this many WMMAs
-    num_waves: int
     block_size: int
     kv_addr_hoist: bool
     kv_clamp: bool
@@ -69,60 +93,55 @@ class FwdTraits:
     sm_scale: float
 
     @property
-    def rows_per_wave(self):
-        return MMA * self.row_subtiles
-
-    @property
-    def block_m(self):
-        return self.rows_per_wave * self.num_waves
+    def num_waves(self):
+        return self.block_m // MMA
 
     def gemms(self):
-        """(QK, PV): S^T = K.Q^T over the head dim, O^T += V^T.P^T over the tile;
-        K at LDS 0, V^T after it."""
+        """(QK, V's staging, PV): S^T = K.Q^T over the head dim; V row-major
+        after K in LDS; O^T += V^T.P^T over the tile, V^T derived on read."""
         qk = flex_gemm.trait_ab(self.dtype,
                                 rows=self.block_n,
                                 width=self.head_dim,
                                 k=self.head_dim,
                                 lds_base=0,
                                 threads=self.block_size,
-                                b_tiles=self.row_subtiles,
                                 read_group=2)
+        vs = flex_gemm.trait_ab(self.dtype,
+                                rows=self.block_n,
+                                width=self.vo_width,
+                                k=self.vo_width,
+                                lds_base=qk.a.tile_elems,
+                                threads=self.block_size)
         pv = flex_gemm.trait_tb(self.dtype,
                                 rows=self.block_n,
                                 cols=self.vo_width,
                                 out=self.vo_width,
-                                lds_base=qk.a.tile_elems,
-                                waves=self.num_waves,
-                                b_tiles=self.row_subtiles)
-        return qk, pv
+                                derived_from=vs.a)
+        return qk, vs, pv
 
 
-def fwd_traits(meta, knobs):
-    """The main body's traits for a resolved (meta, knobs) pair; asserts the
+def narrow_traits(meta, knobs):
+    """The narrow body's traits for a resolved (meta, knobs) pair; asserts the
     knobs select this body."""
     hd = meta.block_dmodel
     vo_width = meta.block_dmodel_v
-    rs = knobs.row_subtiles
     block_n = knobs.block_n
+    block_m = knobs.block_m
     v_layout = knobs.v_lds_layout
     if v_layout is None:
         v_layout = "transposed" if knobs.k_prefetch_dist else "row"
-    assert knobs.k_prefetch_dist == 1 and knobs.v_prefetch_dist == 1 and v_layout == "transposed", (
-        f"the main body is the prefetching, transposed-V schedule: k_prefetch_dist="
+    assert knobs.k_prefetch_dist == 0 and knobs.v_prefetch_dist == 1 and v_layout == "row", (
+        f"the narrow body stages K at distance 0 and V row-major, prefetched: k_prefetch_dist="
         f"{knobs.k_prefetch_dist} v_prefetch_dist={knobs.v_prefetch_dist} v_lds_layout={v_layout}")
-    if knobs.shards is not None:
-        shards = knobs.shards
-    elif rs > 1:
-        shards = 1
-    else:
-        shards = resolve_shards(hd, vo_width, block_n)
-    assert shards == 1, f"head dim {hd} shards {shards} ways: not the main body"
-    assert vo_chunks(vo_width, block_n, 1) == 1, f"V/O width {vo_width} stages in chunks: not the main body"
-    assert hd % 16 == 0 and 48 <= hd <= 256, f"the main body serves head dims 48-256, got {hd}"
+    # Distance 0 never shards, and row-major V neither shards nor stages in
+    # chunks.
+    assert knobs.shards in (None, 1), f"the narrow body does not shard, got shards={knobs.shards}"
+    assert knobs.row_subtiles == 1, f"the narrow body runs one row sub-tile per wave, got {knobs.row_subtiles}"
+    assert hd % 16 == 0 and 16 <= hd <= 512, f"head dim {hd}"
     assert meta.dtype_str in ("f16", "bf16"), meta.dtype_str
-    assert rs in (1, 2), rs
     # A power of two: the KV loop's bounds are shifts.
     assert block_n % 32 == 0 and block_n & (block_n - 1) == 0, block_n
+    assert block_m % MMA == 0, block_m
     assert vo_width % 16 == 0 and 0 < vo_width <= hd, vo_width
     assert knobs.d_offset % 16 == 0 and knobs.d_offset + vo_width <= hd, (knobs.d_offset, vo_width, hd)
     if meta.causal:
@@ -133,46 +152,47 @@ def fwd_traits(meta, knobs):
                          "an attention mask, so combining it with a causal one has no "
                          "defined meaning. Fold the causal pattern into the bias tensor, "
                          "or drop the bias")
-    # BLOCK_M is invariant to row_subtiles: the same rows on half the waves.
-    num_waves = max(1, q_tiles_per_block(hd, 1) // rs)
-    block_size = knobs.flat_work_group_size or num_waves * WAVE
-    sched = "max-memory-clause" if knobs.sched_strategy is None else knobs.sched_strategy
+    block_size = knobs.flat_work_group_size or (block_m // MMA) * WAVE
+    # Distance 0: max-memory-clause only under causal (non-causal measured
+    # slower with it); "" is the stock scheduler.
+    if knobs.sched_strategy is None:
+        sched = "max-memory-clause" if meta.causal else ""
+    else:
+        sched = knobs.sched_strategy
     sm_scale = 1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale
-    return FwdTraits(head_dim=hd,
-                     vo_width=vo_width,
-                     d_offset=knobs.d_offset,
-                     padded=bool(meta.padded_head),
-                     causal=meta.causal,
-                     bias=bool(meta.bias),
-                     dropout=bool(meta.dropout),
-                     dtype=meta.dtype_str,
-                     block_n=block_n,
-                     row_subtiles=rs,
-                     num_waves=num_waves,
-                     block_size=block_size,
-                     kv_addr_hoist=bool(knobs.kv_addr_hoist),
-                     kv_clamp=not knobs.unsafe_no_kv_clamp,
-                     strides_constexpr=bool(knobs.strides_constexpr),
-                     stride_token=meta.num_heads * hd if knobs.strides_constexpr else 0,
-                     lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
-                     fp_mode=knobs.fp_mode,
-                     sched_strategy=sched,
-                     philox_width=knobs.philox_width,
-                     sm_scale=sm_scale)
+    return NarrowTraits(head_dim=hd,
+                        vo_width=vo_width,
+                        d_offset=knobs.d_offset,
+                        padded=bool(meta.padded_head),
+                        causal=meta.causal,
+                        bias=bool(meta.bias),
+                        dropout=bool(meta.dropout),
+                        dtype=meta.dtype_str,
+                        block_m=block_m,
+                        block_n=block_n,
+                        block_size=block_size,
+                        kv_addr_hoist=bool(knobs.kv_addr_hoist),
+                        kv_clamp=not knobs.unsafe_no_kv_clamp,
+                        strides_constexpr=bool(knobs.strides_constexpr),
+                        stride_token=meta.num_heads * hd if knobs.strides_constexpr else 0,
+                        lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
+                        fp_mode=knobs.fp_mode,
+                        sched_strategy=sched,
+                        philox_width=knobs.philox_width,
+                        sm_scale=sm_scale)
 
 
 
-def build_fwd_layout_module_primary(meta, knobs):
-    """`fwd.build_fwd_main_module_primary` on `flex_gemm_layout`: the same
-    traits, kernel name, launch ABI and call interface."""
-    tr = fwd_traits(meta, knobs)
-    qk, pv = tr.gemms()
-    tag = 'fwd_layout_' + flex_gemm.cache_tag(tr, flex_gemm, softmax, tensor_io, utils)
+def build_fwd_narrow_module_primary(meta, knobs):
+    """The narrow body's `@flyc.jit` launch and call interface
+    (`host.make_fwd_launch`, `fwd.py`'s) for a resolved (meta, knobs) pair."""
+    tr = narrow_traits(meta, knobs)
+    qk, vs, pv = tr.gemms()
+    tag = 'fwd_narrow_' + flex_gemm.cache_tag(tr, flex_gemm, softmax, tensor_io, utils)
     elem = flex_gemm.elem_type(tr.dtype)
-    rs = tr.row_subtiles
     block_n = tr.block_n
     block_m = tr.block_m
-    lds_elems = qk.a.tile_elems + pv.a.tile_elems
+    lds_elems = qk.a.tile_elems + vs.a.tile_elems
     # Python objects the kernel captures: built here, not in the kernel, where
     # an assignment would make the AST rewriter treat them as loop state.
     fastmath = utils.FastMath(tr.fp_mode)
@@ -231,19 +251,17 @@ def build_fwd_layout_module_primary(meta, knobs):
     ):
         _ = tag                     # puts every traits field in the JIT cache key
         # ctx: the frozen traits plus the run-time state. `carried` crosses the
-        # tile loop's back edge: per-row (m, l) interleaved, O, then the
-        # prefetched K(j+1) and V(j+1) vectors.
-        ctx = flex_gemm.Ctx(tr, carried=(('m', 'l'), 'o', 'k_regs', 'v_regs'))
+        # tile loop's back edge: (m, l), O, then the prefetched V(j+1) vectors.
+        ctx = flex_gemm.Ctx(tr, carried=(('m', 'l'), 'o', 'v_regs'))
         ctx.fastmath = fastmath
         ctx.elem = elem
 
         # ---- prelude (the order the ISA was tuned in) ----
-        # Flat pointers; V's as an i64 for the transposed loads.
+        # Flat pointers.
         q_ptr = utils.pointer_to_llvm_ptr(Q)
         k_ptr = utils.pointer_to_llvm_ptr(K)
-        v_ptr_i64 = fx.as_ir_value(fx.Int64(fx.ptrtoint(V)))
+        v_ptr = utils.pointer_to_llvm_ptr(V)
         o_ptr = utils.pointer_to_llvm_ptr(O)
-        v8_type = Vec.make_type(8, elem)
 
         # Varlen: VarlenBits -> each side's length, row offset and batch (the
         # only place the layout is examined); scalar loads, once.
@@ -263,14 +281,14 @@ def build_fwd_layout_module_primary(meta, knobs):
         lse_tokens = fmha.lse_token_pitch(varlen_bits, 0, max_seqlen_q, seqinfo_q0, seqinfo_q1, num_seqlens)
         seqlen_k_v = fx.Index(seqlen_k_i32)
 
-        # LDS: K(j) row-major at 0, V^T(j) after it; one buffer each.
+        # LDS: K(j) row-major at 0, V(j) row-major after it; one buffer each.
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         lds_kv = lds.kv.ptr
 
-        # A wave owns rows_per_wave Q rows; within it, the lane's place in the
-        # WMMA is the atom's (`flex_gemm.Lane`).
+        # A wave owns 16 Q rows; within it, the lane's place in the WMMA is the
+        # atom's (`flex_gemm.Lane`).
         tid, wave_id, lane, _, _ = utils.wave_lanes(WAVE)
-        wave_q_offset = wave_id * tr.rows_per_wave
+        wave_q_offset = wave_id * flex_gemm.MMA
         lanes = flex_gemm.Lane(tr.dtype, lane)
 
         # Grid (head, q tile, batch), head fastest: under causal a tile's cost
@@ -294,8 +312,9 @@ def build_fwd_layout_module_primary(meta, knobs):
         # GQA: query heads share a KV head in groups of num_head_q / num_head_k.
         head_k = head_q // (fx.Index(num_head_q) // fx.Index(num_head_k))
 
-        # K's cooperative-load plan: this thread's first (row, column).
+        # K's and V's cooperative-load plans: this thread's first (row, column).
         k_load_plan = gemm_load_plan(qk, tid)
+        v_load_plan = gemm_load_plan(vs, tid)
 
         # max(seqlen_k - 1, 0): fx.Index is unsigned, a bare - 1 wraps at 0.
         _slast_i32 = common_utils.smax(seqlen_k_i32 - fx.Int32(1), fx.Int32(0))
@@ -359,21 +378,26 @@ def build_fwd_layout_module_primary(meta, knobs):
         qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
         vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
 
-        # How K and V^T are read: their address split and load instruction,
+        # How K and V are read: their address split and load instruction,
         # `start -> (row, col) -> vector`.
         fetch_k = utils.reader(k_addr, lambda b, o: tensor_io.load_vec(k_ptr, b, o, flex_gemm.VEC, elem))
-        fetch_vt = utils.reader(v_addr, lambda b, o: utils.global_load_tr_v8(v_ptr_i64, b, o, v8_type))
+        fetch_v = utils.reader(v_addr, lambda b, o: tensor_io.load_vec(v_ptr, b, o, flex_gemm.VEC, elem))
 
-        # V^T's transposed-load plan: which 16x16 block each wave loads, where.
-        v_load_plan = gemm_load_plan(pv, lanes=lanes, wave=wave_id)
+        def load_v(kv):
+            # V's columns are not zeroed: past hdim_vo they reach only O
+            # columns the store drops. `d_offset` shifts the window.
+            col = v_load_plan[1]
+            if const_expr(tr.d_offset):
+                col = fx.Index(tr.d_offset) + col
+            return gemm_load_unmasked(vs, v_load_plan, vo_cols, fetch_v(kv), col)
 
-        # ---- Q: resident B packs, one row per row sub-tile ----
-        # The lane's Q row in each row sub-tile and its columns per k-step.
+        # ---- Q: resident B packs ----
+        # The lane's Q row and its columns per k-step.
         q_n, q_k = flex_gemm.b_coords(qk, lanes)
-        ctx.q_rows = [start_q + wave_q_offset + q_n[qt] for qt in range_constexpr(rs)]
+        ctx.q_rows = [start_q + wave_q_offset + q_n[0]]
         ctx.q_row_i32s = [fx.Int32(r) for r in ctx.q_rows]
         # Rows within the tile: the 64-bit offset stays small.
-        q_rows_in_tile = [wave_q_offset + q_n[qt] for qt in range_constexpr(rs)]
+        q_rows_in_tile = [wave_q_offset + q_n[0]]
         q_ap = utils.Aperture(qk_cols, rows=fmha.MaskedAxis(fx.Index(seqlen_q_i32)))
         q_tile_base = q_tbase(_q_start_addr)
 
@@ -390,8 +414,8 @@ def build_fwd_layout_module_primary(meta, knobs):
 
         # Softmax constants; the hooks read the rest from ctx.
         ctx.c_neg_inf = fx.Float32(float("-inf"))
-        # The KV column of each S value of row sub-tile qt in the tile at
-        # `kv` (S^T's A rows), flattened, in kv's type; emitted where the hooks ask.
+        # The KV column of each S value in the tile at `kv` (S^T's A rows),
+        # flattened, in kv's type; emitted where the hooks ask.
         ctx.s_cols = lambda qt, kv: [c for o in flex_gemm.acc_coords(qk, lanes, qt, kv) for c in o]
         ctx.seqlen_q = seqlen_q_i32
         ctx.seqlen_k = seqlen_k_i32
@@ -417,7 +441,6 @@ def build_fwd_layout_module_primary(meta, knobs):
                                                block_m,
                                                block_n,
                                                _alive)
-            _bn_i32 = fx.Int32(block_n)
             regions = flex_gemm.KvRegions.band(_r, fx.Index(_r.n_left + _r.n_right))
             _kv_tiles_i32 = _r.n_full + _r.n_left + _r.n_right
             # The first visited tile: a left window can make it any block.
@@ -432,57 +455,44 @@ def build_fwd_layout_module_primary(meta, knobs):
             _kv_tiles_i32 = fx.Int32(_kv_upper)
             _first_col = fx.Index(0)
 
-        # ---- prologue: the first tile's K and V -> VGPRs, if a tile is walked ----
+        # ---- prologue: the first tile's V -> VGPRs, if a tile is walked ----
         _live = fx.Index(fx.Int32(1) if _kv_tiles_i32 > fx.Int32(0) else fx.Int32(0))
-        _nk = flex_gemm.n_load(qk)
-        _zeros = [Vec.filled(flex_gemm.VEC, 0.0, elem).ir_value() for _ in range(_nk + flex_gemm.n_load(pv))]
-
-        def load_first():
-            return (gemm_load(qk, k_load_plan, qk_cols, fetch_k(_first_col))
-                    + gemm_load(pv, v_load_plan, vo_cols, fetch_vt(_first_col), tr.d_offset))
-
-        _first = ctx.first_tile(load_first, _live, _zeros)
-        ctx.k_regs = _first[:_nk]
-        ctx.v_regs = _first[_nk:]
-        ctx.m = [fx.as_ir_value(fx.Float32(softmax.M_INIT)) for _ in range(rs)]
-        ctx.l = [fx.as_ir_value(fx.Float32(0.0)) for _ in range(rs)]
-        ctx.o = [[fx.as_ir_value(Vec.filled(8, 0.0, fx.Float32)) for _ in range(pv.out_tiles)] for _ in range(rs)]
+        _zeros = [Vec.filled(flex_gemm.VEC, 0.0, elem).ir_value() for _ in range(flex_gemm.n_load(vs))]
+        ctx.v_regs = ctx.first_tile(lambda: load_v(_first_col), _live, _zeros)
+        ctx.m = [fx.as_ir_value(fx.Float32(softmax.M_INIT))]
+        ctx.l = [fx.as_ir_value(fx.Float32(0.0))]
+        ctx.o = [[fx.as_ir_value(Vec.filled(8, 0.0, fx.Float32)) for _ in range(pv.out_tiles)]]
 
         k_read_plan = gemm_read_plan(qk, lanes)
-        vt_read_plan = gemm_read_plan(pv, lanes)
+        v_read_plan = gemm_read_plan(pv, lanes)
 
         # ---- one KV tile: `masked` (trace time) emits the masks; `kv_next` is
-        # the tile the prefetch fetches (None: the adjacent one) ----
+        # the tile the V prefetch fetches (None: the adjacent one) ----
         def iteration(kv_start, masked, kv_next):
             if const_expr(kv_next is None):
                 kv_next = kv_start + fx.Index(block_n)
-            # K(j) -> LDS, then K(j+1)'s loads, in flight over QK and softmax.
-            gemm_stage(qk, k_load_plan, qk_cols, lds_kv, ctx.k_regs)
+            # K(j) -> LDS at distance 0: load and store under one guard, so
+            # lanes past the tile issue no load.
+            gemm_load_stage(qk, k_load_plan, qk_cols, lds_kv, fetch_k(kv_start))
             gpu.barrier()
-            ctx.k_regs = gemm_load(qk, k_load_plan, qk_cols, fetch_k(kv_next))
-            # QK(j): one K read feeds every row sub-tile's WMMA.
+            # QK(j), then the online softmax.
             s_accs = gemm_stream(qk, k_read_plan, qk_cols, lds_kv, q_packs)
-            s_accs = softmax.reduce(ctx, s_accs)
-            # Online softmax per row sub-tile: each keeps its own m, l and O.
-            p_vals = []
-            for qt in range_constexpr(rs):
-                s = softmax.scores(ctx, s_accs[qt], kv_start, masked, qt)
-                m_new, corr = softmax.head(ctx, s, ctx.m[qt])
-                p, ctx.l[qt] = softmax.tail(ctx, s, m_new, corr, ctx.l[qt])
-                ctx.m[qt] = m_new
-                ctx.o[qt] = softmax.rescale(ctx, ctx.o[qt], corr)
-                if const_expr(tr.dropout):
-                    # After l (the undropped sum, which LSE needs), before PV.
-                    p = softmax.dropout(ctx, p, kv_start, qt)
-                p_vals.append(p)
-            p_packs = [softmax.packs(ctx, p) for p in p_vals]
+            s = softmax.scores(ctx, s_accs[0], kv_start, masked, 0)
+            m_new, corr = softmax.head(ctx, s, ctx.m[0])
+            p, ctx.l[0] = softmax.tail(ctx, s, m_new, corr, ctx.l[0])
+            ctx.m[0] = m_new
+            ctx.o[0] = softmax.rescale(ctx, ctx.o[0], corr)
+            if const_expr(tr.dropout):
+                # After l (the undropped sum, which LSE needs), before PV.
+                p = softmax.dropout(ctx, p, kv_start, 0)
+            p_packs = [softmax.packs(ctx, p)]
             # V(j) -> LDS, then V(j+1)'s loads, in flight over PV (not only over
             # the back edge).
-            gemm_stage(pv, v_load_plan, vo_cols, lds_kv, ctx.v_regs)
+            gemm_stage(vs, v_load_plan, vo_cols, lds_kv, ctx.v_regs)
             gpu.barrier()
-            ctx.v_regs = gemm_load(pv, v_load_plan, vo_cols, fetch_vt(kv_next), tr.d_offset)
-            # PV(j): one V^T read feeds every row sub-tile's WMMA.
-            ctx.o = gemm_stream(pv, vt_read_plan, vo_cols, lds_kv, p_packs, ctx.o)
+            ctx.v_regs = load_v(kv_next)
+            # PV(j): V^T, the row-major tile through a transposed view.
+            ctx.o = gemm_stream(pv, v_read_plan, vo_cols, lds_kv, p_packs, ctx.o)
 
         ctx.tiles(iteration, regions, block_n)
 
@@ -624,24 +634,3 @@ def build_fwd_layout_module_primary(meta, knobs):
                                 padded_head=tr.padded,
                                 sm_scale=tr.sm_scale,
                                 strides_constexpr=tr.strides_constexpr)
-
-
-# The layout bodies of the forward kernel, by `tuning_fwd.body`: module and
-# builder. Every body's kernel has this file's name and parameter list (AOT
-# reads the launch arguments from this file only).
-_BODIES = {
-    "narrow": (f"{__package__}.fwd_narrow_layout", "build_fwd_narrow_layout_module_primary"),
-    "main": (__name__, "build_fwd_layout_module_primary"),
-    "sharded": (f"{__package__}.fwd_sharded_layout", "build_fwd_sharded_layout_module_primary"),
-}
-
-
-def build_fwd_layout_bodies_primary(meta, knobs):
-    """The forward layout body `tuning_fwd.body` selects, built for a resolved
-    (meta, knobs) pair: `fmha_meta.FmhaInputMetadata` and
-    `tuning_fwd.entry_resolve(meta)`."""
-    import importlib
-
-    from .tuning_fwd import body
-    module, builder = _BODIES[body(meta, knobs)]
-    return getattr(importlib.import_module(module), builder)(meta, knobs)
