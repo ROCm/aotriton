@@ -20,9 +20,11 @@ from pathlib import Path
 import pytest
 
 from .jit_common import (  # noqa: F401
+    SCORE_LAYOUTS,
     bottom_right,
     keep_mask,
     np,
+    score_tensor,
     philox_4x32_10,
     pytestmark,
     torch,
@@ -311,9 +313,11 @@ def test_bias(head_dim, shape, with_db):
         assert bool(torch.isnan(dbias).all()), "dB stored with all-zero dB strides"
 
 
+@pytest.mark.parametrize("layout", SCORE_LAYOUTS)
 @pytest.mark.parametrize("head_dim", (192, 512))
-def test_varlen_bias(head_dim):
-    """Per-sequence bias (num_seqs, H, max Sq, max Sk) (`flash.h`): sequence z reads slot z, rows and columns local; dB alike."""
+def test_varlen_bias(head_dim, layout):
+    """Per-sequence bias (num_seqs, H, max Sq, max Sk) (`flash.h`): sequence z reads slot z, rows and columns local; dB alike.
+    BHSS is only the size: B in `layout`; dB pitched, or contiguous beside a broadcast B."""
     h = 2
     lq = [a for a, _ in SEQS]
     lk = [c for _, c in SEQS]
@@ -321,8 +325,10 @@ def test_varlen_bias(head_dim):
     cu_k = torch.tensor([0] + list(np.cumsum(lk)), device="cuda", dtype=torch.int32)
     tq, tk = sum(lq), sum(lk)
     q, k, v, do = _inputs((1, h, tq, head_dim), (1, h, tk, head_dim), seed=head_dim + 1)
-    bias = torch.randn(len(SEQS), h, max(lq), max(lk), device="cuda", dtype=DTYPE)
-    dbias = torch.full_like(bias, float("nan"))
+    score_shape = (len(SEQS), h, max(lq), max(lk))
+    bias = score_tensor(layout, *score_shape, DTYPE)
+    db_layout = 'contiguous' if layout == 'broadcast' else 'pitched'
+    dbias = score_tensor(db_layout, *score_shape, DTYPE, fill=float("nan"))
     varlen = abi.varlen_compact(cu_q, cu_k, max(lq), max(lk), lse_tokens=tq, lse_layout=abi.VARLEN_LSE_LAYOUT_HT)
     lse = torch.zeros(h, tq, device="cuda")
     delta = torch.zeros_like(lse)

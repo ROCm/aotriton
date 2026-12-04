@@ -78,6 +78,29 @@ def with_nan_slack(*shape, dt=torch.bfloat16):
     return view
 
 
+# Layouts of a (num_seqs, H, Sq, Sk) bias or dB. BHSS is only its size: the
+# kernels take any strides but a contiguous Sk axis (`host.check_score_tensor`).
+SCORE_LAYOUTS = ('contiguous', 'pitched', 'broadcast')
+
+
+def score_tensor(layout, num_seqs, h, sq, sk, dtype, fill=None, scale=1.0):
+    """A (num_seqs, h, sq, sk) score tensor in `layout`: 'contiguous'; 'pitched',
+    a view of a wider head-major allocation (odd row pitch sk + 3, so rows start
+    mid-dword); 'broadcast', one (sq, sk) slab expanded over sequences and heads
+    (zero strides; a bias only). `fill` None draws randn * `scale`."""
+    def make(*shape):
+        if fill is None:
+            return torch.randn(*shape, device='cuda', dtype=dtype) * scale
+        return torch.full(shape, fill, device='cuda', dtype=dtype)
+    if layout == 'contiguous':
+        return make(num_seqs, h, sq, sk)
+    if layout == 'pitched':
+        return make(h, num_seqs, sq, sk + 3).transpose(0, 1)[..., :sk]
+    if layout == 'broadcast':
+        return make(1, 1, sq, sk).expand(num_seqs, h, sq, sk)
+    raise ValueError(layout)
+
+
 def resolve(side_value, sentinel_value, numeric_shift):
     """One side of A-2: a sentinel resolves to its own value, a number shifts."""
     if side_value in (TL, BR):

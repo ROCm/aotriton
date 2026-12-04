@@ -22,7 +22,18 @@ from pathlib import Path
 
 import pytest
 
-from .jit_common import TL, BR, keep_mask, np, philox_4x32_10, pytestmark, torch, with_nan_slack  # noqa: F401
+from .jit_common import (  # noqa: F401
+    TL,
+    BR,
+    SCORE_LAYOUTS,
+    keep_mask,
+    np,
+    philox_4x32_10,
+    pytestmark,
+    score_tensor,
+    torch,
+    with_nan_slack,
+)
 
 import fmha_utils as abi  # noqa: E402
 import philox  # noqa: E402
@@ -324,9 +335,11 @@ def test_varlen(head_dim, layout, lse_layout, window):
         _check(f"dK {tag}", dkz, r[0], r[2], unseen)
 
 
+@pytest.mark.parametrize("layout", SCORE_LAYOUTS)
 @pytest.mark.parametrize("head_dim", (64, 128, 192, 256, 512))
-def test_varlen_bias(head_dim):
-    """Per-sequence bias (num_seqs, H, max Sq, max Sk) (`flash.h`): sequence z reads slot z, rows and columns local, every body."""
+def test_varlen_bias(head_dim, layout):
+    """Per-sequence bias (num_seqs, H, max Sq, max Sk) (`flash.h`): sequence z reads slot z, rows and columns local, every body.
+    BHSS is only the size: any strides but a contiguous Sk axis (`layout`)."""
     import tuning_dkdv
     from fmha_meta import FmhaInputMetadata
 
@@ -342,7 +355,7 @@ def test_varlen_bias(head_dim):
     k = _rand(1, h, tk, head_dim)
     v = _rand(1, h, tk, head_dim)
     do = _rand(1, h, tq, head_dim)
-    bias = _rand(len(SEQS), h, max(lq), max(lk), scale=4.0)
+    bias = score_tensor(layout, len(SEQS), h, max(lq), max(lk), dt, scale=4.0)
     scale = head_dim ** -0.5
     varlen = abi.varlen_compact(cu_q, cu_k, max(lq), max(lk), lse_tokens=tq, lse_layout=abi.VARLEN_LSE_LAYOUT_HT)
     lse = torch.full((h, tq), float("nan"), device="cuda")
