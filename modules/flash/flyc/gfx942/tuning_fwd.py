@@ -25,7 +25,7 @@ from .knobs import FmhaKnobs
 #   narrow  <= 128: 8 waves x 32 rows, 2 waves/SIMD
 #   wide    <= 256: 4 waves x 32 rows, 1 wave/SIMD
 #   xwide   > 256:  8 waves x 16 rows, 16x16x16 MFMA
-# AOT builds the forward's ladder in aot/_flyc_common.py.
+# AOT builds the shared ladder in aot/_flyc_common.py.
 LADDER = (32, 64, 96, 128, 160, 192, 224, 256, 384, 512)
 
 

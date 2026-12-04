@@ -44,23 +44,24 @@ class FlycBwdHints:
 
 
 # The compiled head-dim ladder per arch, shared by every flyc kernel (forward, dQ,
-# dK/dV); the forward adds one rung to it, below. Literals: the generator parses
-# these modules and has no flydsl; the builders re-validate the tile, so a drift
-# fails loudly at build.
+# dK/dV). Literals: the generator parses these modules and has no flydsl; the
+# builders re-validate the tile, so a drift fails loudly at build.
 #
-# The kernels serve more rungs than these (gfx1201's tuning ladders have 384, and
-# dK/dV 320 and 448; the MFMA kernels have 384, JIT), but no surveyed LLM uses a head
-# dim in 257-511 (HF configs, 2026-11), so those run padded on 512.
+# The kernels serve more rungs than these (gfx1201's dK/dV also has 320 and 448),
+# but no surveyed LLM uses a head dim in 257-511 (HF configs, 2026-11), so those run
+# padded on the next rung. 384 is the exception: the mid-block attention of diffusion
+# VAEs (Wan, Qwen-Image) is one 384-wide head, where the padded 512 tile takes 2-3x
+# as long as the 384 one.
 #
 # WMMA (gfx1201): from gfx1201.tuning_fwd._BLOCK_DMODEL_LADDER and its dQ/dK/dV twins.
-FLYC_WMMA_HEAD_DIMS = frozenset({16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 512})
+FLYC_WMMA_HEAD_DIMS = frozenset({16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 384, 512})
 # MFMA (gfx950, gfx942; gfx90a would share it): the MFMA shapes limit it to
 # multiples of 32 (PV_MFMA_N). 96 IS included, as in gfx950.tuning_fwd.LADDER. The
 # note above that LADDER saying 96 "computes the wrong answer" predates the fix:
 # ROCm/FlyDSL commit 98493cc7 ("gfx950 parity: fix the head_dim 96 wait-state
 # hazard, 579 -> 932 TF"), which our vendored kernel carries
 # (gfx950.dualwave_helpers.mfma_operand_wait_state).
-FLYC_MFMA_HEAD_DIMS = frozenset({32, 64, 96, 128, 160, 192, 224, 256, 512})
+FLYC_MFMA_HEAD_DIMS = frozenset({32, 64, 96, 128, 160, 192, 224, 256, 384, 512})
 
 # Which arches the flyc kernels serve, and each one's ladder.
 FLYC_HEAD_DIMS_BY_ARCH = {
@@ -71,18 +72,6 @@ FLYC_HEAD_DIMS_BY_ARCH = {
 
 # The BLOCK_DMODEL marker's options: one decorator stack serves every arch.
 FLYC_HEAD_DIM_OPTIONS = sorted(set().union(*FLYC_HEAD_DIMS_BY_ARCH.values()))
-
-# The forward's ladders: the shared ones, plus 384 on every arch. The mid-block
-# attention of diffusion VAEs (Wan, Qwen-Image) is one 384-wide head over
-# H/8 x W/8 tokens, where the padded 512 tile takes about 3x as long as the 384
-# one. Forward only: VAE inference has no backward pass.
-FLYC_FWD_HEAD_DIMS_BY_ARCH = {
-    **FLYC_HEAD_DIMS_BY_ARCH,
-    'gfx950': FLYC_MFMA_HEAD_DIMS | {384},
-    'gfx942': FLYC_MFMA_HEAD_DIMS | {384},
-    'gfx1201': FLYC_WMMA_HEAD_DIMS | {384},
-}
-FLYC_FWD_HEAD_DIM_OPTIONS = sorted(set().union(*FLYC_FWD_HEAD_DIMS_BY_ARCH.values()))
 
 
 def flyc_bwd_disabled(f):
