@@ -647,12 +647,14 @@ class SplitCandidate(Candidate):
         self.hd = group["hd"]
         self.dkdv_meta = self.dq_meta = meta
         self.knobs = {}
+        # The per-functional builds plus explicit pins, not the per-call rules:
+        # a candidate is one build at every cell, as the forward's are.
+        dkdv_plan = arch_module("tuning_dkdv").entry_plan
+        dq_plan = arch_module("tuning_dq").entry_plan
         try:
-            self.dkdv_meta, self.knobs["dkdv"] = tuning_dkdv.plan(ARCH, meta, overrides=dkdv_overrides or None)
+            self.dkdv_meta, self.knobs["dkdv"] = dkdv_plan(meta, overrides=dkdv_overrides or None)
             # No dB: the fused candidate does not produce it either.
-            self.dq_meta, self.knobs["dq"] = tuning_dq.plan(ARCH,
-                                                           meta,
-                                                           overrides=dict(dq_overrides or {}, **HOOKS.DQ_NO_DB) or None)
+            self.dq_meta, self.knobs["dq"] = dq_plan(meta, overrides=dict(dq_overrides or {}, **HOOKS.DQ_NO_DB) or None)
         except (ValueError, NotImplementedError) as e:
             self.status, self.error = "REFUSED", _short(e)
         self.fns = None
@@ -1373,7 +1375,7 @@ def philox_self_test():
                                  causal_type=CAUSAL_NONE,
                                  dropout=True,
                                  dtype_str="bf16")
-        f = tuning_dkdv.builder(ARCH, *tuning_dkdv.plan(ARCH, meta))
+        f = tuning_dkdv.builder(ARCH, *arch_module("tuning_dkdv").entry_plan(meta))
         zq = torch.zeros(B, H, sq, width, device="cuda", dtype=torch.bfloat16)
         zk = torch.zeros(B, H, sk, width, device="cuda", dtype=torch.bfloat16)
         do = torch.zeros_like(zq)

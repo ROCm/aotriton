@@ -362,7 +362,7 @@ def test_varlen_bias(head_dim):
                              dtype_str="bf16",
                              causal_type=0,
                              bias=True)
-    meta, knobs = tuning_dkdv.plan("gfx942", meta)
+    meta, knobs = tuning_dkdv.plan("gfx942", meta, max_seqlen_q=max(lq), max_seqlen_k=max(lk))
     launch = tuning_dkdv.builder("gfx942", meta, knobs)
     launch(q,
            k,
