@@ -1,32 +1,53 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""`flex_gemm`'s GEMM phases on FlyDSL's layout API (phase 4 pilot).
+"""GEMM components of the gfx1201 attention kernels on FlyDSL's layout API,
+and the `Ctx` a schedule drives them with.
 
-The same template, traits and schedule controls as `flex_gemm`; what changes
-is where the lane maps come from. `flex_gemm` spells the WMMA's register ABI
-as lane arithmetic (`lane16`, `klane * LANE_K`, `acc_elem_column`); here it
-comes from the gfx120x WMMA atom (FlyDSL's `GFX120X/MmaAtom.cpp`), through a
-tiled MMA of one atom per wave:
+The model is gfx942's (`gfx942/README.md`, `gfx942/flex_gemm.py`): one GEMM
+template, acc += A.B on 16x16x16 WMMAs (wave32, v8 operands, v8f32
+accumulators), with B a register operand passed in (resident Q, K, V, dO, or
+P/dS from the previous GEMM) and the accumulator passed in or fresh. What
+differs between the GEMMs is A's source, which the traits name:
 
-- A's LDS tile is a view with its padded layout; the operand reads are a
-  tiled copy matched to A (`make_tiled_copy_A`), and the WMMAs are `fx.gemm`
-  on one atom's fragments. `DerivedA` is the same copy on a transposed view
-  (column stride 1, row stride the tile's pitch), with a 16-bit copy atom.
-- Per-lane coordinates of the accumulators (`acc_coords`) and of the
-  resident B operand (`b_coords`) are `partition_C` / `partition_B` of
-  coordinate views, `make_view(0, layout)`.
+- `RowA`: A row-major in LDS, [rows][width + 4], staged global -> VGPRs -> LDS
+  by the whole block (gfx1201 has no global->LDS copy). `gemm_load` issues the
+  global loads and `gemm_stage` writes them, so a schedule can carry the loaded
+  tile across the loop's back edge (a binding prefetch); `gemm_load_stage` does
+  both under one guard (distance 0). Forward QK; dQ S, dP; dK/dV S, dP.
+- `TrLoadA`: A^T in LDS, [cols][rows + 4], filled by `global_load_tr_b128`,
+  whose 8x8 transposes give each wave-load one 16x16 block already in operand
+  order; the blocks are spread over the waves, the tail guarded at the store.
+  Forward PV (V^T); dK/dV dV, dK (dO^T, Q^T tiles); dQ's K^T (knob arm).
+- `DerivedA`: A^T read out of a `RowA` tile, 8 strided 16-bit reads per
+  operand, no LDS of its own (no `ds_load_tr16` on gfx1201). The narrow
+  forward's row-major V; dQ's K^T; dK/dV's derived transposes.
+
+The lane maps come from the gfx120x WMMA atom (FlyDSL's `GFX120X/MmaAtom.cpp`),
+through a tiled MMA of one atom per wave (`Lane`):
+
+- A's LDS tile is a view with its padded layout, its origin at the wave's
+  slice; the operand reads are a tiled copy matched to A (`make_tiled_copy_A`),
+  and the WMMAs are `fx.gemm` on one atom's fragments. `DerivedA` is the same
+  copy on a transposed view (column stride 1, row stride the tile's pitch),
+  with a 16-bit copy atom.
+- Per-lane coordinates of the accumulators (`acc_coords`) and of the resident
+  B operand (`b_coords`) are `partition_C` / `partition_B` of coordinate
+  views, `make_view(0, layout)`.
 - `TrLoadA`'s LDS store is a tiled copy matched to A on one 16x16 block: the
   hardware transpose leaves each lane holding its A operand, so publishing it
   is the inverse of the operand read. Its load addresses (which row and
   8-column half each lane supplies) are layouts too (`TR_LOAD_KV`, `TR_LOAD_D`).
 
+An accumulator is bit for bit the next GEMM's B operand (after 16-bit
+packing): no lane exchange between GEMMs, ever.
+
 What stays hand-written, and why:
 
 - The schedule: which reads go with which WMMAs, in what order, and the
   values that cross the loop's back edge. Phases take and return SSA values
-  (`v8` lists), so `Ctx`, `run_tiles` and the binding prefetch are
-  `flex_gemm`'s; a fragment lives only inside one phase.
+  (`v8` lists), so `Ctx`, `run_tiles` and the binding prefetch are plain
+  Python; a fragment lives only inside one phase.
 - Global memory: flat pointers with a 64-bit uniform base, KV rows clamped in
   bounds and head-dim columns zeroed per element (`utils.make_addr_pair`,
   `Aperture`). No copy atom clamps an address or zeroes part of a vector.
@@ -34,7 +55,24 @@ What stays hand-written, and why:
 - `RowA` staging (`gemm_load`, `gemm_stage`): its block geometry (ceil
   batches, threads past the last full row, the row guard; `utils.load_geom`)
   has no tiled-copy form, and its global side is the clamped fetch above.
+
+`trait_ab` and `trait_tb` are the presets: contract over the head dim with A
+row-major (`trait_ab`), or over the tile with A transposed (`trait_tb`). A GEMM
+is frozen traits (Python values only) plus stateless phases. Phases take
+explicit tile origins and run-time column axes, and never barrier: the schedule
+places them and owns the barriers. The global->VGPR phases leave the address
+math to the body's `fetch(row, col)` closure.
+
+`Ctx` holds the traits and the run-time state; `ctx.tiles` runs a body's
+iteration over gfx1201's tile order (`run_tiles`).
+
+Kernels import the `gemm_*` phases by name; everything else is called through
+the module. FlyDSL's JIT cache does not see module-prefixed calls, so
+`cache_tag` folds in a digest of the modules' source.
 """
+
+import hashlib
+from dataclasses import astuple, dataclass, fields
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -42,29 +80,167 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from . import utils
-from .flex_gemm import (  # noqa: F401  (re-exported: the template's unchanged half)
-    LANE_K,
-    MMA,
-    PAD,
-    VEC,
-    WAVE,
-    Ctx,
-    DerivedA,
-    GemmTraits,
-    KvRegions,
-    RowA,
-    TrLoadA,
-    aperture,
-    cache_tag,
-    elem_type,
-    first_tile,
-    gemm_load_stage,
-    gemm_load_unmasked,
-    n_load,
-    run_tiles,
-    trait_ab,
-    trait_tb,
-)
+
+WAVE = 32
+MMA = 16        # WMMA M = N = K
+LANE_K = 8      # K elements a lane holds of an operand: MMA / (WAVE / MMA)
+PAD = 4         # LDS row padding (elements): 8-byte aligned rows, no swizzle
+VEC = 8         # cooperative-load vector (elements): the 16-byte alignment contract
+
+
+def elem_type(dtype):
+    return fx.BFloat16 if dtype == 'bf16' else fx.Float16
+
+
+def cache_tag(traits, *modules):
+    """Every traits field, plus a digest of `modules`' source: the JIT cache hashes
+    this string, but neither the traits object nor module-prefixed calls."""
+    tag = '_'.join(f'{f.name}={v}' for f, v in zip(fields(traits), astuple(traits)))
+    digest = hashlib.sha256()
+    for m in modules:
+        with open(m.__file__, 'rb') as f:
+            digest.update(f.read())
+    return f'{tag}_src={digest.hexdigest()[:16]}'
+
+
+# ---------------------------------------------------------------- A sources
+
+@dataclass(frozen=True)
+class RowA:
+    """A row-major in LDS: `rows` rows of `width` columns, padded by PAD; staged
+    by `threads` threads in VEC-wide vectors (`utils.load_geom`)."""
+    rows: int            # tile rows: the accumulators' rows (ab), the contraction (DerivedA)
+    width: int           # columns staged per row
+    lds_base: int        # elements
+    threads: int
+
+    @property
+    def stride(self):
+        return self.width + PAD
+
+    @property
+    def tile_elems(self):
+        return self.rows * self.stride
+
+    @property
+    def geometry(self):
+        """(threads per row, rows per batch, batches, needs guard)."""
+        return utils.load_geom(self.width, VEC, self.threads, self.rows)
+
+
+@dataclass(frozen=True)
+class TrLoadA:
+    """A^T in LDS: `cols` rows of `rows` columns, padded by PAD (+4 makes a 32-row
+    pitch 18 dwords: 16 lanes on 16 banks); filled in 16x16 blocks by
+    `global_load_tr_b128`, block t on wave t % waves."""
+    rows: int            # the contraction: the tile's rows in the source tensor
+    cols: int            # source columns resident: A^T's rows
+    lds_base: int
+    waves: int
+
+    @property
+    def stride(self):
+        return self.rows + PAD
+
+    @property
+    def tile_elems(self):
+        return self.cols * self.stride
+
+    @property
+    def d_blocks(self):
+        return self.cols // MMA
+
+    @property
+    def blocks(self):
+        return self.d_blocks * (self.rows // MMA)
+
+    @property
+    def loads(self):
+        """Block loads per wave; the last may overshoot (`needs_guard`)."""
+        return -(-self.blocks // self.waves)
+
+    @property
+    def needs_guard(self):
+        return self.loads * self.waves != self.blocks
+
+
+@dataclass(frozen=True)
+class DerivedA:
+    """A^T read out of the `RowA` tile `src`: one operand is 8 16-bit reads down a column."""
+    src: RowA
+
+
+# ---------------------------------------------------------------- gemm traits
+
+@dataclass(frozen=True)
+class GemmTraits:
+    """One attention GEMM: acc[b][o] += A[o] . B[b] over `k`, o over 16-row output
+    tiles, b over resident B blocks (`b_tiles`: one A read feeds each)."""
+    dtype: str
+    a: RowA | TrLoadA | DerivedA
+    k: int               # this wave's contraction
+    out: int             # this wave's accumulator rows
+    b_tiles: int = 1
+    read_group: int = 1  # ab: A reads issued together before their WMMAs
+
+    @property
+    def out_tiles(self):
+        return self.out // MMA
+
+    @property
+    def k_steps(self):
+        return self.k // MMA
+
+    @property
+    def n_acc(self):
+        return self.out_tiles * self.b_tiles
+
+
+def trait_ab(dtype, *, rows, width, k, lds_base, threads, b_tiles=1, read_group=1):
+    """acc^T = A.B^T over `k` columns of A (a slice of its `width`): A row-major,
+    staged; B resident (`b_tiles` blocks: one accumulator set each)."""
+    return GemmTraits(dtype,
+                      RowA(rows, width, lds_base, threads),
+                      k=k,
+                      out=rows,
+                      b_tiles=b_tiles,
+                      read_group=read_group)
+
+
+def trait_tb(dtype, *, rows, cols, out, lds_base=0, waves=0, b_tiles=1, derived_from=None):
+    """acc^T += A^T.B over `rows` (the tile): A^T loaded transposed, or derived
+    on read from the `RowA` tile `derived_from`; B the previous GEMM's output.
+    `out` of A^T's `cols` rows are this wave's."""
+    if derived_from is not None:
+        return GemmTraits(dtype, DerivedA(derived_from), k=rows, out=out, b_tiles=b_tiles)
+    return GemmTraits(dtype, TrLoadA(rows, cols, lds_base, waves), k=rows, out=out, b_tiles=b_tiles)
+
+
+def aperture(t, cols):
+    """The `utils.Aperture` of A's LDS tile: placement from the traits, the
+    run-time column axis `cols` (a `fmha.MaskedAxis`). No IR."""
+    a = t.a.src if isinstance(t.a, DerivedA) else t.a
+    if isinstance(a, TrLoadA):
+        return utils.Aperture(cols, lds_base=a.lds_base, lds_stride=a.stride, vec_width=VEC)
+    tpr, rpb, nb, guard = a.geometry
+    return utils.Aperture(cols,
+                          lds_base=a.lds_base,
+                          lds_stride=a.stride,
+                          vec_width=VEC,
+                          threads_per_row=tpr,
+                          rows_per_batch=rpb,
+                          num_batches=nb,
+                          needs_guard=guard)
+
+
+def n_load(t):
+    """Vectors one `gemm_load` returns per thread: what a prefetch carries."""
+    if isinstance(t.a, TrLoadA):
+        return t.a.loads
+    return t.a.geometry[2]
+
+
+# ---------------------------------------------------------------- lanes
 
 # Where each lane's `global_load_tr_b128` address points inside a 16(kv) x
 # 16(d) block, lane -> kv and lane -> d: within a group of 8 lanes the lane
@@ -127,9 +303,10 @@ def b_coords(t, lanes):
 # ---------------------------------------------------------------- B resident
 
 def resident_packs(t, ap, fetch, rows, rows_in_tile, k_cols, *, col0, gates=None):
-    """`flex_gemm.resident_packs` with the lane's columns from `b_coords`
-    (`k_cols[ks]`): B packs from global, one v8 per k-step, columns past the
-    head dim zeroed, a row past the end zeroed. Returns (packs[b][ks], in-bounds
+    """B packs from global for a `RowA` GEMM, the lane's columns from
+    `b_coords` (`k_cols[ks]`): per B block b (row `rows[b]`, at
+    `rows_in_tile[b]` of the tile `fetch` reads), one v8 per k-step, columns
+    past the head dim zeroed, a row past the end zeroed. Returns (packs[b][ks], in-bounds
     flag per block). `gates`: per block, an `ap.rows.gate` result the caller
     already holds (two tensors on one row: dQ's Q and dO); None gates here."""
     in_bounds = []
@@ -225,7 +402,7 @@ def _zero_accs(t):
 
 
 def gemm_stream(t, plan, cols, lds, b_packs, accs=None, *, col0=0):
-    """`flex_gemm.gemm_stream`, same order: acc[b][o] += A[o] . B[b], A read
+    """acc[b][o] += A[o] . B[b], A read
     from LDS as the WMMAs go; `accs` None starts from zero. `cols` is unused
     (the view carries A's placement). Returns accs[b][o].
 
@@ -266,7 +443,7 @@ def gemm_stream(t, plan, cols, lds, b_packs, accs=None, *, col0=0):
 
 
 def gemm_stream_plain(t, plan, cols, lds, b_packs, accs=None, *, col0=0):
-    """`flex_gemm.gemm_stream_plain`: a `TrLoadA` / `DerivedA` GEMM in plain
+    """A `TrLoadA` / `DerivedA` GEMM in plain
     order, output tile outer, k-step inner, each A read right before its WMMAs,
     no software pipelining (dQ's dQ GEMM). Returns accs[b][o]."""
     accs = _zero_accs(t) if accs is None else [list(a) for a in accs]
@@ -336,7 +513,7 @@ def _tr_load_coords(lane):
 
 def gemm_load_plan(t, tid=None, *, lanes=None, wave=None, store_by_copy=True):
     """`RowA`: (row, column) of this thread's first vector, from `tid`
-    (`flex_gemm`'s geometry). `TrLoadA`: a `TrLoadPlan` (`store_by_copy`: see
+    (`RowA.geometry`). `TrLoadA`: a `TrLoadPlan` (`store_by_copy`: see
     there)."""
     a = t.a
     if isinstance(a, TrLoadA):
@@ -346,7 +523,10 @@ def gemm_load_plan(t, tid=None, *, lanes=None, wave=None, store_by_copy=True):
 
 
 def gemm_load(t, plan, cols, fetch, col=0):
-    """`flex_gemm.gemm_load`: global -> VGPRs, this thread's share of A's tile."""
+    """Global -> VGPRs: this thread's share of A's tile, `fetch(row, col)` reading
+    at the tile's origin. `RowA`: columns past the head dim zeroed; `TrLoadA`:
+    column addresses made safe, not zeroed (after the transpose a lane's 8 run
+    along the rows), `col` the first source column (a window offset)."""
     ap = aperture(t, cols)
     if isinstance(t.a, TrLoadA):
         return utils.read_transposed(ap, plan.tiling, fetch, col)
@@ -389,6 +569,19 @@ def _store_block(t, plan, lds, vec, step):
     fx.copy(plan.copy_atom, plan.copy.retile(src), plan.copy.partition_D(block))
 
 
+def gemm_load_unmasked(t, plan, cols, fetch, col=None):
+    """`gemm_load` of a `RowA` tile without zeroing columns past the head dim
+    (addresses still safe): for a tensor whose slack reaches nothing (V)."""
+    ap = aperture(t, cols)
+    return utils.read_batches_unmasked(ap, fetch, plan[0], plan[1] if col is None else col)
+
+
+def gemm_load_stage(t, plan, cols, lds, fetch):
+    """Distance 0, `RowA`: load and store under one guard (lanes past the tile
+    issue no load at all)."""
+    utils.stage(aperture(t, cols), lds, fetch, plan[0], plan[1], fx.Index(t.a.rows))
+
+
 # ---------------------------------------------------------------- C to global
 
 @flyc.jit
@@ -409,10 +602,188 @@ def _store_tiles(fm, accs, scale_v, ap, write, row, d_cols, elem, d_offset):
         utils.write_v8(ap, write, row, d, v16)
 
 
+# ---------------------------------------------------------------- Ctx
+
+class Ctx:
+    """One kernel's trace-time state: frozen traits, plus the run-time values its
+    phases and hooks pass around. `carried` names the values that cross the
+    tile loop's back edge, in iter-arg order; a tuple of names crosses
+    interleaved, element by element (per-row m and l: m0, l0, m1, l1).
+    `carry`/`restore` move them through the loop's iter args."""
+
+    def __init__(self, traits, carried):
+        self.traits = traits
+        self.carried = carried
+        self._sizes = None
+
+    def _groups(self):
+        for entry in self.carried:
+            yield entry if isinstance(entry, tuple) else (entry,)
+
+    def carry(self):
+        out = []
+        sizes = []
+        for names in self._groups():
+            if len(names) > 1:
+                cols = [getattr(self, n) for n in names]
+                for vals in zip(*cols):
+                    out.extend(vals)
+                sizes.append(len(cols[0]))
+                continue
+            v = getattr(self, names[0])
+            if isinstance(v, list) and v and isinstance(v[0], list):
+                for row in v:
+                    out.extend(row)
+                sizes.append(tuple(len(row) for row in v))
+            elif isinstance(v, list):
+                out.extend(v)
+                sizes.append(len(v))
+            else:
+                out.append(v)
+                sizes.append(None)
+        self._sizes = sizes
+        return out
+
+    def restore(self, values):
+        values = _as_list(values)
+        i = 0
+        for names, n in zip(self._groups(), self._sizes):
+            if len(names) > 1:
+                for k, name in enumerate(names):
+                    setattr(self, name, [values[i + len(names) * e + k] for e in range(n)])
+                i += len(names) * n
+            elif n is None:
+                setattr(self, names[0], values[i])
+                i += 1
+            elif isinstance(n, tuple):
+                rows = []
+                for k in n:
+                    rows.append(values[i:i + k])
+                    i += k
+                setattr(self, names[0], rows)
+            else:
+                setattr(self, names[0], values[i:i + n])
+                i += n
+        return self
+
+    def tiles(self, iteration, regions, block_n):
+        """Run `iteration(kv_start, masked, kv_next)` over `regions`' tiles in
+        gfx1201's order (`run_tiles`), carrying `carried`."""
+        self.restore(run_tiles(self, iteration, regions, block_n))
+
+    def first_tile(self, load, live, init):
+        """`load()` (the first tile's prefetch, a list of vectors) if `live`
+        (an Index 0 or 1), else `init`: a 0-or-1-trip loop, since FlyDSL's
+        dynamic `if` merges scalars only. Returns the vectors."""
+        return first_tile(load, live, init)
+
+
+def _as_list(x):
+    # A loop carrying one value yields it bare.
+    return list(x) if isinstance(x, (list, tuple)) else [x]
+
+
+class KvRegions:
+    """Where a Q block's KV tiles lie, as the tile runner walks them.
+
+    `tail(full_end, upper)`: no band; full tiles [0, full_end), then the ragged
+    tail [full_end, upper) masked. `band(r, n_masked)`: a causal or windowed
+    band (`fmha.decompose_causal_regions`' result `r`): left-masked, full and
+    right-masked runs. Fields are run-time values; `banded` is not."""
+
+    def __init__(self, banded, **values):
+        self.banded = banded
+        for k, v in values.items():
+            setattr(self, k, v)
+
+    @classmethod
+    def tail(cls, full_end, upper):
+        return cls(False, full_end=full_end, upper=upper)
+
+    @classmethod
+    def band(cls, r, n_masked):
+        return cls(True,
+                   n_left=r.n_left,
+                   n_full=r.n_full,
+                   n_right=r.n_right,
+                   left_col0=r.left_col0,
+                   full_col0=r.full_col0,
+                   right_col0=r.right_col0,
+                   masked_col0=r.masked_col0,
+                   n_masked=n_masked)
+
+
+def _step(ctx, iteration, kv_start, carried, masked, kv_next):
+    ctx.restore(carried)
+    iteration(kv_start, masked, kv_next)
+    return ctx.carry()
+
+
+@flyc.jit
+def run_tiles(ctx, iteration, rg, block_n):
+    """The tile loops. Without a band: full tiles, then the masked tail; the
+    iteration derives the next tile as kv_start + block_n (`kv_next` None).
+
+    With one: full tiles first, then one masked loop over the left run and the
+    right run through a piecewise index. Two emitted bodies, not three (one
+    more copy spills the wide builds). The order is load-bearing: full first
+    makes an unbounded-left window bit-identical to plain causal (the left run
+    is empty and the order collapses to full-then-tail), which is what licensed
+    serving causal types 1/2 as windows. Each iteration is handed its successor
+    explicitly, through the same piecewise map, so the prefetch fetches the
+    tile the next iteration walks."""
+    init = ctx.carry()
+    if const_expr(rg.banded):
+        bn = fx.Int32(block_n)
+        res0 = init
+        for kv_start, carried in range(fx.Index(rg.full_col0),
+                                       fx.Index(rg.full_col0 + rg.n_full * bn),
+                                       block_n,
+                                       init=init):
+            # The last full tile's successor is the first masked one, adjacent
+            # only when the left run is empty.
+            nxt = fx.Index(fx.Int32(kv_start) + bn
+                           if fx.Int32(kv_start) + bn < rg.full_col0 + rg.n_full * bn
+                           else rg.masked_col0)
+            res0 = yield _step(ctx, iteration, kv_start, carried, False, nxt)
+
+        def masked_col(i_idx):
+            """Tile column of masked iteration i: the left run, then the right."""
+            i = fx.Int32(i_idx)
+            return rg.left_col0 + i * bn if i < rg.n_left else rg.right_col0 + (i - rg.n_left) * bn
+
+        res1 = res0
+        for mi, carried in range(fx.Index(0), rg.n_masked, 1, init=_as_list(res0)):
+            res1 = yield _step(ctx,
+                               iteration,
+                               fx.Index(masked_col(mi)),
+                               carried,
+                               True,
+                               fx.Index(masked_col(fx.Int32(mi) + fx.Int32(1))))
+        return _as_list(res1)
+    res0 = init
+    for kv_start, carried in range(fx.Index(0), rg.full_end, block_n, init=init):
+        res0 = yield _step(ctx, iteration, kv_start, carried, False, None)
+    res1 = res0
+    for kv_start, carried in range(rg.full_end, rg.upper, block_n, init=_as_list(res0)):
+        res1 = yield _step(ctx, iteration, kv_start, carried, True, None)
+    return _as_list(res1)
+
+
+@flyc.jit
+def first_tile(load, live, init):
+    out = init
+    for _, _args in range(fx.Index(0), live, 1, init=init):
+        out = yield load()
+    return _as_list(out)
+
+
 # ---------------------------------------------------------------- dK/dV phases
 #
-# `flex_gemm`'s dK/dV phases on the atom: one 16-row output tile of a `RowA`
-# GEMM (S, dP), one k-step of a `TrLoadA` / `DerivedA` GEMM (dV, dK). Under a
+# The dK/dV bodies hold a KV tile and stream Q blocks past it, and walk each Q
+# block one 16-row sub-tile at a time: S and dP of one sub-tile (one output
+# tile of a `RowA` GEMM at a row origin, `gemm_ab_tile`), then its dV and dK
+# (one k-step of a `TrLoadA` / `DerivedA` GEMM, `gemm_tb_step`). Under a
 # team the wave's operands depend on its run-time role and shard: an LDS offset
 # to the role's A tile, a first contraction column, a first output tile. They
 # are view origins, passed as arguments; layouts and traits stay static, so one
@@ -430,9 +801,9 @@ class _ViewOperands(_Operands):
 
 
 def resident_row(t, ap, fetch, ok, safe, k_cols, *, col0=None):
-    """`flex_gemm.resident_row` with the lane's columns from `b_coords`
-    (`k_cols[ks]`): B packs of one resident row for a `RowA` GEMM, one v8 per
-    k-step, columns past the head dim zeroed. (`ok`, `safe`) from
+    """B packs of one resident row for a `RowA` GEMM, one v8 per
+    k-step, the lane's columns from `b_coords` (`k_cols[ks]`), columns past
+    the head dim zeroed. (`ok`, `safe`) from
     `ap.rows.gate`, taken once per row. `col0`: the first column, run-time (a
     contraction shard's), or None for 0, which keeps the columns constant."""
     packs = []
@@ -443,7 +814,7 @@ def resident_row(t, ap, fetch, ok, safe, k_cols, *, col0=None):
 
 
 def gemm_ab_tile(t, plan, lds, b_packs, acc=None, *, row0, col0=None, lds_off=None):
-    """`flex_gemm.gemm_ab_tile`: one 16-row output tile of a `RowA` GEMM, acc +=
+    """One 16-row output tile of a `RowA` GEMM, acc +=
     A[row0 + m][col0 + k] . B over `t.k_steps`, k-step outer; `acc` None starts
     from zero. The view is A's tile from row `row0` (a Python int) and column
     `col0` (run-time Index: a contraction shard's first column; None for 0),
@@ -464,7 +835,7 @@ def gemm_ab_tile(t, plan, lds, b_packs, acc=None, *, row0, col0=None, lds_off=No
 
 
 def gemm_tb_step(t, plan, lds, b_pack, accs, *, k0, row0=None):
-    """`flex_gemm.gemm_tb_step`: one k-step of a `TrLoadA` / `DerivedA` GEMM,
+    """One k-step of a `TrLoadA` / `DerivedA` GEMM,
     acc[o] += A^T[row0 + 16 o + m][k0 + k] . B per output tile o. The view is
     the wave's output tiles at this k-step: from A^T row `row0` (run-time Index:
     a team member's slice of the head dim; None for 0) and column `k0` (the Q
@@ -509,3 +880,24 @@ def _store_kv_grads(fm, dk, dv, sm_scale, dk_out, dv_out, row, dk_cols, dv_cols,
     for o in range_constexpr(len(dv)):
         v16 = Vec(dv[o]).to(elem).ir_value()
         utils.write_v8(dv_out[0], dv_out[1], row, fx.Index(dv_cols[o]), v16)
+
+
+def _block_step(ctx, iteration, it, carried, per_group):
+    ctx.restore(carried)
+    it_i32 = fx.Int32(it)
+    group = it_i32 // per_group
+    iteration(group, it_i32 - group * per_group)
+    return ctx.carry()
+
+
+@flyc.jit
+def run_q_blocks(ctx, iteration, total, per_group):
+    """The dK/dV loop: `total` iterations over Q blocks with the query heads of
+    a GQA group folded into the index (`it -> (it // per_group, it %
+    per_group)`, Int32s, handed to `iteration(group, block)`), every one
+    masked: one emitted body. Carries `ctx.carried`; returns the values."""
+    init = ctx.carry()
+    res = init
+    for it, carried in range(fx.Index(0), fx.Index(total), 1, init=init):
+        res = yield _block_step(ctx, iteration, it, carried, per_group)
+    return _as_list(res)

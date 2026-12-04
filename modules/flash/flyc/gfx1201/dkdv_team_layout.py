@@ -27,6 +27,9 @@ WMMA map, so a layout would only restate `lane * 8 + i`), its barriers
 write), and what `dkdv_layout.py` keeps hand-written.
 """
 
+import math
+from dataclasses import dataclass, replace
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -38,14 +41,11 @@ import fmha_utils as fmha
 import flyc_polyfill as common_utils
 from philox import Philox
 
-from . import flex_gemm
-from . import flex_gemm_layout as flm
+from . import flex_gemm_layout as flex_gemm
 from . import host
-from . import softmax_bwd as softmax_bwd_hw
 from . import softmax_bwd_layout as softmax_bwd
 from . import tensor_io
 from . import utils
-from .dkdv_team import SLOT_F32, _pick, dkdv_team_traits
 from .flex_gemm_layout import (
     gemm_ab_tile,
     gemm_load,
@@ -59,6 +59,128 @@ from .flex_gemm_layout import (
 KERNEL_NAME = "fmha_bwd_dkdv_gfx1201_kernel"
 WAVE = flex_gemm.WAVE
 MMA = flex_gemm.MMA
+SLOT_F32 = WAVE * 8          # one exchange slot: a wave's 16x16 f32 partial
+
+
+@dataclass(frozen=True)
+class DkdvTeamTraits:
+    """Everything one build fixes. Frozen Python values; the GEMMs derive from it."""
+    head_dim: int            # Q/K and V/dO alike: the roles share one tile shape
+    padded: bool
+    causal: bool             # a band (causal types 1-3: the kernel sees 3)
+    bias: bool
+    dropout: bool
+    dtype: str
+    block_m: int             # Q rows per block: block_m / 16 sub-tiles
+    num_waves: int
+    shards: int              # C: contraction shards; a team is 2C waves
+    transposed: str          # Q^T / dO^T source: "tile" or "derived"
+    addr_hoist: bool
+    lpt_tile_order: bool
+    fp_mode: str
+    sched_strategy: str
+    philox_width: int
+    sm_scale: float
+
+    @property
+    def team_waves(self):
+        return 2 * self.shards
+
+    @property
+    def block_size(self):
+        return self.num_waves * WAVE
+
+    @property
+    def block_n(self):
+        return MMA * (self.num_waves // self.team_waves)
+
+    def gemms(self):
+        """(role, dO staging, dV, dK). The role GEMM is S (A = Q, at LDS 0) or
+        dP (A = dO, `dO staging`'s tile, same shape) over the wave's shard, one
+        16-row sub-tile per call. dV and dK cover the wave's slice of the head
+        dim. LDS: Q, [Q^T], dO, [dO^T], LSE and Delta, the exchange slots."""
+        hd = self.head_dim
+        role = flex_gemm.trait_ab(self.dtype,
+                                  rows=self.block_m,
+                                  width=hd,
+                                  k=hd // self.shards,
+                                  lds_base=0,
+                                  threads=self.block_size)
+        role = replace(role, out=MMA)
+        dk = self._transposed(rows=role.a, lds_base=role.a.tile_elems)
+        do_base = role.a.tile_elems + (dk.a.tile_elems if self.transposed == "tile" else 0)
+        do_stage = flex_gemm.trait_ab(self.dtype,
+                                      rows=self.block_m,
+                                      width=hd,
+                                      k=hd,
+                                      lds_base=do_base,
+                                      threads=self.block_size)
+        dv = self._transposed(rows=do_stage.a, lds_base=do_base + do_stage.a.tile_elems)
+        return role, do_stage, dv, dk
+
+    def _transposed(self, *, rows, lds_base):
+        own = self.head_dim // self.team_waves
+        if self.transposed == "tile":
+            return flex_gemm.trait_tb(self.dtype,
+                                      rows=self.block_m,
+                                      cols=self.head_dim,
+                                      out=own,
+                                      lds_base=lds_base,
+                                      waves=self.num_waves)
+        return flex_gemm.trait_tb(self.dtype, rows=self.block_m, cols=self.head_dim, out=own, derived_from=rows)
+
+    @property
+    def lds_elems(self):
+        """(LSE/Delta base, exchange base, total), in 16-bit elements, each
+        region 16-byte aligned."""
+        _, do_stage, dv, _ = self.gemms()
+        end = do_stage.a.lds_base + do_stage.a.tile_elems
+        if self.transposed == "tile":
+            end = dv.a.lds_base + dv.a.tile_elems
+        rowq = (end + 7) // 8 * 8
+        pds = (rowq + 4 * self.block_m + 7) // 8 * 8
+        return rowq, pds, pds + self.num_waves * SLOT_F32 * 2
+
+
+def dkdv_team_traits(meta, knobs):
+    """The team body's traits for a resolved (meta, knobs) pair; asserts the
+    knobs select this body."""
+    hd = meta.block_dmodel
+    c = knobs.contraction_shards
+    assert knobs.split_head_dim, "split_head_dim off: the narrow body"
+    assert hd == meta.block_dmodel_v, (
+        f"the team's roles share one tile shape: head_dim == head_dim_v, got {hd} and {meta.block_dmodel_v}")
+    assert c >= 1 and c & (c - 1) == 0, f"contraction_shards must be a power of two, got {c}"
+    assert knobs.num_waves % (2 * c) == 0, f"num_waves {knobs.num_waves}: not a multiple of the {2 * c}-wave team"
+    assert (hd // 16) % (2 * c) == 0, f"a {2 * c}-wave team needs head_dim / 16 divisible by {2 * c}"
+    assert knobs.transposed_source in ("tile", "derived"), knobs.transposed_source
+    assert hd % 16 == 0 and hd > 0, hd
+    assert knobs.block_m % MMA == 0 and knobs.block_m > 0, knobs.block_m
+    assert meta.dtype_str in ("f16", "bf16"), meta.dtype_str
+    assert not (meta.bias and meta.causal), "bias and causal are mutually exclusive, as in the forward"
+    return DkdvTeamTraits(head_dim=hd,
+                          padded=bool(meta.padded_head),
+                          causal=bool(meta.causal_type),
+                          bias=bool(meta.bias),
+                          dropout=bool(meta.dropout),
+                          dtype=meta.dtype_str,
+                          block_m=knobs.block_m,
+                          num_waves=knobs.num_waves,
+                          shards=c,
+                          transposed=knobs.transposed_source,
+                          addr_hoist=bool(knobs.addr_hoist),
+                          lpt_tile_order=bool(knobs.lpt_tile_order),
+                          fp_mode=knobs.fp_mode,
+                          sched_strategy=knobs.sched_strategy,
+                          philox_width=knobs.philox_width,
+                          sm_scale=1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale)
+
+
+@flyc.jit
+def _pick(cond, a, b):
+    """`a` if `cond` else `b`, as the `scf.if` the hand-written kernel emitted."""
+    return a if cond else b
+
 
 
 def build_dkdv_team_layout_module_primary(meta, knobs):
@@ -66,7 +188,7 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
     same traits, kernel name, launch ABI and call interface."""
     tr = dkdv_team_traits(meta, knobs)
     role_gemm, do_gemm, dv_gemm, dk_gemm = tr.gemms()
-    tag = 'dkdv_team_layout_' + flex_gemm.cache_tag(tr, flex_gemm, flm, softmax_bwd, softmax_bwd_hw, tensor_io, utils)
+    tag = 'dkdv_team_layout_' + flex_gemm.cache_tag(tr, flex_gemm, softmax_bwd, tensor_io, utils)
     elem = flex_gemm.elem_type(tr.dtype)
     block_m = tr.block_m
     block_n = tr.block_n
@@ -187,9 +309,9 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
         ctx.rowq_byte0 = rowq_base * 2
 
         # A team owns 16 KV rows; within a wave, the lane's place in the WMMA
-        # is the atom's (`flm.Lane`).
+        # is the atom's (`flex_gemm.Lane`).
         tid, wave_id, lane, _, _ = utils.wave_lanes(WAVE)
-        lanes = flm.Lane(tr.dtype, lane)
+        lanes = flex_gemm.Lane(tr.dtype, lane)
 
         # Grid (kv tile, head_k, batch), the KV tile fastest: a low KV tile is
         # visited by nearly every Q block under causal, a high one by few, so
@@ -251,7 +373,7 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
         _slot = wave_id % fx.Index(team)
         role = fx.Int32(_slot % fx.Index(2))
         _own_row0 = _slot * fx.Index(dk_gemm.out)
-        kv_n, my_cols = flm.b_coords(role_gemm, lanes)
+        kv_n, my_cols = flex_gemm.b_coords(role_gemm, lanes)
         kv_row_in_tile = team_of_wave * fx.Index(MMA) + kv_n[0]
         ctx.kv_row = start_k + kv_row_in_tile
         ctx.kv_row_i32 = start_k_i32 + fx.Int32(team_of_wave) * fx.Int32(MMA) + fx.Int32(kv_n[0])
@@ -289,7 +411,7 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
             return tensor_io.load_vec(my_ptr, my_tile_base, my_toff(row, col), 8, elem)
 
         # Resident B packs of the wave's shard; constant columns at C = 1.
-        my_packs = flm.resident_row(role_gemm, my_ap, fetch_my, _kv_in, _kv_safe, my_cols, col0=_shard_col0)
+        my_packs = flex_gemm.resident_row(role_gemm, my_ap, fetch_my, _kv_in, _kv_safe, my_cols, col0=_shard_col0)
 
         # ---- Q and dO: staging plans (transposed: which 16x16 block a wave loads) ----
         if const_expr(tr.transposed == "tile"):
@@ -348,8 +470,8 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
         ctx.seqlen_k = seqlen_k_i32
         # The Q rows of S's values in the sub-tile at `qs` (S's A rows), Int32:
         # global, and within the block (LSE, Delta in LDS).
-        ctx.q_rows = lambda qs: flm.acc_coords(role_gemm, lanes, 0, ctx.q_row0 + fx.Int32(qs))[0]
-        ctx.l_rows = lambda qs: flm.acc_coords(role_gemm, lanes, 0, fx.Int32(qs))[0]
+        ctx.q_rows = lambda qs: flex_gemm.acc_coords(role_gemm, lanes, 0, ctx.q_row0 + fx.Int32(qs))[0]
+        ctx.l_rows = lambda qs: flex_gemm.acc_coords(role_gemm, lanes, 0, fx.Int32(qs))[0]
         role_read = gemm_read_plan(role_gemm, lanes)
         dv_read = gemm_read_plan(dv_gemm, lanes)
         dk_read = gemm_read_plan(dk_gemm, lanes)
@@ -496,7 +618,7 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
 
         # dK^T's and dV^T's A rows from the wave's slice: each output tile's
         # first head-dim column.
-        flm.store_kv_grads(fastmath,
+        flex_gemm.store_kv_grads(fastmath,
                            ctx.dk,
                            ctx.dv,
                            ctx.kv_row_i32 < seqlen_k_i32,
@@ -504,8 +626,8 @@ def build_dkdv_team_layout_module_primary(meta, knobs):
                            (utils.Aperture(qk_cols), write_dk),
                            (utils.Aperture(vo_cols), write_dv),
                            kv_row_in_tile,
-                           [o[0] for o in flm.acc_coords(dk_gemm, lanes, 0, _own_row0)],
-                           [o[0] for o in flm.acc_coords(dv_gemm, lanes, 0, _own_row0)],
+                           [o[0] for o in flex_gemm.acc_coords(dk_gemm, lanes, 0, _own_row0)],
+                           [o[0] for o in flex_gemm.acc_coords(dv_gemm, lanes, 0, _own_row0)],
                            elem=elem)
 
     @flyc.jit

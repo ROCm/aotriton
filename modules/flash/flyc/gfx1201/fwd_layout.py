@@ -12,6 +12,9 @@ the WMMAs are tiled copies and `fx.gemm`; the scores' columns reach the hooks
 as `ctx.s_cols` (`softmax_layout`).
 """
 
+import math
+from dataclasses import dataclass
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
@@ -21,8 +24,7 @@ import fmha_utils as fmha
 import flyc_polyfill as common_utils
 from philox import Philox
 
-from . import flex_gemm
-from . import flex_gemm_layout as flm
+from . import flex_gemm_layout as flex_gemm
 from . import host
 from . import softmax_layout as softmax
 from . import tensor_io
@@ -34,10 +36,130 @@ from .flex_gemm_layout import (
     gemm_stage,
     gemm_stream,
 )
-from .fwd import fwd_traits
+from .tuning_fwd import q_tiles_per_block, resolve_shards, vo_chunks
 
 KERNEL_NAME = "flash_attn_func_aiw_kernel"
 WAVE = flex_gemm.WAVE
+MMA = flex_gemm.MMA
+
+
+@dataclass(frozen=True)
+class FwdTraits:
+    """Everything one build fixes. Frozen Python values; the GEMMs derive from it."""
+    head_dim: int            # BLOCK_DMODEL: the QK tile width
+    vo_width: int            # BLOCK_DMODEL_V: the V/O window width
+    d_offset: int            # the window's first V/O column
+    padded: bool
+    causal: bool             # a band (causal types 1-3: the kernel sees 3)
+    bias: bool
+    dropout: bool
+    dtype: str
+    block_n: int
+    row_subtiles: int        # Q row sub-tiles per wave: one A read feeds this many WMMAs
+    num_waves: int
+    block_size: int
+    kv_addr_hoist: bool
+    kv_clamp: bool
+    strides_constexpr: bool
+    stride_token: int        # num_heads * head_dim, read only by strides_constexpr
+    lpt_tile_order: bool
+    fp_mode: str
+    sched_strategy: str
+    philox_width: int
+    sm_scale: float
+
+    @property
+    def rows_per_wave(self):
+        return MMA * self.row_subtiles
+
+    @property
+    def block_m(self):
+        return self.rows_per_wave * self.num_waves
+
+    def gemms(self):
+        """(QK, PV): S^T = K.Q^T over the head dim, O^T += V^T.P^T over the tile;
+        K at LDS 0, V^T after it."""
+        qk = flex_gemm.trait_ab(self.dtype,
+                                rows=self.block_n,
+                                width=self.head_dim,
+                                k=self.head_dim,
+                                lds_base=0,
+                                threads=self.block_size,
+                                b_tiles=self.row_subtiles,
+                                read_group=2)
+        pv = flex_gemm.trait_tb(self.dtype,
+                                rows=self.block_n,
+                                cols=self.vo_width,
+                                out=self.vo_width,
+                                lds_base=qk.a.tile_elems,
+                                waves=self.num_waves,
+                                b_tiles=self.row_subtiles)
+        return qk, pv
+
+
+def fwd_traits(meta, knobs):
+    """The main body's traits for a resolved (meta, knobs) pair; asserts the
+    knobs select this body."""
+    hd = meta.block_dmodel
+    vo_width = meta.block_dmodel_v
+    rs = knobs.row_subtiles
+    block_n = knobs.block_n
+    v_layout = knobs.v_lds_layout
+    if v_layout is None:
+        v_layout = "transposed" if knobs.k_prefetch_dist else "row"
+    assert knobs.k_prefetch_dist == 1 and knobs.v_prefetch_dist == 1 and v_layout == "transposed", (
+        f"the main body is the prefetching, transposed-V schedule: k_prefetch_dist="
+        f"{knobs.k_prefetch_dist} v_prefetch_dist={knobs.v_prefetch_dist} v_lds_layout={v_layout}")
+    if knobs.shards is not None:
+        shards = knobs.shards
+    elif rs > 1:
+        shards = 1
+    else:
+        shards = resolve_shards(hd, vo_width, block_n)
+    assert shards == 1, f"head dim {hd} shards {shards} ways: not the main body"
+    assert vo_chunks(vo_width, block_n, 1) == 1, f"V/O width {vo_width} stages in chunks: not the main body"
+    assert hd % 16 == 0 and 48 <= hd <= 256, f"the main body serves head dims 48-256, got {hd}"
+    assert meta.dtype_str in ("f16", "bf16"), meta.dtype_str
+    assert rs in (1, 2), rs
+    # A power of two: the KV loop's bounds are shifts.
+    assert block_n % 32 == 0 and block_n & (block_n - 1) == 0, block_n
+    assert vo_width % 16 == 0 and 0 < vo_width <= hd, vo_width
+    assert knobs.d_offset % 16 == 0 and knobs.d_offset + vo_width <= hd, (knobs.d_offset, vo_width, hd)
+    if meta.causal:
+        # The band mask indexes 16 values per row.
+        assert block_n == 32, f"causal masking requires block_n 32, got {block_n}"
+    if meta.bias and meta.causal:
+        raise ValueError("bias and causal masking are mutually exclusive: bias already is "
+                         "an attention mask, so combining it with a causal one has no "
+                         "defined meaning. Fold the causal pattern into the bias tensor, "
+                         "or drop the bias")
+    # BLOCK_M is invariant to row_subtiles: the same rows on half the waves.
+    num_waves = max(1, q_tiles_per_block(hd, 1) // rs)
+    block_size = knobs.flat_work_group_size or num_waves * WAVE
+    sched = "max-memory-clause" if knobs.sched_strategy is None else knobs.sched_strategy
+    sm_scale = 1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale
+    return FwdTraits(head_dim=hd,
+                     vo_width=vo_width,
+                     d_offset=knobs.d_offset,
+                     padded=bool(meta.padded_head),
+                     causal=meta.causal,
+                     bias=bool(meta.bias),
+                     dropout=bool(meta.dropout),
+                     dtype=meta.dtype_str,
+                     block_n=block_n,
+                     row_subtiles=rs,
+                     num_waves=num_waves,
+                     block_size=block_size,
+                     kv_addr_hoist=bool(knobs.kv_addr_hoist),
+                     kv_clamp=not knobs.unsafe_no_kv_clamp,
+                     strides_constexpr=bool(knobs.strides_constexpr),
+                     stride_token=meta.num_heads * hd if knobs.strides_constexpr else 0,
+                     lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
+                     fp_mode=knobs.fp_mode,
+                     sched_strategy=sched,
+                     philox_width=knobs.philox_width,
+                     sm_scale=sm_scale)
+
 
 
 def build_fwd_layout_module_primary(meta, knobs):
@@ -45,7 +167,7 @@ def build_fwd_layout_module_primary(meta, knobs):
     traits, kernel name, launch ABI and call interface."""
     tr = fwd_traits(meta, knobs)
     qk, pv = tr.gemms()
-    tag = 'fwd_layout_' + flex_gemm.cache_tag(tr, flex_gemm, flm, softmax, tensor_io, utils)
+    tag = 'fwd_layout_' + flex_gemm.cache_tag(tr, flex_gemm, softmax, tensor_io, utils)
     elem = flex_gemm.elem_type(tr.dtype)
     rs = tr.row_subtiles
     block_n = tr.block_n
@@ -146,10 +268,10 @@ def build_fwd_layout_module_primary(meta, knobs):
         lds_kv = lds.kv.ptr
 
         # A wave owns rows_per_wave Q rows; within it, the lane's place in the
-        # WMMA is the atom's (`flm.Lane`).
+        # WMMA is the atom's (`flex_gemm.Lane`).
         tid, wave_id, lane, _, _ = utils.wave_lanes(WAVE)
         wave_q_offset = wave_id * tr.rows_per_wave
-        lanes = flm.Lane(tr.dtype, lane)
+        lanes = flex_gemm.Lane(tr.dtype, lane)
 
         # Grid (head, q tile, batch), head fastest: under causal a tile's cost
         # grows with its index, so a scheduling group of one tile index has a
@@ -247,7 +369,7 @@ def build_fwd_layout_module_primary(meta, knobs):
 
         # ---- Q: resident B packs, one row per row sub-tile ----
         # The lane's Q row in each row sub-tile and its columns per k-step.
-        q_n, q_k = flm.b_coords(qk, lanes)
+        q_n, q_k = flex_gemm.b_coords(qk, lanes)
         ctx.q_rows = [start_q + wave_q_offset + q_n[qt] for qt in range_constexpr(rs)]
         ctx.q_row_i32s = [fx.Int32(r) for r in ctx.q_rows]
         # Rows within the tile: the 64-bit offset stays small.
@@ -258,7 +380,7 @@ def build_fwd_layout_module_primary(meta, knobs):
         def fetch_q(row, col):
             return tensor_io.load_vec(q_ptr, q_tile_base, q_toff(row, col), 8, elem)
 
-        q_packs, ctx.q_in_bounds = flm.resident_packs(qk,
+        q_packs, ctx.q_in_bounds = flex_gemm.resident_packs(qk,
                                                       q_ap,
                                                       fetch_q,
                                                       ctx.q_rows,
@@ -270,7 +392,7 @@ def build_fwd_layout_module_primary(meta, knobs):
         ctx.c_neg_inf = fx.Float32(float("-inf"))
         # The KV column of each S value of row sub-tile qt in the tile at
         # `kv` (S^T's A rows), flattened, in kv's type; emitted where the hooks ask.
-        ctx.s_cols = lambda qt, kv: [c for o in flm.acc_coords(qk, lanes, qt, kv) for c in o]
+        ctx.s_cols = lambda qt, kv: [c for o in flex_gemm.acc_coords(qk, lanes, qt, kv) for c in o]
         ctx.seqlen_q = seqlen_q_i32
         ctx.seqlen_k = seqlen_k_i32
 
@@ -380,7 +502,7 @@ def build_fwd_layout_module_primary(meta, knobs):
             tensor_io.store_vec(o_ptr, o_tbase(start_q), o_toff(row, col), val, elem)
 
         def store_o(qt, accs, inv_l_v):
-            flm.store_acc(fastmath,
+            flex_gemm.store_acc(fastmath,
                           accs,
                           inv_l_v,
                           ctx.q_in_bounds[qt],
@@ -388,7 +510,7 @@ def build_fwd_layout_module_primary(meta, knobs):
                           write_o,
                           q_rows_in_tile[qt],
                           # O^T's A rows: each output tile's first head-dim column.
-                          [o[0] for o in flm.acc_coords(pv, lanes, qt)],
+                          [o[0] for o in flex_gemm.acc_coords(pv, lanes, qt)],
                           elem=elem,
                           d_offset=tr.d_offset)
 

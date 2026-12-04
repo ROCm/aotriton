@@ -1,36 +1,66 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""`softmax`'s hooks that place a score, on `flex_gemm_layout`'s coordinates
-(phase 4 pilot).
+"""The forward's softmax hooks, on the S^T accumulators of a `flex_gemm` ab GEMM.
 
-`scores` (bias, mask) and `dropout` need each value's KV column. `softmax`
-derives it from the lane (`utils.acc_elem_column(i) + 8 * klane`); here it is
-`ctx.s_cols(qt, kv_start)[i]`, the accumulator's A row from
-`flex_gemm_layout.acc_coords` (S^T's rows are the KV columns) in the tile at
-`kv_start`, in the type of the `kv_start` passed. Every other hook is
-`softmax`'s.
+A lane holds one Q row and, per accumulator, 8 consecutive KV columns; the
+row's other 8-column halves are on lane ^ 16 (the gfx120x WMMA's C layout). So
+a row reduces serially over the lane's values, then once across `EXCHANGE`.
+The hooks that place a score (`scores`: bias and mask; `dropout`) take each
+value's KV column from `ctx.s_cols(qt, kv_start)[i]`: the accumulator's A row
+from `flex_gemm.acc_coords` (S^T's rows are the KV columns) in the tile at
+`kv_start`, in the type of the `kv_start` passed. Within a group of eight only
+the last three bits vary, so the eight are contiguous and one v8 load (bias)
+or one Philox span (dropout) covers them.
+
+Per Q row sub-tile and KV tile the body calls, in this order: `scores` (scale,
+bias, mask), `head` (running max and the correction), `tail` (P and the running
+sum), `rescale` (O *= corr), `dropout`; then `packs` (P as the PV GEMM's B
+operand). `reduce` is the slot for a cross-wave S reduction between the QK GEMM
+and `scores` (head-dim shards): identity unless the body set `ctx.reduce_s`.
+`epilogue` writes LSE and O / l.
+
+Scaling comes first, so the running max lives in the base-2 scaled domain and
+each exponent is a plain subtract (AOTriton's ROCm/aotriton#54 lesson). The max
+starts at a finite floor, so a fully masked tile gives exp2(0) = 1 for the
+correction and exact zeros for P. l sums P before dropout; 1/(1-p) joins 1/l at
+the store.
+
+Hooks with run-time ternaries are `@flyc.jit` (inlined while the kernel traces),
+so a ternary stays an `scf.if`. They read the kernel's run-time values from
+`ctx`.
 """
+
+import math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr
+from flydsl._mlir import ir
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
+from . import flex_gemm_layout as flex_gemm
 from . import tensor_io
-from .softmax import (  # noqa: F401  (re-exported: the hooks that need no column)
-    EXCHANGE,
-    LN2,
-    LOG2E,
-    M_INIT,
-    epilogue,
-    head,
-    packs,
-    peer,
-    reduce,
-    rescale,
-    tail,
-)
+from . import utils
+
+LOG2E = math.log2(math.e)
+LN2 = 0.6931471824645996        # matches AOTriton's literal exactly
+M_INIT = -3.40282e38            # the running max's finite floor
+EXCHANGE = (16,)                # peer lane distances of a row
+
+
+def reduce(ctx, s_accs):
+    """The cross-wave S reduction slot: `ctx.reduce_s(accs)` per row sub-tile,
+    if the body set one (head-dim shards sum partial S through LDS)."""
+    fn = getattr(ctx, 'reduce_s', None)
+    if fn is None:
+        return s_accs
+    return [fn(accs) for accs in s_accs]
+
+
+def peer(x, lane_xor):
+    """`x` of lane ^ `lane_xor`: another part of the row."""
+    return gpu.shuffle_xor(fx.Float32(x), fx.Int32(lane_xor), fx.Int32(flex_gemm.WAVE))
 
 
 @flyc.jit
@@ -102,6 +132,41 @@ def mask(ctx, s, kv_start, qt):
     return s
 
 
+def head(ctx, s, m_old):
+    """The running max over the row's lanes, and the correction exp2(m_old - m_new)."""
+    fm = ctx.fastmath
+    local = s[0]
+    for r in range_constexpr(len(s) - 1):
+        local = fm.max(local, s[r + 1])
+    for lane_xor in EXCHANGE:
+        local = fm.max(local, peer(local, lane_xor))
+    m_new = fm.max(m_old, local)
+    corr = rocdl.exp2(ir.F32Type.get(), fx.as_ir_value(fm.sub(m_old, m_new)))
+    return m_new, corr
+
+
+def tail(ctx, s, m_new, corr, l_old):
+    """P = exp2(s - m_new), and the running sum l * corr + sum(P) over the row."""
+    fm = ctx.fastmath
+    neg_m = fm.sub(fx.Float32(0.0), m_new)
+    p = []
+    local = fx.as_ir_value(fx.Float32(0.0))
+    for r in range_constexpr(len(s)):
+        e = rocdl.exp2(ir.F32Type.get(), fx.as_ir_value(fm.add(s[r], neg_m)))
+        p.append(e)
+        local = fm.add(local, e)
+    for lane_xor in EXCHANGE:
+        local = fm.add(local, peer(local, lane_xor))
+    l_new = fm.add(fm.mul(corr, l_old), local)
+    return p, l_new
+
+
+def rescale(ctx, o_accs, corr):
+    """O *= corr."""
+    corr_v = Vec.from_elements([corr], fx.Float32).broadcast_to(8).ir_value()
+    return [ctx.fastmath.mul(o, corr_v) for o in o_accs]
+
+
 @flyc.jit
 def dropout(ctx, p, kv_start, qt):
     """P's dropped entries zeroed: each 8-column group is one Philox span at
@@ -116,3 +181,44 @@ def dropout(ctx, p, kv_start, qt):
             i = o * 8 + r
             out[i] = fx.as_ir_value(fx.Float32(out[i]) if keep[r] else fx.Float32(0.0))
     return out
+
+
+def packs(ctx, p):
+    """P as the PV GEMM's B operand, one v8 per k-step (16 KV columns): the
+    accumulator layout is already the operand layout. bf16 rounds to nearest
+    (ties away), never truncates: P is one-signed (`utils.bf16_round_nonan_pack_v8`)."""
+    elem = ctx.elem
+    out = []
+    for o in range_constexpr(len(p) // 8):
+        vals = [p[o * 8 + j] for j in range(8)]
+        if const_expr(ctx.traits.dtype == 'bf16'):
+            out.append(utils.bf16_round_nonan_pack_v8(vals, elem))
+        else:
+            out.append(Vec.from_elements([fx.Float32(vals[j]).to(elem) for j in range_constexpr(8)], elem).ir_value())
+    return out
+
+
+def epilogue(ctx, pv, lse_ptr, *, lse_writer, store_o):
+    """LSE, then O / l, per row sub-tile, from ctx.m, ctx.l, ctx.o.
+
+    LSE = (m + log2 l) * ln2, +inf for a row that saw no key (l bit-exactly 0:
+    exp(qk - inf) then zeroes it in the backward), written by `lse_writer`
+    lanes of in-bounds rows, all of it inside the guard (hoisted, its values
+    lengthen every wave's epilogue: 8% at hd 256). O is scaled by 1/max(l, 1e-30)
+    (a row with no key has O = 0 and l = 0) and dropout's 1/(1-p);
+    `store_o(qt, accs)` writes it."""
+    tensor_io.store_lse(ctx.fastmath,
+                        lse_ptr,
+                        lse_writer,
+                        ctx.q_in_bounds,
+                        ctx.m,
+                        ctx.l,
+                        ctx.q_rows,
+                        ctx.lse_rows)
+    fm = ctx.fastmath
+    for qt in range_constexpr(pv.b_tiles):
+        inv_l = fm.div(fx.Float32(1.0), fm.max(ctx.l[qt], fx.Float32(1e-30)))
+        if const_expr(ctx.traits.dropout):
+            inv_l = fx.as_ir_value(fm.mul(fx.Float32(inv_l), ctx.dropout_scale))
+        inv_l_v = Vec.from_elements([inv_l], fx.Float32).broadcast_to(8).ir_value()
+        store_o(qt, ctx.o[qt], inv_l_v)

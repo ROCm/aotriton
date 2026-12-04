@@ -21,6 +21,9 @@ reduction sums like positions. The staging and the schedule are
 `flex_gemm_layout`'s (see there).
 """
 
+import math
+from dataclasses import dataclass
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
@@ -30,8 +33,7 @@ import fmha_utils as fmha
 import flyc_polyfill as common_utils
 from philox import Philox
 
-from . import flex_gemm
-from . import flex_gemm_layout as flm
+from . import flex_gemm_layout as flex_gemm
 from . import host
 from . import softmax_layout as softmax
 from . import tensor_io
@@ -43,11 +45,147 @@ from .flex_gemm_layout import (
     gemm_stage,
     gemm_stream,
 )
-from .fwd_sharded import sharded_traits
+from .tuning_fwd import q_tiles_per_block, resolve_shards, vo_chunks
 
 KERNEL_NAME = "flash_attn_func_aiw_kernel"
 WAVE = flex_gemm.WAVE
 MMA = flex_gemm.MMA
+
+
+@dataclass(frozen=True)
+class ShardedTraits:
+    """Everything one build fixes. Frozen Python values; the GEMMs derive from it."""
+    head_dim: int            # BLOCK_DMODEL: the QK tile width
+    vo_width: int            # BLOCK_DMODEL_V: the V/O window width
+    d_offset: int            # the window's first V/O column
+    padded: bool
+    causal: bool             # a band (causal types 1-3: the kernel sees 3)
+    bias: bool
+    dropout: bool
+    dtype: str
+    block_n: int
+    shards: int              # waves per Q tile, each on a slice of the head dim
+    vo_chunks: int           # V staging passes per KV tile
+    q_tiles: int             # 16-row Q tiles per block
+    block_size: int
+    kv_addr_hoist: bool
+    kv_clamp: bool
+    strides_constexpr: bool
+    stride_token: int        # num_heads * head_dim, read only by strides_constexpr
+    lpt_tile_order: bool
+    fp_mode: str
+    sched_strategy: str
+    philox_width: int
+    sm_scale: float
+
+    @property
+    def block_m(self):
+        return MMA * self.q_tiles
+
+    @property
+    def num_waves(self):
+        return self.q_tiles * self.shards
+
+    @property
+    def qk_slice(self):
+        """Head-dim columns a wave contracts in QK."""
+        return self.head_dim // self.shards
+
+    @property
+    def chunk_cols(self):
+        """V/O columns resident in LDS per staging pass."""
+        return self.vo_width // self.vo_chunks
+
+    @property
+    def vo_slice(self):
+        """V/O columns a wave owns per pass."""
+        return self.chunk_cols // self.shards
+
+    @property
+    def red_f32_per_wave(self):
+        """The S reduction's private slot: a lane's S values, wave-interleaved."""
+        return (self.block_n // MMA) * 8 * WAVE
+
+    def gemms(self):
+        """(QK, PV): S^T = K.Q^T over this wave's head-dim slice, O^T += V^T.P^T
+        over the tile for its column slice of one chunk; K at LDS 0, V^T after."""
+        qk = flex_gemm.trait_ab(self.dtype,
+                                rows=self.block_n,
+                                width=self.head_dim,
+                                k=self.qk_slice,
+                                lds_base=0,
+                                threads=self.block_size,
+                                read_group=2)
+        pv = flex_gemm.trait_tb(self.dtype,
+                                rows=self.block_n,
+                                cols=self.chunk_cols,
+                                out=self.vo_slice,
+                                lds_base=qk.a.tile_elems,
+                                waves=self.num_waves)
+        return qk, pv
+
+
+def sharded_traits(meta, knobs):
+    """The sharded body's traits for a resolved (meta, knobs) pair; asserts the
+    knobs select this body."""
+    hd = meta.block_dmodel
+    vo_width = meta.block_dmodel_v
+    block_n = knobs.block_n
+    v_layout = knobs.v_lds_layout
+    if v_layout is None:
+        v_layout = "transposed" if knobs.k_prefetch_dist else "row"
+    assert knobs.k_prefetch_dist == 1 and knobs.v_prefetch_dist == 1 and v_layout == "transposed", (
+        f"the sharded body is the prefetching, transposed-V schedule: k_prefetch_dist="
+        f"{knobs.k_prefetch_dist} v_prefetch_dist={knobs.v_prefetch_dist} v_lds_layout={v_layout}")
+    assert knobs.row_subtiles == 1, f"the sharded body runs one row sub-tile per wave, got {knobs.row_subtiles}"
+    shards = resolve_shards(hd, vo_width, block_n) if knobs.shards is None else knobs.shards
+    chunks = vo_chunks(vo_width, block_n, shards)
+    assert shards > 1 or chunks > 1, f"head dim {hd}: no shards and no V chunks, not the sharded body"
+    assert hd % 16 == 0 and 16 <= hd <= 512, f"head dim {hd}"
+    assert meta.dtype_str in ("f16", "bf16"), meta.dtype_str
+    # A power of two: the KV loop's bounds are shifts.
+    assert block_n % 32 == 0 and block_n & (block_n - 1) == 0, block_n
+    assert vo_width % 16 == 0 and 0 < vo_width <= hd, vo_width
+    assert knobs.d_offset % 16 == 0 and knobs.d_offset + vo_width <= hd, (knobs.d_offset, vo_width, hd)
+    # A slice not a multiple of 16 would drop part of the contraction.
+    assert hd % shards == 0 and (hd // shards) % MMA == 0, f"head dim {hd} over {shards} shards"
+    assert (vo_width // chunks) % (shards * MMA) == 0, f"V/O width {vo_width} over {chunks} chunks, {shards} shards"
+    if meta.causal:
+        # The band mask indexes 16 values per row.
+        assert block_n == 32, f"causal masking requires block_n 32, got {block_n}"
+    if meta.bias and meta.causal:
+        raise ValueError("bias and causal masking are mutually exclusive: bias already is "
+                         "an attention mask, so combining it with a causal one has no "
+                         "defined meaning. Fold the causal pattern into the bias tensor, "
+                         "or drop the bias")
+    # The block keeps its wave count by trading Q tiles for shards.
+    q_tiles = max(1, q_tiles_per_block(hd, shards))
+    block_size = knobs.flat_work_group_size or q_tiles * shards * WAVE
+    sched = "max-memory-clause" if knobs.sched_strategy is None else knobs.sched_strategy
+    sm_scale = 1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale
+    return ShardedTraits(head_dim=hd,
+                         vo_width=vo_width,
+                         d_offset=knobs.d_offset,
+                         padded=bool(meta.padded_head),
+                         causal=meta.causal,
+                         bias=bool(meta.bias),
+                         dropout=bool(meta.dropout),
+                         dtype=meta.dtype_str,
+                         block_n=block_n,
+                         shards=shards,
+                         vo_chunks=chunks,
+                         q_tiles=q_tiles,
+                         block_size=block_size,
+                         kv_addr_hoist=bool(knobs.kv_addr_hoist),
+                         kv_clamp=not knobs.unsafe_no_kv_clamp,
+                         strides_constexpr=bool(knobs.strides_constexpr),
+                         stride_token=meta.num_heads * hd if knobs.strides_constexpr else 0,
+                         lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
+                         fp_mode=knobs.fp_mode,
+                         sched_strategy=sched,
+                         philox_width=knobs.philox_width,
+                         sm_scale=sm_scale)
+
 
 
 def chunk_columns(cols, chunks, chunk_cols):
@@ -65,7 +203,7 @@ def build_fwd_sharded_layout_module_primary(meta, knobs):
     the same traits, kernel name, launch ABI and call interface."""
     tr = sharded_traits(meta, knobs)
     qk, pv = tr.gemms()
-    tag = 'fwd_sharded_layout_' + flex_gemm.cache_tag(tr, flex_gemm, flm, softmax, tensor_io, utils)
+    tag = 'fwd_sharded_layout_' + flex_gemm.cache_tag(tr, flex_gemm, softmax, tensor_io, utils)
     elem = flex_gemm.elem_type(tr.dtype)
     block_n = tr.block_n
     block_m = tr.block_m
@@ -180,10 +318,10 @@ def build_fwd_sharded_layout_module_primary(meta, knobs):
         lds_bytes = fx.as_ir_value(fx.ptrtoint(lds_kv))
 
         # Wave = (Q tile, shard); within it, the lane's place in the WMMA is the
-        # atom's (`flm.Lane`). The shard picks the wave's head-dim slice in QK
+        # atom's (`flex_gemm.Lane`). The shard picks the wave's head-dim slice in QK
         # and its V/O columns in PV.
         tid, wave_id, lane, _, _ = utils.wave_lanes(WAVE)
-        lanes = flm.Lane(tr.dtype, lane)
+        lanes = flex_gemm.Lane(tr.dtype, lane)
         q_tile_in_block = wave_id // shards
         shard_id = wave_id % shards
         wave_q_offset = q_tile_in_block * MMA
@@ -283,12 +421,12 @@ def build_fwd_sharded_layout_module_primary(meta, knobs):
 
         # V^T's transposed-load plan: which 16x16 block each wave loads, where.
         # Stored at the A copy's coordinates, not by the copy: its block views
-        # spill 54 more VGPRs at hd 512 (`flm.TrLoadPlan`).
+        # spill 54 more VGPRs at hd 512 (`flex_gemm.TrLoadPlan`).
         v_load_plan = gemm_load_plan(pv, lanes=lanes, wave=wave_id, store_by_copy=False)
 
         # ---- Q: resident B packs of this wave's head-dim slice ----
         # The lane's Q row and its columns per k-step, within the slice.
-        q_n, q_k = flm.b_coords(qk, lanes)
+        q_n, q_k = flex_gemm.b_coords(qk, lanes)
         ctx.q_rows = [start_q + wave_q_offset + q_n[0]]
         ctx.q_row_i32s = [fx.Int32(r) for r in ctx.q_rows]
         # Rows within the tile: the 64-bit offset stays small.
@@ -299,7 +437,7 @@ def build_fwd_sharded_layout_module_primary(meta, knobs):
         def fetch_q(row, col):
             return tensor_io.load_vec(q_ptr, q_tile_base, q_toff(row, col), 8, elem)
 
-        q_packs, ctx.q_in_bounds = flm.resident_packs(qk,
+        q_packs, ctx.q_in_bounds = flex_gemm.resident_packs(qk,
                                                       q_ap,
                                                       fetch_q,
                                                       ctx.q_rows,
@@ -311,7 +449,7 @@ def build_fwd_sharded_layout_module_primary(meta, knobs):
         ctx.c_neg_inf = fx.Float32(float("-inf"))
         # The KV column of each S value in the tile at `kv` (S^T's A rows),
         # flattened, in kv's type; emitted where the hooks ask.
-        ctx.s_cols = lambda qt, kv: [c for o in flm.acc_coords(qk, lanes, qt, kv) for c in o]
+        ctx.s_cols = lambda qt, kv: [c for o in flex_gemm.acc_coords(qk, lanes, qt, kv) for c in o]
         ctx.seqlen_q = seqlen_q_i32
         ctx.seqlen_k = seqlen_k_i32
 
@@ -449,9 +587,9 @@ def build_fwd_sharded_layout_module_primary(meta, knobs):
         def store_o(qt, accs, inv_l_v):
             # O^T's A rows: each output tile's first head-dim column in this
             # wave's slice; chunk c's tiles chunk_cols further on per chunk.
-            cols = [o[0] for o in flm.acc_coords(pv, lanes, qt, shard_vo_off)]
+            cols = [o[0] for o in flex_gemm.acc_coords(pv, lanes, qt, shard_vo_off)]
             d_cols = chunk_columns(cols, chunks, tr.chunk_cols)
-            flm.store_acc(fastmath,
+            flex_gemm.store_acc(fastmath,
                           accs,
                           inv_l_v,
                           ctx.q_in_bounds[qt],

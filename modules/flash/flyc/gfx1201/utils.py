@@ -47,13 +47,6 @@ own warning.
 """
 
 from kernels.common import buffer_ops
-# Import rewrite: `wmma_ops`, and every symbol this file takes from
-# `kernels.common.utils` -- ssel, smin, smax, sdiv_rd_pow2 -- are branch-local
-# and absent from the released tag the build clones, so both names alias the
-# polyfill wholesale and no call site below changes. `buffer_ops` is NOT
-# rewritten: its symbols are in the released tree.
-import flyc_polyfill as wmma_ops
-import flyc_polyfill as common_utils
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -68,11 +61,8 @@ __all__ = [
     "wave_lanes",
     "llvm_value",
     "split_ptr",
-    "wmma_acc",
     "pointer_to_llvm_ptr",
     "load_geom",
-    "acc_elem_column",
-    "lds_load_v8",
     "lds_store_vx",
     "global_load_tr_v8",
     "pack_bf16_pair",
@@ -116,17 +106,6 @@ def wave_lanes(warp_size):
     wave_id = tid // warp_size
     lane = tid % warp_size
     return tid, wave_id, lane, lane % 16, lane // 16
-
-
-def wmma_acc(a_v8, b_v8, c_v8):
-    """One 16x16x16 WMMA into an f32 accumulator.
-
-    Dispatch is on the operand element type, inside `wmma_ops`, rather than on
-    a `dtype_str` here -- see that module for why. Was a closure over
-    `v8f32_type` in all four kernels; the type is a context lookup, so making
-    it here costs nothing and removes the closure.
-    """
-    return wmma_ops.wmma_f32_16x16x16(a_v8, b_v8, c_v8, Vec.make_type(8, fx.Float32))
 
 
 def llvm_value(value):
@@ -183,31 +162,6 @@ def pointer_to_llvm_ptr(ptr) -> ir.Value:
     return fx.to_llvm_ptr(ptr)
 
 
-def acc_elem_column(i):
-    """Which column of the WMMA tile flattened accumulator element `i` holds.
-
-    A plain Python int in, a plain Python int out -- no IR, no operands. The
-    lane's own contribution (`klane * 8`) and the tile origin are the caller's
-    to add, because they are traced values and this is not.
-
-        column(i) = (i // 16) * 32 + ((i // 8) % 2) * 16 + i % 8   [+ klane * 8]
-
-    The three terms are the three nestings of the GEMM unroll read backwards.
-    `i // 16` picks the column sub-tile, 32 columns wide. `(i // 8) % 2` picks
-    which half of that sub-tile -- the unroll walks (sub-tile, half) pairs, so
-    the halves alternate every 8 elements. `i % 8` is the position inside a
-    lane's eight, and within a 16-row WMMA block a lane holds rows
-    `klane * 8 + si`, which is where the caller's `klane * 8` comes from.
-
-    The consequence worth naming: **within each group of eight only `i % 8`
-    varies**, so those eight are eight *contiguous* columns and a masked read
-    of them is one v8 load rather than a gather. Three call sites in the
-    forward -- the KV tail mask, bias, and dropout -- and one in `bwd_dq` had
-    each open-coded the expression with a paragraph of this comment attached.
-    """
-    return (i // 16) * 32 + ((i // 8) % 2) * 16 + i % 8
-
-
 def load_geom(width, vec_width, block_size, rows):
     """Cooperative-load geometry: `(threads_per_row, rows_per_batch, batches, needs_guard)`.
 
@@ -260,30 +214,23 @@ def load_geom(width, vec_width, block_size, rows):
 # LDS access, split for honest alignment
 # --------------------------------------------------------------------------
 #
-# The two functions below exist only to avoid over-promising alignment, which
-# is a property of RDNA's LDS instruction selection rather than of attention,
-# and is why they live in the arch module.
-
-
-def lds_load_v8(lds_ptr, lds_idx, v4_type):
-    """Load 8 half-precision elements from LDS as two honest 8-byte accesses.
-
-    **Not one v8 load.** K/V rows are `K_STRIDE * 2` bytes apart, so these
-    addresses are only guaranteed 8-byte aligned. `fly.ptr_load` emits no
-    alignment attribute, so LLVM falls back to the vector type's ABI
-    alignment -- 16 B for v8f16, 32 B for v16f16 -- and that over-promise makes
-    the backend select `ds_load_b128` on addresses that are not 16-byte
-    aligned. Measured 2.2x slower (92 -> 39 TFLOPS), and undefined behaviour
-    besides. Two v4f16 accesses carry a truthful `align 8` and fold back into
-    `ds_load2_b64`.
-    """
-    lo = fx.ptr_load(lds_ptr + fx.Int32(lds_idx), result_type=v4_type)
-    hi = fx.ptr_load(lds_ptr + fx.Int32(lds_idx + 4), result_type=v4_type)
-    return Vec(lo).shuffle(Vec(hi), [0, 1, 2, 3, 4, 5, 6, 7]).ir_value()
+# The function below exists only to avoid over-promising alignment, which is
+# a property of RDNA's LDS instruction selection rather than of attention, and
+# is why it lives in the arch module.
 
 
 def lds_store_vx(lds_ptr, vec, lds_idx, vec_width):
-    """Store `vec_width` half elements to LDS in 8-byte pieces. See `lds_load_v8`."""
+    """Store `vec_width` half elements to LDS in 8-byte pieces.
+
+    **Not one wide store.** Padded LDS rows are `(width + 4) * 2` bytes apart,
+    so these addresses are only guaranteed 8-byte aligned. `fly.ptr_store`
+    emits no alignment attribute, so LLVM falls back to the vector type's ABI
+    alignment -- 16 B for v8f16 -- and that over-promise makes the backend
+    select a 16-byte LDS access on addresses that are not 16-byte aligned:
+    undefined behaviour, and 2.2x slower when it happened to a read. v4f16
+    pieces carry a truthful `align 8`. (The layout-API copies keep the same
+    promise: `flex_gemm` reads A through an 8-byte copy atom, and `fx.copy`
+    needs `retile`, see `flex_gemm._store_block`.)"""
     v = Vec(vec)
     for _i in range_constexpr(vec_width // 4):
         part = v.shuffle(v, [_i * 4, _i * 4 + 1, _i * 4 + 2, _i * 4 + 3])
@@ -558,11 +505,6 @@ class Aperture:
         one, and those two are equal today only by coincidence.
         """
         lds_store_vx(lds_ptr, vec, self.lds_index(row, col), width)
-
-    def from_lds(self, lds_ptr, row, col):
-        """The 8 contiguous elements at (row, col) -- one WMMA operand."""
-        v4 = Vec.make_type(4, self.cols.elem_dtype)
-        return lds_load_v8(lds_ptr, self.lds_index(row, col), v4)
 
     def read_v8(self, fetch, row, col, row_ok):
         """One WMMA operand from VRAM at (row, col), fully masked.

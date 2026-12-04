@@ -20,6 +20,9 @@ summation order, no WMMA layout in it), the LSE and delta loads, global loads
 and the schedule.
 """
 
+import math
+from dataclasses import dataclass
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu
@@ -29,16 +32,12 @@ import fmha_utils as fmha
 import flyc_polyfill as common_utils
 from philox import Philox
 
-from . import flex_gemm
-from . import flex_gemm_layout as flm
+from . import flex_gemm_layout as flex_gemm
 from . import host
-from . import softmax
-from . import softmax_dq
 from . import softmax_dq_layout
 from . import softmax_layout
 from . import tensor_io
 from . import utils
-from .dq import dq_traits
 from .flex_gemm_layout import (
     gemm_load,
     gemm_load_plan,
@@ -52,6 +51,133 @@ from .flex_gemm_layout import (
 KERNEL_NAME = "fmha_bwd_dq_gfx1201_kernel"
 WAVE = flex_gemm.WAVE
 MMA = flex_gemm.MMA
+LDS_BYTES = 65536
+
+
+@dataclass(frozen=True)
+class DqTraits:
+    """Everything one build fixes. Frozen Python values; the GEMMs derive from it."""
+    head_dim: int            # BLOCK_DMODEL: one tile serves QK and V/O
+    padded: bool
+    causal: bool             # a band (causal types 1-3: the kernel sees 3)
+    bias: bool
+    dropout: bool
+    dtype: str
+    block_n: int
+    num_waves: int
+    shards: int              # waves sharing a Q row sub-tile, a head-dim slice each
+    block_size: int
+    kt_transposed: bool      # K^T loaded transposed (knob arm) or derived from K
+    kv_prefetch_dist: int    # 0, or 1 (knob arm): K/V(j+1) carried across the back edge
+    kv_addr_hoist: bool
+    lpt_tile_order: bool
+    fp_mode: str
+    sched_strategy: str
+    philox_width: int
+    sm_scale: float
+
+    @property
+    def slice(self):
+        """Head-dim columns a wave owns: its contraction in S and dP, its dQ columns."""
+        return self.head_dim // self.shards
+
+    @property
+    def block_m(self):
+        return MMA * (self.num_waves // self.shards)
+
+    def gemms(self):
+        """(S, dP, dQ): K at LDS 0, V after it, then K^T if loaded transposed."""
+        s = flex_gemm.trait_ab(self.dtype,
+                               rows=self.block_n,
+                               width=self.head_dim,
+                               k=self.slice,
+                               lds_base=0,
+                               threads=self.block_size)
+        dp = flex_gemm.trait_ab(self.dtype,
+                                rows=self.block_n,
+                                width=self.head_dim,
+                                k=self.slice,
+                                lds_base=s.a.tile_elems,
+                                threads=self.block_size)
+        if self.kt_transposed:
+            dq = flex_gemm.trait_tb(self.dtype,
+                                    rows=self.block_n,
+                                    cols=self.head_dim,
+                                    out=self.slice,
+                                    lds_base=dp.a.lds_base + dp.a.tile_elems,
+                                    waves=self.num_waves)
+        else:
+            dq = flex_gemm.trait_tb(self.dtype,
+                                    rows=self.block_n,
+                                    cols=self.head_dim,
+                                    out=self.slice,
+                                    derived_from=s.a)
+        return s, dp, dq
+
+    def reduction(self):
+        """(f32 per wave, aliases V, byte offset, LDS elements of its own): the
+        shards' S + dP scratch, one private slot per wave. It aliases V's tile
+        when it fits (V is dead after the dP GEMM; K is not), at the price of a
+        barrier before it."""
+        s, dp, dq = self.gemms()
+        f32_per_wave = 2 * (self.block_n // MMA) * 8 * WAVE
+        total = self.num_waves * f32_per_wave
+        aliases_v = self.shards == 1 or total * 4 <= dp.a.tile_elems * 2
+        end = dp.a.lds_base + dp.a.tile_elems + (dq.a.tile_elems if self.kt_transposed else 0)
+        own = 0 if aliases_v else (total * 4 + 1) // 2
+        byte0 = (dp.a.lds_base if aliases_v else end) * 2
+        return f32_per_wave, aliases_v, byte0, own
+
+    @property
+    def lds_elems(self):
+        s, dp, dq = self.gemms()
+        end = dp.a.lds_base + dp.a.tile_elems + (dq.a.tile_elems if self.kt_transposed else 0)
+        return end + self.reduction()[3]
+
+
+def dq_traits(meta, knobs):
+    """The body's traits for a resolved (meta, knobs) pair."""
+    hd = meta.block_dmodel
+    shards = knobs.shards
+    num_waves = knobs.num_waves
+    block_n = knobs.block_n
+    assert hd % 16 == 0 and 16 <= hd <= 512, f"dQ serves head dims 16-512 in steps of 16, got {hd}"
+    assert meta.dtype_str in ("f16", "bf16"), meta.dtype_str
+    assert block_n in (16, 32), f"dQ supports BLOCK_N 16 or 32, got {block_n}"
+    # A slice that is not a multiple of 16 would silently drop part of the
+    # contraction.
+    assert num_waves % shards == 0, f"num_waves ({num_waves}) must be a multiple of shards ({shards})"
+    assert hd % shards == 0 and (hd // shards) % MMA == 0, (hd, shards)
+    assert knobs.block_m == MMA * (num_waves // shards), (knobs.block_m, num_waves, shards)
+    assert knobs.kt_lds_layout in ("scalar", "transposed"), knobs.kt_lds_layout
+    assert knobs.kv_prefetch_dist in (0, 1), knobs.kv_prefetch_dist
+    block_size = knobs.flat_work_group_size or num_waves * WAVE
+    assert block_size == num_waves * WAVE, f"flat_work_group_size {block_size} contradicts {num_waves} waves"
+    assert not (meta.bias and meta.causal), "bias and causal are mutually exclusive, as in the forward"
+    sm_scale = 1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale
+    tr = DqTraits(head_dim=hd,
+                  padded=bool(meta.padded_head),
+                  causal=meta.causal,
+                  bias=bool(meta.bias),
+                  dropout=bool(meta.dropout),
+                  dtype=meta.dtype_str,
+                  block_n=block_n,
+                  num_waves=num_waves,
+                  shards=shards,
+                  block_size=block_size,
+                  kt_transposed=knobs.kt_lds_layout == "transposed",
+                  kv_prefetch_dist=knobs.kv_prefetch_dist,
+                  kv_addr_hoist=bool(knobs.kv_addr_hoist),
+                  lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
+                  fp_mode=knobs.fp_mode,
+                  sched_strategy="" if knobs.sched_strategy is None else knobs.sched_strategy,
+                  philox_width=knobs.philox_width,
+                  sm_scale=sm_scale)
+    assert tr.lds_elems * 2 <= LDS_BYTES, (f"LDS tile is {tr.lds_elems * 2} B, over the 64 KiB workgroup cap "
+                                           f"(head dim {hd}, BLOCK_N {block_n}, {num_waves} waves, "
+                                           f"{shards} shards, kt_lds_layout {knobs.kt_lds_layout!r})")
+    return tr
+
 
 
 def build_dq_layout_module_primary(meta, knobs):
@@ -60,15 +186,7 @@ def build_dq_layout_module_primary(meta, knobs):
     tr = dq_traits(meta, knobs)
     sg, dpg, dqg = tr.gemms()
     red_f32_per_wave, red_aliases_v, red_byte0, _ = tr.reduction()
-    tag = 'dq_layout_' + flex_gemm.cache_tag(tr,
-                                             flex_gemm,
-                                             flm,
-                                             softmax,
-                                             softmax_dq,
-                                             softmax_dq_layout,
-                                             softmax_layout,
-                                             tensor_io,
-                                             utils)
+    tag = 'dq_layout_' + flex_gemm.cache_tag(tr, flex_gemm, softmax_dq_layout, softmax_layout, tensor_io, utils)
     elem = flex_gemm.elem_type(tr.dtype)
     block_n = tr.block_n
     block_m = tr.block_m
@@ -181,9 +299,9 @@ def build_dq_layout_module_primary(meta, knobs):
         lds_byte_base = fx.as_ir_value(fx.ptrtoint(lds_kv))
 
         # Lane geometry: wave = (Q row sub-tile, shard); within it, the lane's
-        # place in the WMMA is the atom's (`flm.Lane`).
+        # place in the WMMA is the atom's (`flex_gemm.Lane`).
         tid, wave_id, lane, _, _ = utils.wave_lanes(WAVE)
-        lanes = flm.Lane(tr.dtype, lane)
+        lanes = flex_gemm.Lane(tr.dtype, lane)
         q_tile_in_block = wave_id // shards
         shard_id = wave_id % shards
         wave_q_offset = q_tile_in_block * MMA
@@ -261,7 +379,7 @@ def build_dq_layout_module_primary(meta, knobs):
 
         # ---- Q and dO: resident B packs of the wave's slice, one Q row a lane ----
         # The lane's Q row and its columns per k-step (dO's are the same).
-        q_n, q_k = flm.b_coords(sg, lanes)
+        q_n, q_k = flex_gemm.b_coords(sg, lanes)
         q_row = start_q + wave_q_offset + q_n[0]
         q_row_i32 = fx.Int32(q_row)
         # Rows within the tile: the 64-bit offset stays small.
@@ -300,7 +418,7 @@ def build_dq_layout_module_primary(meta, knobs):
             ctx.store_db = ((fx.Int64(stride_db_batch) != fx.Int64(0))
                             | (fx.Int64(stride_db_head) != fx.Int64(0))
                             | (fx.Int64(stride_db_seq_q) != fx.Int64(0)))
-        q_packs, _ = flm.resident_packs(sg,
+        q_packs, _ = flex_gemm.resident_packs(sg,
                                         q_ap,
                                         fetch_q,
                                         None,
@@ -308,7 +426,7 @@ def build_dq_layout_module_primary(meta, knobs):
                                         q_k,
                                         col0=shard_off,
                                         gates=[_q_gate])
-        do_packs, _ = flm.resident_packs(dpg,
+        do_packs, _ = flex_gemm.resident_packs(dpg,
                                          do_ap,
                                          fetch_do,
                                          None,
@@ -340,7 +458,7 @@ def build_dq_layout_module_primary(meta, knobs):
         sm_scale_v = Vec.from_elements([sm_scale], fx.Float32).broadcast_to(8).ir_value()
         # The KV column of each S value in the tile at `kv` (S^T's A rows),
         # flattened, in kv's type; emitted where the hooks ask.
-        ctx.s_cols = lambda qt, kv: [c for o in flm.acc_coords(sg, lanes, qt, kv) for c in o]
+        ctx.s_cols = lambda qt, kv: [c for o in flex_gemm.acc_coords(sg, lanes, qt, kv) for c in o]
         ctx.seqlen_k = seqlen_k_i32
         ctx.q_row = q_row
         ctx.q_row_i32s = [q_row_i32]
@@ -472,7 +590,7 @@ def build_dq_layout_module_primary(meta, knobs):
         def write_dq(row, col, val):
             tensor_io.store_vec(dq_ptr, dq_tile_base, dq_toff(row, col), val, elem)
 
-        flm.store_acc(fastmath,
+        flex_gemm.store_acc(fastmath,
                       ctx.dq,
                       sm_scale_v,
                       _q_in,
@@ -480,7 +598,7 @@ def build_dq_layout_module_primary(meta, knobs):
                       write_dq,
                       q_row_in_tile,
                       # dQ^T's A rows: each output tile's first head-dim column.
-                      [o[0] for o in flm.acc_coords(dqg, lanes, 0, shard_off)],
+                      [o[0] for o in flex_gemm.acc_coords(dqg, lanes, 0, shard_off)],
                       elem=elem)
 
     @flyc.jit

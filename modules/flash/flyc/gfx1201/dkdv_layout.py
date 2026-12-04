@@ -20,6 +20,9 @@ This file is also the layout bodies' entry: `build_dkdv_layout_module_primary`
 builds the body `tuning_dkdv.body` selects, this one or `dkdv_team_layout.py`.
 """
 
+import math
+from dataclasses import dataclass, replace
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
@@ -29,14 +32,11 @@ import fmha_utils as fmha
 import flyc_polyfill as common_utils
 from philox import Philox
 
-from . import flex_gemm
-from . import flex_gemm_layout as flm
+from . import flex_gemm_layout as flex_gemm
 from . import host
-from . import softmax_bwd as softmax_bwd_hw
 from . import softmax_bwd_layout as softmax_bwd
 from . import tensor_io
 from . import utils
-from .dkdv import dkdv_narrow_traits
 from .flex_gemm_layout import (
     gemm_ab_tile,
     gemm_load,
@@ -52,12 +52,116 @@ WAVE = flex_gemm.WAVE
 MMA = flex_gemm.MMA
 
 
+@dataclass(frozen=True)
+class DkdvNarrowTraits:
+    """Everything one build fixes. Frozen Python values; the GEMMs derive from it."""
+    head_dim: int
+    head_dim_v: int
+    padded: bool
+    causal: bool             # a band (causal types 1-3: the kernel sees 3)
+    bias: bool
+    dropout: bool
+    dtype: str
+    block_m: int             # Q rows per block: block_m / 16 sub-tiles
+    num_waves: int           # one per 16 KV rows
+    transposed: str          # Q^T / dO^T source: "tile" or "derived"
+    addr_hoist: bool
+    lpt_tile_order: bool
+    fp_mode: str
+    sched_strategy: str
+    philox_width: int
+    sm_scale: float
+
+    @property
+    def block_size(self):
+        return self.num_waves * WAVE
+
+    @property
+    def block_n(self):
+        return MMA * self.num_waves
+
+    def gemms(self):
+        """(S, dP, dV, dK). LDS: Q, [Q^T], dO, [dO^T], then LSE and Delta.
+        S and dP compute one 16-row sub-tile per call."""
+        s = flex_gemm.trait_ab(self.dtype,
+                               rows=self.block_m,
+                               width=self.head_dim,
+                               k=self.head_dim,
+                               lds_base=0,
+                               threads=self.block_size)
+        s = replace(s, out=MMA)
+        qt = _transposed(self, rows=s.a, cols=self.head_dim, lds_base=s.a.tile_elems)
+        dp_base = qt.a.tile_elems if self.transposed == "tile" else 0
+        dp = flex_gemm.trait_ab(self.dtype,
+                                rows=self.block_m,
+                                width=self.head_dim_v,
+                                k=self.head_dim_v,
+                                lds_base=s.a.tile_elems + dp_base,
+                                threads=self.block_size)
+        dp = replace(dp, out=MMA)
+        dv = _transposed(self, rows=dp.a, cols=self.head_dim_v, lds_base=dp.a.lds_base + dp.a.tile_elems)
+        return s, dp, dv, qt
+
+    @property
+    def lds_elems(self):
+        """(LSE/Delta base, total), in 16-bit elements: the f32 rows 16-byte aligned."""
+        s, dp, dv, _ = self.gemms()
+        end = dv.a.lds_base + dv.a.tile_elems if self.transposed == "tile" else dp.a.lds_base + dp.a.tile_elems
+        rowq = (end + 7) // 8 * 8
+        return rowq, (rowq + 4 * self.block_m + 7) // 8 * 8
+
+
+def _transposed(tr, *, rows, cols, lds_base):
+    """A^T of a row-major tile `rows` (a `RowA`): tr-loaded into its own LDS tile,
+    or derived on read from `rows`."""
+    if tr.transposed == "tile":
+        return flex_gemm.trait_tb(tr.dtype,
+                                  rows=tr.block_m,
+                                  cols=cols,
+                                  out=cols,
+                                  lds_base=lds_base,
+                                  waves=tr.num_waves)
+    return flex_gemm.trait_tb(tr.dtype, rows=tr.block_m, cols=cols, out=cols, derived_from=rows)
+
+
+def dkdv_narrow_traits(meta, knobs):
+    """The narrow body's traits for a resolved (meta, knobs) pair; asserts the
+    knobs select this body."""
+    hd = meta.block_dmodel
+    hdv = meta.block_dmodel_v
+    assert not knobs.split_head_dim, "split_head_dim: the team body, not the narrow one"
+    assert knobs.contraction_shards == 1, knobs.contraction_shards
+    assert knobs.transposed_source in ("tile", "derived"), knobs.transposed_source
+    assert hd % 16 == 0 and hd > 0 and hdv % 16 == 0 and hdv > 0, (hd, hdv)
+    assert knobs.block_m % MMA == 0 and knobs.block_m > 0, knobs.block_m
+    assert knobs.num_waves >= 1, knobs.num_waves
+    assert meta.dtype_str in ("f16", "bf16"), meta.dtype_str
+    assert not (meta.bias and meta.causal), "bias and causal are mutually exclusive, as in the forward"
+    return DkdvNarrowTraits(head_dim=hd,
+                            head_dim_v=hdv,
+                            padded=bool(meta.padded_head),
+                            causal=bool(meta.causal_type),
+                            bias=bool(meta.bias),
+                            dropout=bool(meta.dropout),
+                            dtype=meta.dtype_str,
+                            block_m=knobs.block_m,
+                            num_waves=knobs.num_waves,
+                            transposed=knobs.transposed_source,
+                            addr_hoist=bool(knobs.addr_hoist),
+                            lpt_tile_order=bool(knobs.lpt_tile_order),
+                            fp_mode=knobs.fp_mode,
+                            sched_strategy=knobs.sched_strategy,
+                            philox_width=knobs.philox_width,
+                            sm_scale=1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale)
+
+
+
 def build_dkdv_narrow_layout_module_primary(meta, knobs):
     """`dkdv.build_dkdv_narrow_module_primary` on `flex_gemm_layout`: the same
     traits, kernel name, launch ABI and call interface."""
     tr = dkdv_narrow_traits(meta, knobs)
     s_gemm, dp_gemm, dv_gemm, dk_gemm = tr.gemms()
-    tag = 'dkdv_narrow_layout_' + flex_gemm.cache_tag(tr, flex_gemm, flm, softmax_bwd, softmax_bwd_hw, tensor_io, utils)
+    tag = 'dkdv_narrow_layout_' + flex_gemm.cache_tag(tr, flex_gemm, softmax_bwd, tensor_io, utils)
     elem = flex_gemm.elem_type(tr.dtype)
     block_m = tr.block_m
     block_n = tr.block_n
@@ -176,9 +280,9 @@ def build_dkdv_narrow_layout_module_primary(meta, knobs):
         ctx.rowq_byte0 = rowq_base * 2
 
         # A wave owns 16 KV rows; within it, the lane's place in the WMMA is
-        # the atom's (`flm.Lane`).
+        # the atom's (`flex_gemm.Lane`).
         tid, wave_id, lane, _, _ = utils.wave_lanes(WAVE)
-        lanes = flm.Lane(tr.dtype, lane)
+        lanes = flex_gemm.Lane(tr.dtype, lane)
 
         # Grid (kv tile, head_k, batch), the KV tile fastest: a low KV tile is
         # visited by nearly every Q block under causal, a high one by few, so
@@ -237,8 +341,8 @@ def build_dkdv_narrow_layout_module_primary(meta, knobs):
         # This wave's 16 KV rows: the lane's is its resident B row, and its
         # K (V) columns per k-step. The wave owns every head-dim column of its
         # dK and dV.
-        kv_n, k_cols = flm.b_coords(s_gemm, lanes)
-        _, v_cols = flm.b_coords(dp_gemm, lanes)
+        kv_n, k_cols = flex_gemm.b_coords(s_gemm, lanes)
+        _, v_cols = flex_gemm.b_coords(dp_gemm, lanes)
         kv_row_in_tile = wave_id * fx.Index(MMA) + kv_n[0]
         ctx.kv_row = start_k + kv_row_in_tile
         ctx.kv_row_i32 = start_k_i32 + fx.Int32(wave_id) * fx.Int32(MMA) + fx.Int32(kv_n[0])
@@ -255,8 +359,8 @@ def build_dkdv_narrow_layout_module_primary(meta, knobs):
         # ---- K and V: resident B packs, read as the forward reads Q ----
         # The Index-typed row for the bound, once (an early i32 copy measured 6%).
         _kv_in, _kv_safe = k_ap.rows.gate(ctx.kv_row, kv_row_in_tile)
-        k_packs = flm.resident_row(s_gemm, k_ap, fetch_k, _kv_in, _kv_safe, k_cols)
-        v_packs = flm.resident_row(dp_gemm, v_ap, fetch_v, _kv_in, _kv_safe, v_cols)
+        k_packs = flex_gemm.resident_row(s_gemm, k_ap, fetch_k, _kv_in, _kv_safe, k_cols)
+        v_packs = flex_gemm.resident_row(dp_gemm, v_ap, fetch_v, _kv_in, _kv_safe, v_cols)
 
         # ---- Q and dO: staging plans (transposed: which 16x16 block a wave loads) ----
         if const_expr(tr.transposed == "tile"):
@@ -315,8 +419,8 @@ def build_dkdv_narrow_layout_module_primary(meta, knobs):
         ctx.seqlen_k = seqlen_k_i32
         # The Q rows of S's values in the sub-tile at `qs` (S's A rows), Int32:
         # global, and within the block (LSE, Delta in LDS).
-        ctx.q_rows = lambda qs: flm.acc_coords(s_gemm, lanes, 0, ctx.q_row0 + fx.Int32(qs))[0]
-        ctx.l_rows = lambda qs: flm.acc_coords(s_gemm, lanes, 0, fx.Int32(qs))[0]
+        ctx.q_rows = lambda qs: flex_gemm.acc_coords(s_gemm, lanes, 0, ctx.q_row0 + fx.Int32(qs))[0]
+        ctx.l_rows = lambda qs: flex_gemm.acc_coords(s_gemm, lanes, 0, fx.Int32(qs))[0]
         s_read = gemm_read_plan(s_gemm, lanes)
         dp_read = gemm_read_plan(dp_gemm, lanes)
         dv_read = gemm_read_plan(dv_gemm, lanes)
@@ -408,7 +512,7 @@ def build_dkdv_narrow_layout_module_primary(meta, knobs):
             tensor_io.store_vec(dv_ptr, dv_base, dv_toff(row, col), val, elem)
 
         # dK^T's and dV^T's A rows: each output tile's first head-dim column.
-        flm.store_kv_grads(fastmath,
+        flex_gemm.store_kv_grads(fastmath,
                            ctx.dk,
                            ctx.dv,
                            ctx.kv_row_i32 < seqlen_k_i32,
@@ -416,8 +520,8 @@ def build_dkdv_narrow_layout_module_primary(meta, knobs):
                            (utils.Aperture(qk_cols), write_dk),
                            (utils.Aperture(vo_cols), write_dv),
                            kv_row_in_tile,
-                           [o[0] for o in flm.acc_coords(dk_gemm, lanes, 0)],
-                           [o[0] for o in flm.acc_coords(dv_gemm, lanes, 0)],
+                           [o[0] for o in flex_gemm.acc_coords(dk_gemm, lanes, 0)],
+                           [o[0] for o in flex_gemm.acc_coords(dv_gemm, lanes, 0)],
                            elem=elem)
 
     @flyc.jit
