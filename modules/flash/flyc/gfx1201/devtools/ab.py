@@ -1,0 +1,270 @@
+# Copyright © 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+"""Bit-for-bit A/B of two trees' gfx1201 kernels, built through the dispatchers.
+
+    AOTRITON_FLYDSL_KERNEL_ROOT=<FlyDSL tree> python ab.py run \\
+        --out /tmp/new --gpus 0,1,2,3
+    AOTRITON_FLYDSL_KERNEL_ROOT=<FlyDSL tree> python ab.py run \\
+        --out /tmp/old --gpus 0,1,2,3 --flyc <other tree>/modules/flash/flyc
+    python ab.py compare /tmp/old /tmp/new
+
+`run` builds every case through `tuning_<kernel>.plan` and `.builder` of the
+`--flyc` tree (default: this one), launches it once on inputs that depend only
+on the case's name, and saves the outputs, NaN-filled beforehand (slack
+columns included), as `<out>/<case>.pt`. Run both trees with this file, so the
+inputs match. `compare` reports, per kernel, how many cases are bit-for-bit
+equal (NaN payloads included) and which differ.
+
+The cases: `isa.py`'s build matrix (every head dim of the ladders, each
+feature in bf16 and f16, the knob arms), plus, per head dim, bottom-right
+causal, a numeric window under the bottom-right diagonal, and a compact
+varlen batch (plain, BHSS bias, dropout). Shapes are ragged (Sq 157, Sk 211:
+tails and rows without keys) with GQA (Hq 4, Hk 2); dQ and dK/dV take random
+LSE and Delta, one LSE row +inf.
+
+Use it to check a change that must not move numerics (a refactor, a port, a
+schedule change claimed exact). The compiled ISA of the two trees may differ;
+this compares what the kernels compute.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FLYC = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+
+import isa  # noqa: E402
+
+KERNELS = isa.KERNELS
+SQ, SK, H, HK = 157, 211, 4, 2
+SEQS = ((61, 97), (157, 13), (1, 211), (40, 40))
+WINDOW = (37, 11)
+
+
+def cases(kernels):
+    """Every case of `kernels`: `isa.matrix(kernel, 'full')` plus the extras."""
+    out = []
+    for kernel in kernels:
+        out.extend(isa.matrix(kernel, 'full'))
+        dims = isa.DKDV_HEAD_DIMS if kernel == 'dkdv' else isa.HEAD_DIMS
+        base = dict(kernel=kernel, dtype='bf16', bias=False, dropout=False, padded=False)
+        for hd in dims:
+            out.append(dict(base, hd=hd, causal_type=2))
+            out.append(dict(base, hd=hd, causal_type=3, window=WINDOW))
+            out.append(dict(base, hd=hd, causal_type=0, varlen=True))
+            out.append(dict(base, hd=hd, causal_type=0, varlen=True, bias=True))
+            out.append(dict(base, hd=hd, causal_type=2, varlen=True, dropout=True))
+    return out
+
+
+def case_name(b):
+    name = isa.build_name(b)
+    if b.get('window'):
+        name += '_w{}.{}'.format(*b['window'])
+    if b.get('varlen'):
+        name += '_varlen'
+    return name
+
+
+def run_case(b, out):
+    import torch
+
+    import fmha_utils as fmha
+    from fmha_meta import FmhaInputMetadata
+
+    dispatcher = __import__(f"tuning_{b['kernel']}")
+    hd = b['hd']
+    head_dim = hd - 5 if b['padded'] else hd
+    hdv = b.get('head_dim_v')
+    head_dim_v = hdv if hdv and b['kernel'] == 'fwd' else (hdv - 5 if b['padded'] else hdv) if hdv else head_dim
+    meta = FmhaInputMetadata(num_heads=H,
+                             block_dmodel=None,
+                             head_dim=head_dim,
+                             head_dim_v=head_dim_v,
+                             dtype_str=b['dtype'],
+                             causal_type=b['causal_type'],
+                             bias=b['bias'],
+                             dropout=b['dropout'])
+    meta, knobs = dispatcher.plan('gfx1201', meta, overrides=b.get('overrides') or None)
+    fn = dispatcher.builder('gfx1201', meta, knobs)
+    dt = torch.bfloat16 if b['dtype'] == 'bf16' else torch.float16
+    gen = torch.Generator(device='cuda')
+    gen.manual_seed(int(hashlib.sha256(case_name(b).encode()).hexdigest()[:15], 16))
+
+    def randn(*shape, dtype=dt):
+        return torch.randn(*shape, device='cuda', dtype=dtype, generator=gen)
+
+    if b.get('varlen'):
+        lq = [a for a, _ in SEQS]
+        lk = [c for _, c in SEQS]
+        cu_q = [0]
+        cu_k = [0]
+        for a, c in SEQS:
+            cu_q.append(cu_q[-1] + a)
+            cu_k.append(cu_k[-1] + c)
+        varlen = fmha.varlen_compact(torch.tensor(cu_q, device='cuda', dtype=torch.int32),
+                                     torch.tensor(cu_k, device='cuda', dtype=torch.int32),
+                                     max(lq),
+                                     max(lk),
+                                     lse_tokens=sum(lq))
+        batch, nseq, sq_t, sk_t, mq, mk = 1, len(SEQS), cu_q[-1], cu_k[-1], max(lq), max(lk)
+        kw = dict(num_seqlens=nseq, varlen=varlen)
+        z = nseq
+    else:
+        batch, sq_t, sk_t, mq, mk = 2, SQ, SK, SQ, SK
+        kw = dict(varlen=fmha.varlen_dense(principal_diagonal=fmha.VARLEN_PRINCIPAL_DIAGONAL_BOTTOM_RIGHT)
+                  if b.get('window') else None)
+        z = batch
+    kw['seqlen_k'] = mk
+    if b.get('window'):
+        kw['window'] = tuple(b['window'])
+
+    def tensor(heads, rows, d, width=None):
+        # The D pitch covers ceil8(d): allocate it padded and slice.
+        w = -(-max(d, width or d) // 8) * 8
+        return randn(batch, heads, rows, w)[..., :d]
+
+    def nan_like(heads, rows, d):
+        w = -(-d // 8) * 8
+        return torch.full((batch, heads, rows, w), float('nan'), device='cuda', dtype=dt)
+
+    if b['bias']:
+        kw['bias'] = randn(z, H, mq, mk)
+    if b['dropout']:
+        kw.update(dropout_p=0.2,
+                  philox_seed=0x123456789ABCDEF0,
+                  philox_offset1=torch.tensor([1000], dtype=torch.int64, device='cuda'),
+                  philox_offset2=77)
+    saved = {}
+    if b['kernel'] == 'fwd':
+        q, k = tensor(H, sq_t, head_dim), tensor(HK, sk_t, head_dim)
+        v = tensor(HK, sk_t, head_dim_v, head_dim)
+        o = nan_like(H, sq_t, head_dim_v)
+        lse = torch.full((batch * H, sq_t), float('nan'), device='cuda')
+        fn(q, k, v, o[..., :head_dim_v], batch, mq, lse=lse, **kw)
+        saved.update(o=o, lse=lse)
+    else:
+        lse = randn(batch * H, sq_t, dtype=torch.float32) * 0.5 + 4.0
+        lse[0, 3] = float('inf')
+        delta = randn(batch * H, sq_t, dtype=torch.float32)
+        q, do = tensor(H, sq_t, head_dim), tensor(H, sq_t, head_dim_v)
+        k, v = tensor(HK, sk_t, head_dim), tensor(HK, sk_t, head_dim_v)
+        if b['kernel'] == 'dq':
+            dq = nan_like(H, sq_t, head_dim)
+            if b['bias']:
+                kw['dbias'] = torch.full_like(kw['bias'], float('nan'))
+                saved['dbias'] = kw['dbias']
+            fn(q, k, v, do, dq[..., :head_dim], lse, delta, batch, mq, **kw)
+            saved['dq'] = dq
+        else:
+            dk = nan_like(HK, sk_t, head_dim)
+            dv = nan_like(HK, sk_t, head_dim_v)
+            fn(q, k, v, do, dk[..., :head_dim], dv[..., :head_dim_v], lse, delta, batch, mq, **kw)
+            saved.update(dk=dk, dv=dv)
+    torch.cuda.synchronize()
+    torch.save({n: t.cpu() for n, t in saved.items()}, os.path.join(out, case_name(b) + '.pt'))
+
+
+def worker(flyc, out, kernels, shard, nshards):
+    sys.path.insert(0, flyc)
+    sys.path.append(os.environ['AOTRITON_FLYDSL_KERNEL_ROOT'])
+    os.environ['FLYDSL_RUNTIME_ENABLE_CACHE'] = '0'
+    failed = 0
+    for i, b in enumerate(cases(kernels)):
+        if i % nshards != shard:
+            continue
+        try:
+            run_case(b, out)
+        except Exception:
+            failed += 1
+            print(f'FAILED {case_name(b)}', flush=True)
+            traceback.print_exc()
+    sys.exit(1 if failed else 0)
+
+
+def run(flyc, out, kernels, gpus, per_gpu):
+    os.makedirs(out, exist_ok=True)
+    jobs = len(gpus) * per_gpu
+    procs = []
+    for s in range(jobs):
+        env = dict(os.environ, HIP_VISIBLE_DEVICES=gpus[s % len(gpus)])
+        log = open(os.path.join(out, f'worker{s}.log'), 'w')
+        cmd = [sys.executable, __file__, 'worker', '--flyc', flyc, '--out', out,
+               '--kernels', json.dumps(kernels), '--shard', str(s), '--nshards', str(jobs)]
+        procs.append(subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=flyc))
+    rcs = [p.wait() for p in procs]
+    n = len(cases(kernels))
+    done = sum(1 for f in os.listdir(out) if f.endswith('.pt'))
+    print(f'{done}/{n} cases saved to {out}' + ('' if not any(rcs) else ' (failures: see worker*.log)'))
+    return not any(rcs)
+
+
+def compare(a, b):
+    import torch
+
+    names = sorted(f[:-3] for f in os.listdir(a) if f.endswith('.pt'))
+    counts = {}
+    differ = []
+    for n in names:
+        kernel = n.split('_')[0]
+        same, total = counts.get(kernel, (0, 0))
+        pb = os.path.join(b, n + '.pt')
+        ok = os.path.exists(pb)
+        if ok:
+            ta, tb = torch.load(os.path.join(a, n + '.pt')), torch.load(pb)
+            ok = ta.keys() == tb.keys()
+            for key in ta if ok else ():
+                x, y = ta[key], tb[key]
+                bits = {2: torch.int16, 4: torch.int32}[x.element_size()]
+                if x.shape != y.shape or not torch.equal(x.view(bits), y.view(bits)):
+                    ok = False
+        counts[kernel] = (same + ok, total + 1)
+        if not ok:
+            differ.append(n)
+    for kernel, (same, total) in sorted(counts.items()):
+        print(f'{kernel}: {same}/{total} bit-for-bit')
+    for n in differ:
+        print(f'DIFFERENT {n}')
+    missing = sorted(set(f[:-3] for f in os.listdir(b) if f.endswith('.pt')) - set(names))
+    for n in missing:
+        print(f'ONLY IN {b}: {n}')
+    return not differ and not missing
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest='cmd', required=True)
+    r = sub.add_parser('run')
+    r.add_argument('--out', required=True)
+    r.add_argument('--kernel', default='all', choices=KERNELS + ('all',))
+    r.add_argument('--flyc', default=FLYC, help='the modules/flash/flyc directory whose kernels to build')
+    r.add_argument('--gpus', default='0', help='HIP device ids, one worker set per id')
+    r.add_argument('--per_gpu', type=int, default=4, help='worker processes per GPU')
+    w = sub.add_parser('worker')
+    w.add_argument('--flyc', required=True)
+    w.add_argument('--out', required=True)
+    w.add_argument('--kernels', required=True)
+    w.add_argument('--shard', type=int, required=True)
+    w.add_argument('--nshards', type=int, required=True)
+    c = sub.add_parser('compare')
+    c.add_argument('a')
+    c.add_argument('b')
+    a = p.parse_args()
+    if a.cmd == 'worker':
+        worker(a.flyc, a.out, json.loads(a.kernels), a.shard, a.nshards)
+    elif a.cmd == 'run':
+        kernels = list(KERNELS if a.kernel == 'all' else (a.kernel,))
+        sys.exit(0 if run(os.path.abspath(a.flyc), a.out, kernels, a.gpus.split(','), a.per_gpu) else 1)
+    else:
+        sys.exit(0 if compare(a.a, a.b) else 1)
+
+
+if __name__ == '__main__':
+    main()
