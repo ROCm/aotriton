@@ -126,15 +126,19 @@ def b_coords(t, lanes):
 
 # ---------------------------------------------------------------- B resident
 
-def resident_packs(t, ap, fetch, rows, rows_in_tile, k_cols, *, col0):
+def resident_packs(t, ap, fetch, rows, rows_in_tile, k_cols, *, col0, gates=None):
     """`flex_gemm.resident_packs` with the lane's columns from `b_coords`
     (`k_cols[ks]`): B packs from global, one v8 per k-step, columns past the
     head dim zeroed, a row past the end zeroed. Returns (packs[b][ks], in-bounds
-    flag per block)."""
+    flag per block). `gates`: per block, an `ap.rows.gate` result the caller
+    already holds (two tensors on one row: dQ's Q and dO); None gates here."""
     in_bounds = []
     packs = []
     for b in range_constexpr(t.b_tiles):
-        ok, safe = ap.rows.gate(rows[b], rows_in_tile[b])
+        if const_expr(gates is not None):
+            ok, safe = gates[b]
+        else:
+            ok, safe = ap.rows.gate(rows[b], rows_in_tile[b])
         row = []
         for ks in range_constexpr(t.k_steps):
             row.append(ap.read_v8(fetch, safe, col0 + k_cols[ks], ok))
@@ -258,6 +262,21 @@ def gemm_stream(t, plan, cols, lds, b_packs, accs=None, *, col0=0):
             for g in range_constexpr(groups):
                 for b in range_constexpr(t.b_tiles):
                     accs[b][o] = mma(lanes, ops.a(o, 2 * g + h), b_packs[b][2 * g + h], accs[b][o])
+    return accs
+
+
+def gemm_stream_plain(t, plan, cols, lds, b_packs, accs=None, *, col0=0):
+    """`flex_gemm.gemm_stream_plain`: a `TrLoadA` / `DerivedA` GEMM in plain
+    order, output tile outer, k-step inner, each A read right before its WMMAs,
+    no software pipelining (dQ's dQ GEMM). Returns accs[b][o]."""
+    accs = _zero_accs(t) if accs is None else [list(a) for a in accs]
+    ops = _Operands(t, plan, lds, col0)
+    lanes = plan.lanes
+    for o in range_constexpr(t.out_tiles):
+        for ks in range_constexpr(t.k_steps):
+            ops.read(o, ks)
+            for b in range_constexpr(t.b_tiles):
+                accs[b][o] = mma(lanes, ops.a(o, ks), b_packs[b][ks], accs[b][o])
     return accs
 
 
