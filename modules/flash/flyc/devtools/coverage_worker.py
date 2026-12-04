@@ -2,10 +2,11 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""One group of the gfx950 flyc coverage sweep, in one process. Run by `coverage_sweep.py`.
+"""One group of the flyc coverage sweep, in one process. Run by `coverage_sweep.py`.
 
 A group is `(kernel, head_dim, dtype, mask, feature)`; see `coverage_space`.
-This process discovers the group's candidate builds, then serves one pass:
+This process discovers the group's candidate builds (the policy's, then the
+arch's own from `<arch>/devtools/coverage_arch.py`), then serves one pass:
 
 - `compile`: build every candidate with `FLYDSL_COMPILE_ONLY=1` (set by the
   driver) so the JIT disk cache is warm before anything is timed.
@@ -27,6 +28,7 @@ cache key), `ROCM_PATH`; see `coverage_sweep.py`.
 
 import argparse
 import collections
+import importlib
 import json
 import math
 import os
@@ -35,11 +37,12 @@ import statistics
 import sys
 import time
 import traceback
+import weakref
 from dataclasses import asdict
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-_FLYC = _HERE.parents[1]
+_FLYC = _HERE.parent
 _KERNEL_DIR = _FLYC.parent / "kernel"
 sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_FLYC))
@@ -58,7 +61,20 @@ import tuning_fused_bwd  # noqa: E402
 import tuning_fwd  # noqa: E402
 from fmha_meta import CAUSAL_BOTTOM_RIGHT, CAUSAL_NONE, CAUSAL_WINDOW, FmhaInputMetadata  # noqa: E402
 
-ARCH = "gfx950"
+# Set by `main` from --arch: the arch name and its `coverage_arch` hooks.
+ARCH = None
+HOOKS = None
+
+
+def set_arch(arch):
+    global ARCH, HOOKS
+    ARCH = arch
+    HOOKS = importlib.import_module(f"{arch}.devtools.coverage_arch")
+
+
+def arch_module(name):
+    """`<arch>.<name>`: the arch's own tuning or kernel module."""
+    return importlib.import_module(f"{ARCH}.{name}")
 
 TORCH_DTYPE = {"bf16": torch.bfloat16, "fp16": torch.float16}
 
@@ -124,6 +140,7 @@ def marker(tag, payload=""):
 
 def emit(rec):
     rec.setdefault("ts", time.time())
+    rec.setdefault("arch", ARCH)
     space.append_record(OUT, rec)
 
 
@@ -155,41 +172,57 @@ _STAT_KEYS = ("vgpr_count",
               "private_segment_fixed_size")
 
 
-def compiled_stats(fn, module):
-    """Register/LDS/scratch numbers of `fn`'s compiled kernel, or None before its first launch."""
-    comp = getattr(module, "_COMPILED", None)
-    if comp is None or fn.__closure__ is None:
+def _compiled_in(fn, module):
+    """`fn`'s compiled function: in `module._COMPILED` keyed by an object `fn`
+    closes over (gfx950), or in a compiled cache `fn` closes over (gfx942)."""
+    if fn.__closure__ is None:
         return None
+    cells = []
     for cell in fn.__closure__:
         try:
-            obj = cell.cell_contents
+            cells.append(cell.cell_contents)
         except ValueError:
-            continue
-        try:
-            cf = comp.get(obj)
-        except TypeError:
-            continue
-        if cf is None:
-            continue
-        text = getattr(getattr(cf, "_keepalive", None), "_ir_text", None)
-        if not text:
-            return None
-        m = _META_RE.search(text)
-        if not m:
-            return None
-        stats = {}
-        for item in m.group(2).split(","):
-            if "=" not in item:
+            pass
+    comp = getattr(module, "_COMPILED", None)
+    if comp is not None:
+        for obj in cells:
+            try:
+                cf = comp.get(obj)
+            except TypeError:
                 continue
-            k, v = item.split("=", 1)
-            k = k.strip()
-            if k in _STAT_KEYS:
-                try:
-                    stats[k] = int(v.split(":")[0].strip())
-                except ValueError:
-                    pass
-        return stats
+            if cf is not None:
+                return cf
+    for obj in cells:
+        if isinstance(obj, (dict, weakref.WeakKeyDictionary)):
+            for cf in list(obj.values()):
+                if getattr(getattr(cf, "_keepalive", None), "_ir_text", None):
+                    return cf
     return None
+
+
+def compiled_stats(fn, module):
+    """Register/LDS/scratch numbers of `fn`'s compiled kernel, or None before its first launch."""
+    cf = _compiled_in(fn, module)
+    if cf is None:
+        return None
+    text = getattr(getattr(cf, "_keepalive", None), "_ir_text", None)
+    if not text:
+        return None
+    m = _META_RE.search(text)
+    if not m:
+        return None
+    stats = {}
+    for item in m.group(2).split(","):
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        k = k.strip()
+        if k in _STAT_KEYS:
+            try:
+                stats[k] = int(v.split(":")[0].strip())
+            except ValueError:
+                pass
+    return stats
 
 
 # ---------------------------------------------------------------------------
@@ -554,8 +587,8 @@ def policy_builds(group):
     """
     from aotriton.template_instantiation.ir.runtime_rules import builds
     from fmha_meta import RUNTIME_VALUES
-    from gfx950.tuning_fwd import plan as plan_tile
 
+    plan_tile = arch_module("tuning_fwd").plan
     found = builds(tuning_fwd.variants(ARCH, plan_tile(group_meta(group, BUILD_HEADS))), RUNTIME_VALUES)
     if len(found) == 1:
         return [("default", *found[0])]
@@ -563,31 +596,23 @@ def policy_builds(group):
 
 
 def fwd_candidates(group, cross_exact=False):
-    """The group's forward candidates. `cross_exact`: every geometry with the
-    exact KV walk both on and off, for sweeping where the walk should change."""
-    from gfx950.tuning_fwd import Gfx950Knobs, entry_plan
-
+    """The group's forward candidates. `cross_exact` (gfx950): every geometry
+    with the exact KV walk both on and off, for sweeping where the walk should change."""
     from aotriton.template_instantiation.ir.runtime_rules import overrides, overrides_at
     from fmha_meta import RUNTIME_VALUES
-    from gfx950.tuning_fwd import plan as plan_tile
 
+    tuning = arch_module("tuning_fwd")
+    entry_plan = tuning.entry_plan
     meta = group_meta(group, BUILD_HEADS)
+    planned_meta = tuning.plan(meta)
     # The policy's builds, then builds pinned past the per-call rules: a
     # candidate is one build, whatever the cell. The pinned ones take the D
     # floor the rules give this head dim, so they differ from the policy's
     # builds only in what they pin.
-    floor_rules = [r for r in tuning_fwd.variants(ARCH, plan_tile(meta)) if "hdim_qk_floor" in overrides(r)]
+    floor_rules = [r for r in tuning_fwd.variants(ARCH, planned_meta) if "hdim_qk_floor" in overrides(r)]
     floor = overrides_at(floor_rules, {"hdim_qk": group["hd"]}, RUNTIME_VALUES)
     variants = [(name, over) for name, _, over in policy_builds(group)]
-    variants.append(("exact_kv_tiles", dict(floor, exact_kv_tiles=True)))
-    walks = (("_exact", True), ("_padded", False)) if cross_exact else (("", None),)
-    for g in Gfx950Knobs._SUPPORTED_GEOMETRIES:
-        w, bm, bn, gr = g
-        for suffix, exact in walks:
-            pins = dict(floor, num_waves=w, block_m=bm, block_n=bn, head_dim_granule=gr)
-            if exact is not None:
-                pins["exact_kv_tiles"] = exact
-            variants.append((f"geom_w{w}_m{bm}_n{bn}_g{gr}{suffix}", pins))
+    variants += HOOKS.fwd_variants(planned_meta, floor, cross_exact)
     out, seen = [], {}
     for name, over in variants:
         try:
@@ -610,11 +635,12 @@ class SplitCandidate(Candidate):
     """Triton bwd_preprocess (delta) + flyc dK/dV + flyc dQ, each by its own policy.
 
     With `label`, a variant of it named `split:<label>`: the dK/dV knobs take
-    `dkdv_overrides` on top of the policy (e.g. a machine scheduler), and dQ
-    and the preprocess are the policy's, so the variant times the dK/dV
-    change against plain `split` cell by cell."""
+    `dkdv_overrides` and the dQ knobs `dq_overrides` on top of the policy
+    (e.g. a machine scheduler), and the preprocess is the policy's, so a
+    variant changing one kernel times that change against plain `split` cell
+    by cell."""
 
-    def __init__(self, group, heads, label="", dkdv_overrides=None):
+    def __init__(self, group, heads, label="", dkdv_overrides=None, dq_overrides=None):
         super().__init__(f"split:{label}" if label else "split")
         self.heads = heads
         meta = group_meta(group, heads)
@@ -624,7 +650,9 @@ class SplitCandidate(Candidate):
         try:
             self.dkdv_meta, self.knobs["dkdv"] = tuning_dkdv.plan(ARCH, meta, overrides=dkdv_overrides or None)
             # No dB: the fused candidate does not produce it either.
-            self.dq_meta, self.knobs["dq"] = tuning_dq.plan(ARCH, meta, overrides={"store_db": False})
+            self.dq_meta, self.knobs["dq"] = tuning_dq.plan(ARCH,
+                                                           meta,
+                                                           overrides=dict(dq_overrides or {}, **HOOKS.DQ_NO_DB) or None)
         except (ValueError, NotImplementedError) as e:
             self.status, self.error = "REFUSED", _short(e)
         self.fns = None
@@ -645,17 +673,15 @@ class FusedCandidate(Candidate):
     def __init__(self, group, heads):
         super().__init__("fused")
         self.heads = heads
-        from gfx950.tuning_fused_bwd import KV_LADDER
-
         self.rungs = {}
-        for kv in KV_LADDER:
+        for kv in HOOKS.FUSED_KV_LADDER:
             meta = group_meta(group, heads)
             try:
                 meta, kn = tuning_fused_bwd.plan(ARCH, meta, max_seqlen_k=kv)
                 self.rungs[kv] = dict(meta=meta, knobs=kn, fn=None, build_error=None, stats=None, status=None)
             except (ValueError, NotImplementedError) as e:
                 self.rungs[kv] = dict(meta=meta, knobs=None, status="NOT_BUILDABLE", error=_short(e))
-        self.kv_ladder = KV_LADDER
+        self.kv_ladder = HOOKS.FUSED_KV_LADDER
 
     def rung(self, sk):
         for kv in self.kv_ladder:
@@ -675,10 +701,25 @@ class FusedCandidate(Candidate):
 
 
 def bwd_candidates(group, heads, dkdv_variants=()):
-    """The policy's split and fused backward, then one split per dK/dV variant
-    (`{"label": ..., "overrides": {...}}`)."""
-    return ([SplitCandidate(group, heads), FusedCandidate(group, heads)]
-            + [SplitCandidate(group, heads, v["label"], v["overrides"]) for v in dkdv_variants])
+    """The policy's split and (where the arch has one) fused backward, then one
+    split per dK/dV variant (`{"label": ..., "overrides": {...}}`) and per
+    variant of the arch's own (`split_variants`). A variant that resolves to
+    an earlier split's knobs is SKIPPED."""
+    fused = [FusedCandidate(group, heads)] if HOOKS.FUSED_KV_LADDER else []
+    own = HOOKS.split_variants(arch_module("tuning_fwd").plan(group_meta(group, heads)))
+    variants = ([SplitCandidate(group, heads, v["label"], v["overrides"]) for v in dkdv_variants]
+                + [SplitCandidate(group, heads, v["label"], v.get("dkdv"), v.get("dq")) for v in own])
+    out = [SplitCandidate(group, heads), *fused]
+    seen = {json.dumps(out[0].knob_dict(), sort_keys=True): out[0].name}
+    for c in variants:
+        if c.status is None:
+            key = json.dumps(c.knob_dict(), sort_keys=True)
+            if key in seen:
+                c.status, c.error = "SKIPPED", f"same build as {seen[key]}"
+            else:
+                seen[key] = c.name
+        out.append(c)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -772,7 +813,7 @@ def launch_split(c, pb, o, do, lse, delta, dq, dk, dv):
     launch_pre(c, pb, o, do, delta)
     kw = pb.kw()
     fdk(pb.q, pb.k, pb.v, do, dk, dv, lse, delta, pb.B, pb.sq, seqlen_k=pb.sk, **kw)
-    fdq(pb.q, pb.k, pb.v, do, dq, lse, delta, pb.B, pb.sq, seqlen_k=pb.sk, **kw)
+    fdq(pb.q, pb.k, pb.v, do, dq, lse, delta, pb.B, pb.sq, seqlen_k=pb.sk, **kw, **HOOKS.dq_no_db_args(kw.get("bias")))
 
 
 def launch_fused(fn, pb, o, do, lse, dq, dk, dv):
@@ -853,7 +894,18 @@ def run_compile(group, cands, done):
                 fdk, fdq = fns
                 kw = pb.kw()
                 fdk(pb.q, pb.k, pb.v, pb.do, like(pb.k), like(pb.v), lse, delta, 1, 64, seqlen_k=sk, **kw)
-                fdq(pb.q, pb.k, pb.v, pb.do, like(pb.q), lse, delta, 1, 64, seqlen_k=sk, **kw)
+                fdq(pb.q,
+                    pb.k,
+                    pb.v,
+                    pb.do,
+                    like(pb.q),
+                    lse,
+                    delta,
+                    1,
+                    64,
+                    seqlen_k=sk,
+                    **kw,
+                    **HOOKS.dq_no_db_args(kw.get("bias")))
             else:
                 fn = get_fused_fn(c, sk)
                 if fn is None:
@@ -940,8 +992,7 @@ def run_check(group, cands, seqlens, done, policy_pick):
                             torch.cuda.synchronize()
                             marker("END", key)
                             if c.stats is None:
-                                import gfx950.fwd as M
-                                c.stats = compiled_stats(fn, M)
+                                c.stats = compiled_stats(fn, arch_module("fwd"))
                             res = judge_fwd(pb, o, lse)
                             stats = c.stats
                         elif isinstance(c, SplitCandidate):
@@ -957,9 +1008,8 @@ def run_check(group, cands, seqlens, done, policy_pick):
                             torch.cuda.synchronize()
                             marker("END", key)
                             if c.stats is None:
-                                import gfx950.dkdv as MK
-                                import gfx950.dq as MQ
-                                c.stats = dict(dkdv=compiled_stats(fns[0], MK), dq=compiled_stats(fns[1], MQ))
+                                c.stats = dict(dkdv=compiled_stats(fns[0], arch_module("dkdv")),
+                                               dq=compiled_stats(fns[1], arch_module("dq")))
                             res = judge_bwd(pb, dq, dk, dv)
                             de, dm, dn = err_stats(delta, ref_delta)
                             res["errs"]["delta"] = de
@@ -978,8 +1028,7 @@ def run_check(group, cands, seqlens, done, policy_pick):
                             torch.cuda.synchronize()
                             marker("END", key)
                             if r["stats"] is None:
-                                import gfx950.fused_bwd as MF
-                                r["stats"] = compiled_stats(fn, MF)
+                                r["stats"] = compiled_stats(fn, arch_module("fused_bwd"))
                             res = judge_bwd(pb, dq, dk, dv)
                             stats = r["stats"]
                     except Exception as e:  # noqa: BLE001
@@ -1204,8 +1253,7 @@ def run_time(group, cands, seqlens, done, check_status, policy_pick, contenders=
                     st = None
                     if is_fwd:
                         if c.stats is None:
-                            import gfx950.fwd as M
-                            c.stats = compiled_stats(c.fn, M)
+                            c.stats = compiled_stats(c.fn, arch_module("fwd"))
                         st = c.stats
                     elif n == "fused":
                         st = c.rungs[c.rung(sk)].get("stats")
@@ -1235,14 +1283,13 @@ def make_policy_pick(group):
             values = {"hdim_qk": group["hd"], "max_seqlen_q": sq, "max_seqlen_k": sk}
             return any(contains(b, values) for b in boxes_of.get(name, ()))
         return pick_fwd
-    from gfx950.tuning_fused_bwd import prefer_fused
 
     def pick(name, sq, sk):
-        fused = prefer_fused(head_dim=group["hd"],
-                             seqlen_q=sq,
-                             seqlen_k=sk,
-                             bias=group["feature"] == "bias",
-                             dropout=group["feature"] == "dropout")
+        fused = HOOKS.FUSED_KV_LADDER and HOOKS.prefer_fused(head_dim=group["hd"],
+                                                             seqlen_q=sq,
+                                                             seqlen_k=sk,
+                                                             bias=group["feature"] == "bias",
+                                                             dropout=group["feature"] == "dropout")
         return name == ("fused" if fused else "split")
     return pick
 
@@ -1250,6 +1297,7 @@ def make_policy_pick(group):
 def main():
     global OUT
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--arch", required=True, help="the flyc arch the sweep runs, e.g. gfx942")
     p.add_argument("--group", required=True, help="JSON object: kernel, hd, dtype, mask, feature")
     p.add_argument("--pass_name", choices=space.PASSES, required=True)
     p.add_argument("--out_dir", required=True)
@@ -1268,6 +1316,7 @@ def main():
                    help='backward: JSON list of {"label": ..., "overrides": {dK/dV knob: value}}; each adds '
                         'a split candidate named split:<label> beside the policy\'s')
     args = p.parse_args()
+    set_arch(args.arch)
     OUT = args.out
     group = json.loads(args.group)
     torch.cuda.init()
@@ -1367,6 +1416,8 @@ def philox_self_test():
 
 
 if __name__ == "__main__" and "--philox_self_test" in sys.argv:
+    # `--philox_self_test --arch <arch>`
+    set_arch(sys.argv[sys.argv.index("--arch") + 1])
     philox_self_test()
 elif __name__ == "__main__":
     main()
