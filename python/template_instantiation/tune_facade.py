@@ -18,10 +18,10 @@ from `specs.tune` directly; only the author-facing `ati.tune.*` surface goes her
 
 from types import SimpleNamespace
 
-from .decorators.tune import schema, configs, binning, fallback
+from .decorators.tune import schema, configs, binning, fallback, tuned_as
 from .specs.tune import (
     PerfSchema, BinningSelector,
-    Config, TuneSpec, ConfigsSpec, BinningSpec, FallbackSpec,
+    Config, TuneSpec, ConfigsSpec, BinningSpec, FallbackSpec, TunedAsSpec,
 )
 
 
@@ -36,10 +36,11 @@ def _stub(name):
 
 
 tune = SimpleNamespace(
-    schema=schema, configs=configs, binning=binning, fallback=fallback,
+    schema=schema, configs=configs, binning=binning, fallback=fallback, tuned_as=tuned_as,
     PerfSchema=PerfSchema, BinningSelector=BinningSelector,
     Config=Config, TuneSpec=TuneSpec,
     ConfigsSpec=ConfigsSpec, BinningSpec=BinningSpec, FallbackSpec=FallbackSpec,
+    TunedAsSpec=TunedAsSpec,
     # operator-level tuning keys; implemented with the operator in Phase 5.
     optune=_stub('optune'),
 )

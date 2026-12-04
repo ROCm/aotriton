@@ -190,7 +190,9 @@ e.g. `python -m aotriton.database.interpreter amd/gfx942/attn_fwd.txtdb
 
 A functional is one combination of the inputs that select a compiled kernel,
 excluding the tuning keys (the sequence lengths). Each kernel and operator has
-its own `functional.csv`, with exactly its own input columns:
+its own `functional.csv`, with exactly its own input columns, except a dtype
+variable declared `@ati.tune.tuned_as(T_out='T_io')`: it has no column and reads
+the rows of the variable it names (attn_fwd's fp32 Out reuses its input dtype's).
 
 ```
 # .metadata/attn_fwd/functional.csv

@@ -311,6 +311,7 @@ def _build_operators(compiled, built_kernels, metros, affines, flycs):
             optune_keys=dict(decl.binning),
             call_options_name=decl.opspec.call_options_name,
             partially_tuned_functionals=dict(decl.fallback),
+            tuned_as=dict(decl.tuned_as),
             backend_names=backend_names)
     return out
 

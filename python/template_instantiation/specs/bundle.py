@@ -91,8 +91,8 @@ def partition(specs) -> SpecBundle:
     module docstring."""
     from ..decorators import TensorSpec, ScalarSpec, ChoiceVar, DisableSpec, CiteSpec
     from ..ir import Override
-    from .tune import PerfSchema, ConfigsSpec, BinningSpec, FallbackSpec
-    tune_types = (PerfSchema, ConfigsSpec, BinningSpec, FallbackSpec)
+    from .tune import PerfSchema, ConfigsSpec, BinningSpec, FallbackSpec, TunedAsSpec
+    tune_types = (PerfSchema, ConfigsSpec, BinningSpec, FallbackSpec, TunedAsSpec)
 
     b = SpecBundle()
     for s in specs:

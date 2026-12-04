@@ -269,6 +269,11 @@ class KernelDescription(Interface):
         ts = self._built.tune
         return dict(ts.fallback) if ts is not None else {}
 
+    @property
+    def tuned_as(self) -> dict:
+        ts = self._built.tune
+        return dict(ts.tuned_as) if ts is not None else {}
+
     def axis_of_arg(self, aname):
         return self._axis_of_arg.get(aname)
 

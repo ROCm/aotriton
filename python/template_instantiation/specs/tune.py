@@ -276,17 +276,30 @@ class FallbackSpec(StackedSpec):
         return f'FallbackSpec({self.values})'
 
 
+class TunedAsSpec(StackedSpec):
+    """@ati.tune.tuned_as(T_out='T_io'): a dtype variable that reads its tuning
+    rows from another's, so it is not a column of the tuning database."""
+    __slots__ = ('aliases',)
+
+    def __init__(self, aliases):
+        self.aliases = dict(aliases)
+
+    def __repr__(self):
+        return f'TunedAsSpec({self.aliases})'
+
+
 # --- the kernel's collected tuning metadata --------------------------------
 
 class TuneSpec:
     """All tuning metadata gathered for one kernel (lives on KernelDecl.tune)."""
-    __slots__ = ('schema', 'configs', 'binning', 'fallback')
+    __slots__ = ('schema', 'configs', 'binning', 'fallback', 'tuned_as')
 
     def __init__(self):
         self.schema = None        # the synthesized perf struct CLASS (PerfStructBase)
         self.configs = None       # generator callable
         self.binning = {}         # key -> BinningSelector
         self.fallback = {}        # key -> value
+        self.tuned_as = {}        # dtype variable -> dtype variable
 
     @property
     def is_tunable(self) -> bool:
