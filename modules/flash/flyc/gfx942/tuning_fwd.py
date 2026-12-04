@@ -29,6 +29,12 @@ from .knobs import FmhaKnobs
 LADDER = (32, 64, 96, 128, 160, 192, 224, 256, 384, 512)
 
 
+def rung_below(tile):
+    """The widest rung under `tile`, or 0: a call reaching a padded `tile` build
+    has max(hdim_qk, hdim_vo) above it."""
+    return max((r for r in LADDER if r < tile), default=0)
+
+
 def rung(hdim_qk, hdim_vo):
     """The compiled head dim serving a call, or None past the ladder."""
     h = max(hdim_qk, hdim_vo)
@@ -141,8 +147,13 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: FmhaKnobs | None = None) -
     check_tile(meta)
     k = overrides or FmhaKnobs()
     name = k.body or body(meta.block_dmodel)
-    defaults = dict(policy(meta.block_dmodel, meta.causal, name), body=name, block_m=None)
+    defaults = dict(policy(meta.block_dmodel, meta.causal, name), body=name, block_m=None, hdim_qk_floor=0)
     k = resolve_fields(k, defaults)
+    if not 0 <= k.hdim_qk_floor < meta.block_dmodel or (k.hdim_qk_floor and not meta.padded_head):
+        raise ValueError(f'hdim_qk_floor {k.hdim_qk_floor} needs a padded build and must be in '
+                         f'[0, {meta.block_dmodel})')
+    if meta.head_dim is not None and k.hdim_qk_floor and meta.head_dim <= k.hdim_qk_floor:
+        raise ValueError(f'head_dim {meta.head_dim} is at or below hdim_qk_floor {k.hdim_qk_floor}')
     return derive(k, 'block_m', block_m(name, k.num_waves, meta.causal)).with_flyc_fields()
 
 
@@ -154,8 +165,19 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: FmhaKnobs | None = None) -
 # Sq 256..1024 takes the head-fastest grid: per functional +3.1..4.9% geomean in
 # all three runs, worst cell -1.7%. Elsewhere it is within noise, or 2% behind at
 # Sq, Sk >= 14352; padded (320) it gains 1.7..3.2%, under the 3% bar.
+#
+# The padded-head floor is described where it is yielded.
 def variants(meta: FmhaInputMetadata):
-    """The per-call rules of `meta`'s functional."""
+    """The per-call rules of `meta`'s functional (`ati.derives`; see flyc/tuning_fwd.py).
+
+    Padded builds skip the Q/K padding mask below the rung beneath: a call
+    reaching this build has max(hdim_qk, hdim_vo) above it, and hdim_qk too
+    unless the V head is the wider one. hd104 on the 128 rung, B4 H32 S8k:
+    213 -> 383 TFLOPS (bitwise identical)."""
+    if meta.padded_head:
+        floor = rung_below(meta.block_dmodel)
+        if floor:
+            yield ati.derives('hdim_qk_floor', to=floor, when=ati.gt('hdim_qk', floor))
     if meta.block_dmodel == 384 and not meta.padded_head and not meta.causal and not meta.bias:
         yield ati.derives('GRID_AXIS_ORDER',
                           to=GRID_AXIS_HEAD_FASTEST,
