@@ -407,3 +407,105 @@ def _store_tiles(fm, accs, scale_v, ap, write, row, d_cols, elem, d_offset):
         if const_expr(d_offset):
             d = fx.Index(d_offset) + d
         utils.write_v8(ap, write, row, d, v16)
+
+
+# ---------------------------------------------------------------- dK/dV phases
+#
+# `flex_gemm`'s dK/dV phases on the atom: one 16-row output tile of a `RowA`
+# GEMM (S, dP), one k-step of a `TrLoadA` / `DerivedA` GEMM (dV, dK). Under a
+# team the wave's operands depend on its run-time role and shard: an LDS offset
+# to the role's A tile, a first contraction column, a first output tile. They
+# are view origins, passed as arguments; layouts and traits stay static, so one
+# GEMM serves every role, branch-free.
+
+
+class _ViewOperands(_Operands):
+    """`_Operands` over a view the caller built (its origin may be run-time)."""
+
+    def __init__(self, plan, view):
+        self.plan = plan
+        self.src = plan.copy.partition_S(view)
+        self.frag = plan.lanes.thr.make_fragment_A(view)
+        self.dst = plan.copy.retile(self.frag)
+
+
+def resident_row(t, ap, fetch, ok, safe, k_cols, *, col0=None):
+    """`flex_gemm.resident_row` with the lane's columns from `b_coords`
+    (`k_cols[ks]`): B packs of one resident row for a `RowA` GEMM, one v8 per
+    k-step, columns past the head dim zeroed. (`ok`, `safe`) from
+    `ap.rows.gate`, taken once per row. `col0`: the first column, run-time (a
+    contraction shard's), or None for 0, which keeps the columns constant."""
+    packs = []
+    for ks in range_constexpr(t.k_steps):
+        col = k_cols[ks] if col0 is None else col0 + k_cols[ks]
+        packs.append(ap.read_v8(fetch, safe, col, ok))
+    return packs
+
+
+def gemm_ab_tile(t, plan, lds, b_packs, acc=None, *, row0, col0=None, lds_off=None):
+    """`flex_gemm.gemm_ab_tile`: one 16-row output tile of a `RowA` GEMM, acc +=
+    A[row0 + m][col0 + k] . B over `t.k_steps`, k-step outer; `acc` None starts
+    from zero. The view is A's tile from row `row0` (a Python int) and column
+    `col0` (run-time Index: a contraction shard's first column; None for 0),
+    moved by `lds_off` (run-time Index: a role's A tile of the same placement)."""
+    a = t.a
+    off = fx.Index(a.lds_base + row0 * a.stride)
+    if col0 is not None:
+        off = off + col0
+    if lds_off is not None:
+        off = off + lds_off
+    view = fx.make_view(lds + fx.Int32(off), fx.make_layout((t.out, t.k), (a.stride, 1)))
+    ops = _ViewOperands(plan, view)
+    acc = fx.as_ir_value(Vec.filled(8, 0.0, fx.Float32)) if acc is None else acc
+    for ks in range_constexpr(t.k_steps):
+        ops.read(0, ks)
+        acc = mma(plan.lanes, ops.a(0, ks), b_packs[ks], acc)
+    return acc
+
+
+def gemm_tb_step(t, plan, lds, b_pack, accs, *, k0, row0=None):
+    """`flex_gemm.gemm_tb_step`: one k-step of a `TrLoadA` / `DerivedA` GEMM,
+    acc[o] += A^T[row0 + 16 o + m][k0 + k] . B per output tile o. The view is
+    the wave's output tiles at this k-step: from A^T row `row0` (run-time Index:
+    a team member's slice of the head dim; None for 0) and column `k0` (the Q
+    sub-tile's first row, a Python int). `DerivedA` views its source tile
+    transposed (column stride 1, row stride the source's pitch)."""
+    a = t.a
+    if isinstance(a, TrLoadA):
+        off = fx.Index(a.lds_base + k0)
+        if row0 is not None:
+            off = off + row0 * fx.Index(a.stride)
+        layout = fx.make_layout((t.out, MMA), (a.stride, 1))
+    else:
+        src = a.src
+        off = fx.Index(src.lds_base + k0 * src.stride)
+        if row0 is not None:
+            off = off + row0
+        layout = fx.make_layout((t.out, MMA), (1, src.stride))
+    ops = _ViewOperands(plan, fx.make_view(lds + fx.Int32(off), layout))
+    out = list(accs)
+    for o in range_constexpr(t.out_tiles):
+        ops.read(o, 0)
+        out[o] = mma(plan.lanes, ops.a(o, 0), b_pack, out[o])
+    return out
+
+
+@flyc.jit
+def store_kv_grads(fm, dk, dv, ok, sm_scale, dk_out, dv_out, row, dk_cols, dv_cols, *, elem):
+    """`tensor_io.store_kv_grads` with the columns from `acc_coords`: the dK^T
+    and dV^T accumulators of one KV row, if `ok`; dK times `sm_scale` (dS was
+    taken against the unscaled score), dV as is. Tile o's v8 goes to columns
+    dk_cols[o] + [0, 8) (dV: dv_cols[o]) through `(aperture, write)` =
+    `dk_out` / `dv_out`, a tile past the head dim skipped (`utils.write_v8`)."""
+    if ok:
+        _store_kv_grads(fm, dk, dv, sm_scale, dk_out, dv_out, row, dk_cols, dv_cols, elem)
+
+
+def _store_kv_grads(fm, dk, dv, sm_scale, dk_out, dv_out, row, dk_cols, dv_cols, elem):
+    scale_v = Vec.from_elements([fx.Float32(sm_scale)], fx.Float32).broadcast_to(8).ir_value()
+    for o in range_constexpr(len(dk)):
+        v16 = Vec(fm.mul(dk[o], scale_v)).to(elem).ir_value()
+        utils.write_v8(dk_out[0], dk_out[1], row, fx.Index(dk_cols[o]), v16)
+    for o in range_constexpr(len(dv)):
+        v16 = Vec(dv[o]).to(elem).ir_value()
+        utils.write_v8(dv_out[0], dv_out[1], row, fx.Index(dv_cols[o]), v16)
