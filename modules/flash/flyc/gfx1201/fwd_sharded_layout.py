@@ -282,7 +282,9 @@ def build_fwd_sharded_layout_module_primary(meta, knobs):
         fetch_vt = utils.reader(v_addr, lambda b, o: utils.global_load_tr_v8(v_ptr_i64, b, o, v8_type))
 
         # V^T's transposed-load plan: which 16x16 block each wave loads, where.
-        v_load_plan = gemm_load_plan(pv, lanes=lanes, wave=wave_id)
+        # Stored at the A copy's coordinates, not by the copy: its block views
+        # spill 54 more VGPRs at hd 512 (`flm.TrLoadPlan`).
+        v_load_plan = gemm_load_plan(pv, lanes=lanes, wave=wave_id, store_by_copy=False)
 
         # ---- Q: resident B packs of this wave's head-dim slice ----
         # The lane's Q row and its columns per k-step, within the slice.

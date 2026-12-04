@@ -146,18 +146,22 @@ def resident_packs(t, ap, fetch, rows, rows_in_tile, k_cols, *, col0):
 # ---------------------------------------------------------------- A in LDS
 
 def _a_view(t, lds, col0):
-    """A's LDS tile as a view of the GEMM's A (out rows by k columns), its
-    origin at `col0`: the wave's first contraction column (`RowA`) or first A
-    row (`TrLoadA`, `DerivedA`). `DerivedA` is the source tile transposed."""
+    """A's LDS tile as a view of the wave's A (`t.out` rows by `t.k` columns),
+    its origin at `col0`: the wave's first contraction column (`RowA`) or
+    first A row (`TrLoadA`, `DerivedA`). `DerivedA` is the source tile
+    transposed. The view is the wave's slice, not the whole tile (they
+    differ under head-dim shards): A's fragment spans the view, and a shard's
+    fragment of the whole tile is a 512-value vector at hd 512, of which it
+    reads 128."""
     a = t.a
     if isinstance(a, RowA):
-        layout = fx.make_layout((a.rows, a.width), (a.stride, 1))
+        layout = fx.make_layout((t.out, t.k), (a.stride, 1))
         return fx.make_view(lds + fx.Int32(fx.Index(a.lds_base) + fx.Index(col0)), layout)
     if isinstance(a, TrLoadA):
-        layout = fx.make_layout((a.cols, a.rows), (a.stride, 1))
+        layout = fx.make_layout((t.out, t.k), (a.stride, 1))
         return fx.make_view(lds + fx.Int32(fx.Index(a.lds_base) + fx.Index(col0) * a.stride), layout)
     src = a.src
-    layout = fx.make_layout((src.width, src.rows), (1, src.stride))
+    layout = fx.make_layout((t.out, t.k), (1, src.stride))
     return fx.make_view(lds + fx.Int32(fx.Index(src.lds_base) + fx.Index(col0)), layout)
 
 
@@ -263,9 +267,16 @@ class TrLoadPlan:
     """`TrLoadA`'s staging for one lane: which 16x16 block a wave loads on
     each step (`utils.TransposedTiling`, hand-written: a schedule decision),
     the lane's load address in it (`TR_LOAD_KV`, `TR_LOAD_D`), and the store of its result,
-    a tiled copy matched to A on the block."""
+    a tiled copy matched to A on the block.
 
-    def __init__(self, t, lanes, wave):
+    `store_by_copy` False keeps the copy's placement but not the copy: the
+    lane's (d, kv) in the block are the A copy's destination coordinates
+    (`_store_coords`), and `gemm_stage` writes the v8 there with
+    `utils.publish_transposed`. The sharded forward at hd 512 needs it: the
+    copy's stores, one block view per step, cost it 54 more spilled VGPRs
+    (38 -> 92, -20% TFLOPS); its own address arithmetic does not."""
+
+    def __init__(self, t, lanes, wave, store_by_copy=True):
         a = t.a
         kv, d = _tr_load_coords(lanes.lane)
         self.tiling = utils.TransposedTiling(d_blocks=a.d_blocks,
@@ -283,6 +294,18 @@ class TrLoadPlan:
         self.lanes = lanes
         self.copy_atom = fx.make_copy_atom(fx.UniversalCopy64b(), lanes.elem)
         self.copy = fx.make_tiled_copy_A(self.copy_atom, lanes.mma).get_slice(lanes.lane)
+        self.store_by_copy = store_by_copy
+        if not store_by_copy:
+            self.tiling.store_d_off, self.tiling.store_kv_off = _store_coords(self.copy)
+
+
+def _store_coords(copy):
+    """(d, kv) of the lane's first value in a 16x16 block, as the A copy's
+    destination partition places it (its 8 run along kv)."""
+    shape = (MMA, MMA)
+    d = copy.partition_D(fx.make_view(0, fx.make_layout(shape, (1, 0))))
+    kv = copy.partition_D(fx.make_view(0, fx.make_layout(shape, (0, 1))))
+    return _coord(d, 0), _coord(kv, 0)
 
 
 def _tr_load_coords(lane):
@@ -292,12 +315,13 @@ def _tr_load_coords(lane):
     return _coord(kv, lane), _coord(d, lane)
 
 
-def gemm_load_plan(t, tid=None, *, lanes=None, wave=None):
+def gemm_load_plan(t, tid=None, *, lanes=None, wave=None, store_by_copy=True):
     """`RowA`: (row, column) of this thread's first vector, from `tid`
-    (`flex_gemm`'s geometry). `TrLoadA`: a `TrLoadPlan`."""
+    (`flex_gemm`'s geometry). `TrLoadA`: a `TrLoadPlan` (`store_by_copy`: see
+    there)."""
     a = t.a
     if isinstance(a, TrLoadA):
-        return TrLoadPlan(t, lanes, wave)
+        return TrLoadPlan(t, lanes, wave, store_by_copy)
     tpr = a.geometry[0]
     return tid // tpr, (tid % tpr) * VEC
 
@@ -313,10 +337,14 @@ def gemm_load(t, plan, cols, fetch, col=0):
 def gemm_stage(t, plan, cols, lds, vecs):
     """VGPRs -> LDS, guarded where the tiling overshoots the tile. `TrLoadA`:
     each block's v8 is the lane's A operand, so the store is the A copy run
-    backwards, into the block's view."""
+    backwards, into the block's view (or, without `store_by_copy`, a v8
+    store at the copy's coordinates)."""
     ap = aperture(t, cols)
     if isinstance(t.a, TrLoadA):
-        _publish_blocks(t, plan, lds, vecs)
+        if plan.store_by_copy:
+            _publish_blocks(t, plan, lds, vecs)
+        else:
+            utils.publish_transposed(ap, plan.tiling, lds, vecs)
         return
     utils.publish(ap, lds, vecs, plan[0], plan[1], fx.Index(t.a.rows))
 
