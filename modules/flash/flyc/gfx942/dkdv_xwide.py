@@ -525,7 +525,11 @@ def build_fmha_bwd_dkdv_gfx942_xwide(head_dim,
                 def fix(g, t, x8):
                     if const_expr(not tr.padded):
                         return x8
-                    return Vec(masked8(x8, fx.Int32(32 * (h * NT_P + t)) + fx.Int32(gq * 8), hdim_own))
+                    # The lane's group from the lane id: a loop-invariant mask is hoisted
+                    # out of the tile loop and spills (B4 H32 S4k hd200: 14.5 -> 10.4 ms,
+                    # hd240: 23.0 -> 11.9). The wide and xxwide bodies lose with it.
+                    gq_now = (utils.lane_now() >> fx.Int32(4)) & fx.Int32(3)
+                    return Vec(masked8(x8, fx.Int32(32 * (h * NT_P + t)) + gq_now * fx.Int32(8), hdim_own))
                 return fix
 
             def keep_bits(q0, i):

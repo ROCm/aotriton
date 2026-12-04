@@ -80,6 +80,7 @@ from .utils import (
     WAVE,
     col_mask,
     col_mask_words,
+    lane_now,
     lds_ptr_at,
     m0_at,
     mfma_16x16x16,
@@ -563,6 +564,36 @@ def a_col_masks(t, hdim, lh):
     """`RowA` column masks for the reads that may reach slack columns."""
     return {s: col_mask(fx.Int32(16 * s) + fx.Int32(lh * 8), hdim)
             for s in range(t.reads) if 16 * s + 16 > t.a.pad_floor}
+
+
+class LaneColMasks:
+    """Column masks rebuilt at each use from the lane id (`utils.lane_now`): held
+    across a tile loop, a padded build's masks (4 VGPRs a read) spill. Read `s`
+    keeps columns `c0_of(s, lane) + [0, 8)` below `hdim`; `steps` are the reads
+    that need a mask. `rows_a` gives `a_col_masks`' set."""
+
+    def __init__(self, steps, hdim, c0_of):
+        self.steps = set(steps)
+        self.hdim = hdim
+        self.c0_of = c0_of
+
+    @classmethod
+    def rows_a(cls, t, hdim, lh_of):
+        """`a_col_masks(t, hdim, lh)` with `lh = lh_of(lane)`."""
+        return cls((s for s in range(t.reads) if 16 * s + 16 > t.a.pad_floor),
+                   hdim,
+                   lambda s, lane: fx.Int32(16 * s) + lh_of(lane) * fx.Int32(8))
+
+    def __contains__(self, s):
+        return s in self.steps
+
+    def __bool__(self):
+        return bool(self.steps)
+
+    def __getitem__(self, s):
+        if s not in self.steps:
+            raise KeyError(s)
+        return col_mask(self.c0_of(s, lane_now()), self.hdim)
 
 
 # ---------------------------------------------------------------- RowA phases

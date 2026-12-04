@@ -50,6 +50,15 @@ def check_head_dims(meta, head_dim, padded_head):
         raise ValueError(f'head dims {meta[2:]} on an unpadded {head_dim} build; pass padded_head=True')
 
 
+def check_qk_floor(meta, tr):
+    """Raise unless hdim_qk exceeds the build's `hdim_qk_floor`: columns below it
+    are taken as real, unmasked."""
+    floor = getattr(tr, 'hdim_qk_floor', 0)
+    if tr.PADDED and floor and meta[2] <= floor:
+        raise ValueError(f'hdim_qk {meta[2]} is at or below this build\'s hdim_qk_floor {floor}; '
+                         f'it serves ({floor}, {tr.D}]')
+
+
 def input_contract_8xd(text):
     """argparse `type=` for a head dim: the kernels' 8xD input contract (16 B rows)
     needs a multiple of 8. Benches reject other values rather than pad storage."""
@@ -129,6 +138,7 @@ def make_fwd_launch(launch, tr, causal_type, host_causal_type, bias, dropout):
         seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
         ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("O", O)], q_heads=("O",))
         check_head_dims(meta, tr.D, tr.PADDED)
+        check_qk_floor(meta, tr)
         lse_p = fmha.lse_args(lse, seqlen_q, varlen, meta[0])
         wl, wr = fmha.window_args(causal_type, host_causal_type, window, seqlen_q, seqlen_k)
         vb, sq0, sq1, sk0, sk1, mq, mk = fmha.varlen_args(False, varlen, seqlen_q, seqlen_k, Q, batch_size, num_seqlens)

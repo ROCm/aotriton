@@ -319,8 +319,10 @@ def build_fmha_bwd_dq_gfx942(head_dim,
 
         # Q^T and dO^T stay in VGPRs for the whole loop; slack columns are zeroed in
         # both operands (0 * NaN is NaN), in the resident packs and as K/V reads land.
-        k_masks = flex_gemm.a_col_masks(qk, hdim_qk, lh)
-        v_masks = flex_gemm.a_col_masks(vdo, hdim_vo, lh)
+        # Rebuilt per tile: held, a padded build's masks spilled 322 VGPRs (B4 H32 S4k
+        # hd104: 17.0 -> 4.8 ms; unpadded unchanged).
+        k_masks = flex_gemm.LaneColMasks.rows_a(qk, hdim_qk, lambda lane: (lane >> fx.Int32(5)) & fx.Int32(1))
+        v_masks = flex_gemm.LaneColMasks.rows_a(vdo, hdim_vo, lambda lane: (lane >> fx.Int32(5)) & fx.Int32(1))
         ctx.q_packs = flex_gemm.resident_packs(qk, q_rsrc, q_row, q_row_stride, lh, hdim_qk, masks=k_masks)
         ctx.do_packs = flex_gemm.resident_packs(vdo, do_rsrc, q_row, do_row_stride, lh, hdim_vo, masks=v_masks)
 

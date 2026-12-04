@@ -76,6 +76,8 @@ class FwdTraits:
     grid_axis_order: int
     bias: bool
     dropout: bool
+    # Padded builds: hdim_qk always exceeds this (a per-call rule; 0 = unknown).
+    hdim_qk_floor: int = 0
 
     # make_fwd_launch's names
     @property
@@ -100,12 +102,17 @@ class FwdTraits:
         max(hdim_qk, hdim_vo), so the other one can be anything."""
         return 0 if self.padded else self.head_dim
 
+    @property
+    def qk_floor(self):
+        """Q/K columns below this are real in every call: masks start above it."""
+        return self.hdim_qk_floor if self.padded else self.head_dim
+
     def gemms(self):
         """(QK, PV): S^T = K.Q^T and O^T += V^T.P^T, double-buffered in LDS."""
         qk = flex_gemm.trait_ab(self.dtype,
                                 self.block_n,
                                 self.head_dim,
-                                self.pad_floor,
+                                self.qk_floor,
                                 self.block_size,
                                 0,
                                 'k')
@@ -129,7 +136,8 @@ def build_fmha_fwd_gfx942(head_dim,
                                waves_per_eu=2,
                                rescale_threshold=0.0,
                                grid_axis_order=None,
-                               padded_head=False):
+                               padded_head=False,
+                               hdim_qk_floor=0):
     """A launcher with gfx1201/fwd.py's call interface and kernel ABI.
 
     `causal_type` as gfx1201's: 1/2 are host sentinels, 3 is gSWA; all compile to 3.
@@ -152,7 +160,8 @@ def build_fmha_fwd_gfx942(head_dim,
                    rescale_threshold=rescale_threshold,
                    grid_axis_order=grid_axis_order,
                    bias=bias,
-                   dropout=dropout)
+                   dropout=dropout,
+                   hdim_qk_floor=hdim_qk_floor)
     # The grid extent the tuning policy records.
     assert tr.block_m == tuning.block_m('narrow', num_waves, tr.causal), tr.block_m
     qk, pv = tr.gemms()
@@ -601,7 +610,7 @@ def build_fmha_fwd_gfx942(head_dim,
                                 dropout)
 
 
-_BODY_KNOBS = ('num_waves', 'block_n', 'waves_per_eu', 'rescale_threshold')
+_BODY_KNOBS = ('num_waves', 'block_n', 'waves_per_eu', 'rescale_threshold', 'hdim_qk_floor')
 _BODIES = {
     'narrow': (__name__, 'build_fmha_fwd_gfx942', _BODY_KNOBS),
     'wide': (f'{__package__}.fwd_wide', 'build_fmha_fwd_gfx942_wide', _BODY_KNOBS),
