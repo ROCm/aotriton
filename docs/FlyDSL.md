@@ -210,7 +210,11 @@ A new architecture therefore needs:
    resolved knobs: AOT reads the launch-argument vector from that one file
    (`kdesc.ensure_stub_resolved`), and `flyc_compile.kernel_function_of`
    finds the kernel by name in whichever body was built. `<arch>/README.md`
-   describes an arch's bodies and how they are selected.
+   describes an arch's bodies and how they are selected. gfx1201's bodies
+   take their WMMA lane maps from FlyDSL's layout API (the gfx120x WMMA atom,
+   tiled copies, coordinate partitions); `gfx1201/README.md` lists what that
+   covers, what stays hand-written and why, and the API's pitfalls (a
+   `fx.copy` without `retile` silently emits a misaligned 16-byte LDS store).
 2. **`<arch>/knobs.py`**: the knobs classes, deriving from `FlycQKnobs` (forward,
    dQ) or `FlycKVKnobs` (dK/dV), flydsl-free, with the `FLYC_SOURCE`,
    `FLYC_KERNEL_NAME` and `FLYC_GRID_AXIS_ORDER` class constants.
@@ -439,7 +443,11 @@ caught it, and what to check before the next move.
 - JIT with `FLYDSL_DUMP_IR=1 FLYDSL_DUMP_DIR=<dir>` and
   `FLYDSL_RUNTIME_ENABLE_CACHE=0` writes `NN_llvm_ir.ll` and
   `NN_final_isa.s` per kernel. NN follows the release's pass list: 21 and 22
-  on 0.4.2, 16 and 17 on 0.5.4.
+  on 0.4.2, 16 and 17 on 0.5.4, so find the dumps by suffix
+  (`gfx1201/devtools/isa.py` does). `NN_final_isa.s` comes from a second
+  compile pass, not necessarily the binary that ran: rebuild before calling
+  an ISA difference real, and prefer bitwise outputs
+  (`gfx1201/devtools/ab.py`) as evidence that two trees compute the same.
 - In the IR, check the function attributes (`"amdgpu-waves-per-eu"`,
   `"amdgpu-flat-work-group-size"`, `denormal_fpenv`, `passthrough` entries)
   and the `fast`/`contract` flags on `fmul`/`fadd`/`fma`/`maxnum`.
