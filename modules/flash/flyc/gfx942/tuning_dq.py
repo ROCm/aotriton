@@ -10,6 +10,8 @@ builders take their defaults from here, so the two cannot drift.
 
 from fmha_knobs import GRID_AXIS_HEAD_FASTEST, GRID_AXIS_TILE_FASTEST, knobs_of  # noqa: F401  (the kernels read the grid axes here)
 from fmha_meta import FmhaInputMetadata
+import ati_bootstrap  # noqa: F401  (aotriton from this checkout)
+import aotriton.template_instantiation as ati
 from .knobs import BwdDqKnobs
 from .tuning_fwd import LADDER, check_tile, derive, plan, resolve_fields, rung  # noqa: F401  (re-exported for the kernels and benches)
 
@@ -90,6 +92,107 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: BwdDqKnobs | None = None) 
     if name == 'wide':
         k = derive(k, 'block_n', wide_block_n(k.wave_m))
     return derive(k, 'block_m', block_m(name, k.num_waves, meta.causal, k.wave_m)).with_flyc_fields()
+
+
+# Per-call rules (`ati.derives` yielded, `ir/runtime_rules.py`; the unified
+# entry `flyc/tuning_dq.py` applies them for JIT and AOT alike).
+def variants(meta: FmhaInputMetadata):
+    """`_SHORT_SEQ`'s wave counts for the calls in their boxes; the others keep the policy's."""
+    for pins, preds in _SHORT_SEQ.get((meta.block_dmodel, meta.padded_head, meta.causal), ()):
+        when = tuple(getattr(ati, op)(name, value) for name, op, value in preds)
+        when = when[0] if len(when) == 1 else when
+        for knob, value in pins.items():
+            yield ati.derives(knob, to=value, when=when)
+
+
+# Per-sequence-length wave counts per (tile, padded, causal): knob pins and the box,
+# an AND of `max_seqlen_q`/`max_seqlen_k` bounds, they hold for. Fewer waves (block_m 64/128) for short Q, where a 256-row block walks
+# padding. The wide body runs 4 waves only.
+#
+# Fitted as the forward's `_SHORT_SEQ` (gfx942/tuning_fwd.py), on the split
+# backward of the coverage sweep (2026-12-03; Sq x Sk 1..8192, bf16 and fp16,
+# features none/dropout/bias, every mask; each variant changes dQ only, so
+# the times are the whole split backward and the dQ share gains more).
+# Kept where the scope gains >= 3% in geomean and no cell is > 3% slower; padded
+# scopes were swept at hd40 (64), 100 (128), 200 (224) and 240 (256).
+_SHORT_SEQ = {
+    # hd32: geomean 1.226x, worst cell 1.000, within 3% of best 16% -> 64% (600 cells)
+    (32, False, False): [
+        ({'num_waves': 2}, (('max_seqlen_q', 'le', 64),)),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128))),
+    ],
+    # hd32: geomean 1.176x, worst cell 1.027, within 3% of best 7% -> 62% (1600 cells)
+    (32, False, True): [
+        ({'num_waves': 2}, (('max_seqlen_q', 'le', 64),)),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 128), ('max_seqlen_q', 'le', 256), ('max_seqlen_k', 'le', 64))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_k', 'le', 16))),
+    ],
+    # hd64: geomean 1.077x, worst cell 1.000, within 3% of best 34% -> 73% (600 cells)
+    (64, False, False): [
+        ({'num_waves': 4}, (('max_seqlen_q', 'le', 1), ('max_seqlen_k', 'le', 128))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'le', 1), ('max_seqlen_k', 'gt', 128))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 1), ('max_seqlen_q', 'le', 16), ('max_seqlen_k', 'le', 64))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'gt', 1), ('max_seqlen_q', 'le', 16), ('max_seqlen_k', 'gt', 64))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 16), ('max_seqlen_q', 'le', 128))),
+    ],
+    # hd64: geomean 1.044x, worst cell 1.013, within 3% of best 38% -> 69% (1600 cells)
+    (64, False, True): [
+        ({'num_waves': 4}, (('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'le', 1024))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'gt', 1024))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128))),
+    ],
+    # hd96: geomean 1.062x, worst cell 1.000, within 3% of best 30% -> 51% (600 cells)
+    (96, False, False): [
+        ({'num_waves': 4}, (('max_seqlen_q', 'le', 16), ('max_seqlen_k', 'le', 64))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'le', 16), ('max_seqlen_k', 'gt', 64))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 16), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'le', 1024))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'gt', 16), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'gt', 1024))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128))),
+    ],
+    # hd128: geomean 1.069x, worst cell 1.000, within 3% of best 20% -> 56% (600 cells)
+    (128, False, False): [
+        ({'num_waves': 4}, (('max_seqlen_q', 'le', 16), ('max_seqlen_k', 'le', 16))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'le', 16), ('max_seqlen_k', 'gt', 16))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 16), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'le', 4096))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'gt', 16), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'gt', 4096))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128))),
+    ],
+    # hd128: geomean 1.039x, worst cell 1.021, within 3% of best 23% -> 48% (1600 cells)
+    (128, False, True): [
+        ({'num_waves': 4}, (('max_seqlen_q', 'le', 128),)),
+    ],
+    # hd40: geomean 1.056x, worst cell 1.000, within 3% of best 26% -> 63% (600 cells)
+    (64, True, False): [
+        ({'num_waves': 4}, (('max_seqlen_q', 'le', 16), ('max_seqlen_k', 'le', 128))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'le', 16), ('max_seqlen_k', 'gt', 128))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 16), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'le', 64))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'gt', 16), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'gt', 64))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128))),
+    ],
+    # hd40: geomean 1.037x, worst cell 1.025, within 3% of best 16% -> 38% (1600 cells)
+    (64, True, True): [
+        ({'num_waves': 4}, (('max_seqlen_q', 'le', 16), ('max_seqlen_k', 'le', 256))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'le', 16), ('max_seqlen_k', 'gt', 256))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 16), ('max_seqlen_q', 'le', 128))),
+    ],
+    # hd100: geomean 1.052x, worst cell 1.000, within 3% of best 22% -> 52% (600 cells)
+    (128, True, False): [
+        ({'num_waves': 4}, (('max_seqlen_q', 'le', 1), ('max_seqlen_k', 'le', 64))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'le', 1), ('max_seqlen_k', 'gt', 64))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 1), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'le', 16))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'gt', 1), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'gt', 16))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128))),
+    ],
+    # hd100: geomean 1.032x, worst cell 1.000, within 3% of best 33% -> 57% (1600 cells)
+    (128, True, True): [
+        ({'num_waves': 4}, (('max_seqlen_q', 'le', 1), ('max_seqlen_k', 'le', 100))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'le', 1), ('max_seqlen_k', 'gt', 100))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 1), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'le', 16))),
+        ({'num_waves': 2}, (('max_seqlen_q', 'gt', 1), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'gt', 16))),
+        ({'num_waves': 4}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128))),
+    ],
+}
 
 
 # Unified entry (flyc/tuning_dq.py): the shared metadata.
