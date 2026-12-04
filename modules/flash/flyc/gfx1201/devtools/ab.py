@@ -150,11 +150,12 @@ def run_case(b, out):
                   philox_offset2=77)
     saved = {}
     if b['kernel'] == 'fwd':
-        q, k = tensor(H, sq_t, head_dim), tensor(hk, sk_t, head_dim)
-        v = tensor(hk, sk_t, head_dim_v, head_dim)
-        o = nan_like(H, sq_t, head_dim_v)
+        # A V/O window (`d_offset`) is `head_dim_v` columns of head_dim-wide V
+        # and O; O outside it is not the kernel's, and stays NaN.
+        q, k, v = tensor(H, sq_t, head_dim), tensor(hk, sk_t, head_dim), tensor(hk, sk_t, head_dim)
+        o = nan_like(H, sq_t, head_dim)
         lse = torch.full((batch * H, sq_t), float('nan'), device='cuda')
-        fn(q, k, v, o[..., :head_dim_v], batch, mq, lse=lse, **kw)
+        fn(q, k, v, o[..., :head_dim], batch, mq, lse=lse, **kw)
         saved.update(o=o, lse=lse)
     else:
         lse = randn(batch * H, sq_t, dtype=torch.float32) * 0.5 + 4.0
