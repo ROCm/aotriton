@@ -12,8 +12,10 @@
 import sys
 from pathlib import Path
 from dataclasses import dataclass
+from typing import ClassVar
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -38,14 +40,14 @@ def _register_attn_fwd(registry):
                                     registry=registry)
 
 
-def _describe_schema_only_debug(registry):
+def _describe_schema_only_debug(registry, perf=DebugPerf):
     # R declared locally; gaps + T_io from the cite; OWN schema-only perf (no
     # configs -> untunable).
     specs = [
         ati.cite('op_attn_fwd.triton.attn_fwd'),
         ati.tensor('R', 'T_io', strides='stride_r?', contiguous=-1,
                    wires_to='encoded_softmax'),
-        ati.tune.schema(DebugPerf),
+        ati.tune.schema(perf),
     ]
     debug = debug_stub()
     describe(debug, *specs, _validate=False)
@@ -83,6 +85,36 @@ def test_schema_only_compiles_one_default_signature():
     lut, sigs, binning = kdesc.translate_empty(f)
     assert len(sigs) == 1                      # exactly the default perf
     assert binning is None
+
+
+@dataclass
+class DebugPerfOwnCopts:
+    BLOCK_M: np.int16 = 64
+    BLOCK_N: np.int16 = 32
+    DEFAULT_COMPILER_OPTIONS: ClassVar[dict] = {'waves_per_eu': 1, 'num_warps': 2}
+
+
+def test_schema_only_default_compiler_options():
+    reg = InterfaceRegistry()
+    _register_attn_fwd(reg)
+    f = next(_describe_schema_only_debug(reg).gen_functionals({'gfx942': ['gfx942']}))
+    _, sigs, _ = _describe_schema_only_debug(reg).translate_empty(f)
+    assert sigs[0].copt_dict == {'waves_per_eu': 2, 'num_warps': 4, 'num_stages': 1}   # DEFAULT_COPT
+    kdesc = _describe_schema_only_debug(reg, perf=DebugPerfOwnCopts)
+    assert kdesc.is_tunable is False
+    _, sigs, _ = kdesc.translate_empty(next(kdesc.gen_functionals({'gfx942': ['gfx942']})))
+    # The schema's own options; the one it leaves out keeps DEFAULT_COPT's value.
+    assert sigs[0].copt_dict == {'waves_per_eu': 1, 'num_warps': 2, 'num_stages': 1}
+    assert 'DEFAULT_COMPILER_OPTIONS' not in kdesc._perf_struct.param_names()
+
+
+def test_schema_rejects_unknown_compiler_option():
+    @dataclass
+    class BadPerf:
+        BLOCK_M: np.int16 = 64
+        DEFAULT_COMPILER_OPTIONS: ClassVar[dict] = {'num_wraps': 2}
+    with pytest.raises(TypeError, match='num_wraps'):
+        ati.tune.schema(BadPerf)
 
 
 def test_perfless_kernel_inherits_cited_tune():

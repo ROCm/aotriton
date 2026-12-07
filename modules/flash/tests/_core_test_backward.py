@@ -115,6 +115,12 @@ elif BWD_IMPL == 'aiter':
     NPOT_HEADDIMS = [48, 80, 96, 160, 192]
     M8_HEADDIMS = [8, 24, 40, 56, 72, 88, 96, 120, 152, 184]
     DTYPES = [torch.float16, torch.bfloat16]
+elif BWD_IMPL == 'triton_split_exact':
+    # Compiled for bf16 head dims up to 128, without bias (aot/bwd_kernel_dq_exact.py).
+    POT_HEADDIMS = [16, 32, 64, 128]
+    NPOT_HEADDIMS = [48, 80, 96]
+    M8_HEADDIMS = [8, 24, 40, 56, 72, 88, 96, 120]
+    DTYPES = [torch.bfloat16]
 elif BWD_IMPL == 'flyc':
     # flyc. Full head-dim coverage, same as the split path: both FlyDSL backward
     # tile ladders (fmha_tuning_bwd_{dkdv,dq}_gfx1201._BLOCK_DMODEL_LADDER) cover
@@ -179,6 +185,17 @@ def remove_not_larger_than(data_list, threshold):
 def remove_outside(data_list, low, high):
     return [x for x in data_list if low <= x <= high]
 
+def skip_without_exact_kernel(dtype, hdim_max, bias):
+    '''Under BWD_IMPL=triton_split_exact, skip a case it has no kernel for.'''
+    if BWD_IMPL != 'triton_split_exact':
+        return
+    if dtype != torch.bfloat16:
+        pytest.skip('triton_split_exact is compiled for bf16 only.')
+    if hdim_max > 128:
+        pytest.skip('triton_split_exact is compiled for head dims up to 128 only.')
+    if bias:
+        pytest.skip('triton_split_exact is compiled without bias.')
+
 def cdiv(x, div):
     return (x + div - 1) // div
 
@@ -200,6 +217,9 @@ if LARGE_HEADDIM_ONLY:
     NPOT_HEADDIMS = remove_not_larger_than(NPOT_HEADDIMS, 192)
     PRIME_HEADDIMS = remove_not_larger_than(PRIME_HEADDIMS, 192)
     M8_HEADDIMS = remove_not_larger_than(M8_HEADDIMS, 192)
+
+if BWD_IMPL == 'triton_split_exact':
+    PRIME_HEADDIMS = remove_larger_than(PRIME_HEADDIMS, 128)
 
 # gfx1250 is in preview, and its kernels are not built for hdim > 256 to avoid
 # hitting compiler bugs; there is nothing to test above 256.
@@ -278,6 +298,7 @@ _BWDOP_ID = {
     'triton_fuse'   : 'Fused',
     'aiter'         : 'AITERASM',
     'flyc'          : 'Flyc',
+    'triton_split_exact' : 'SplitExact',
 }
 BWDOP_ids = [_BWDOP_ID[BWD_IMPL]]
 
@@ -330,6 +351,7 @@ def _do_test_op_bwd(request, args, device_str='cuda'):
             pytest.skip("hdim_qk != hdim_vo is not exposed by AITER ASM backend.")
         if not isinstance(N_HEADS, int):
             pytest.skip("GQA is not exposed in AITER ASM backend.")
+    skip_without_exact_kernel(dtype, HDIM_MAX, bias_type is not None)
     if causal and bias_type is not None:
         pytest.skip("_scaled_dot_product_attention: Explicit attn_mask should not be set when is_causal=True")
     if SMALL_VRAM and seqlen_q * seqlen_k * HDIM_MAX * dtype.itemsize > 4096 * 8192 * 256 * 2:
@@ -818,6 +840,7 @@ def core_test_nonpositive_scale_symmetry(dtype, sm_scale, seqlen_q, seqlen_k):
         pytest.skip('SKIP_BWD=1 excludes backward checks')
     if BWD_IMPL == 'aiter':
         pytest.skip('AITER ASM does not support matrix bias')
+    skip_without_exact_kernel(dtype, 16, True)
     # Q = K = 0, so every score is `bias_val` regardless of sm_scale (including
     # 0 and negative). Softmax is uniform over seqlen_k keys. This is the
     # non-positive-scale analogue of core_test_matrix_bias_fwd_bwd_symmetry, with
@@ -878,6 +901,7 @@ def core_test_matrix_bias_fwd_bwd_symmetry(dtype, bias_val):
     # bias=64. Biases this large are the point of the test: the random biases in
     # test_op_bwd_with_matrix_bias are small enough to hide the error under its
     # tolerance.
+    skip_without_exact_kernel(dtype, 16, True)
     device = 'cuda'
     D_HEAD = 16
     q = torch.zeros((1, 1, 1, D_HEAD), device=device, dtype=dtype, requires_grad=True)

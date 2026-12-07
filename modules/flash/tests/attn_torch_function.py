@@ -36,7 +36,7 @@ from typing import Callable
 # declares and the library publishes through OpAttn{Fwd,Bwd}Backend.by_index:
 #
 #   op_attn_fwd : triton  aiter  flyc
-#   op_attn_bwd : triton_split  triton_fuse  aiter  flyc
+#   op_attn_bwd : triton_split  triton_fuse  aiter  flyc  triton_split_exact
 #
 # Unset means the operator selects. An explicit name is NOT the same as leaving
 # it unset even when it names the default: forcing sets disable_fallback in the
@@ -54,6 +54,7 @@ from typing import Callable
 #   aiter               : POT up to 128, NPOT up to 192, M8 up to 184;
 #                         fp16/bf16 only; no GQA; no dropout
 #   flyc                : full head-dim coverage; fp16/bf16 only
+#   triton_split_exact  : head dims up to 128; bf16 only; no bias (opt-in)
 def _resolve_impl(envvar, backend_struct, opname):
     """(name, index) for `$envvar`, or (None, None) when it is unset."""
     name = os.getenv(envvar, default=None)
