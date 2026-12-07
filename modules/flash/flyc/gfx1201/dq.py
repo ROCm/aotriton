@@ -105,6 +105,7 @@ class DqTraits:
     kt_transposed: bool      # K^T loaded transposed (knob arm) or derived from K
     kv_prefetch_dist: int    # 0, or 1 (knob arm): K/V(j+1) carried across the back edge
     bias_prefetch: bool      # a bias build's B(j+1) carried across the back edge
+    db_nontemporal: bool     # dB's v8 stores non-temporal
     kv_addr_hoist: bool
     lpt_tile_order: bool
     tile_fastest_kv_bytes: int  # renumber the grid tile-fastest past this much K/V (`utils.kv_over`)
@@ -206,6 +207,7 @@ def dq_traits(meta, knobs):
                   kt_transposed=knobs.kt_lds_layout == "transposed",
                   kv_prefetch_dist=knobs.kv_prefetch_dist,
                   bias_prefetch=bool(meta.bias) and knobs.bias_prefetch_dist == 1,
+                  db_nontemporal=bool(meta.bias) and bool(knobs.db_nontemporal),
                   kv_addr_hoist=bool(knobs.kv_addr_hoist),
                   lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
                   tile_fastest_kv_bytes=knobs.tile_fastest_kv_bytes,

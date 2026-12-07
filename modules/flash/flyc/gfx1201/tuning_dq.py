@@ -384,6 +384,26 @@ def default_bias_prefetch_dist(head_dim: int, bias: bool) -> int:
     return int(bool(bias) and head_dim in _BIAS_PREFETCH_HEAD_DIMS)
 
 
+# dB's v8 stores non-temporal (a streaming hint; the values are the same).
+#
+# Interleaved, B1 bf16 bias, FlyDSL 0.4.2, TFLOPS, temporal -> non-temporal:
+#
+#   head_dim  shape        pitch 8192 (Sk)    pitch Sk + 64
+#   64        H32 S8192    26.0 -> 31.8       28.4 -> 29.9
+#   128       H32 S8192    42.8 -> 49.7       -
+#   256       H8  S16384   33.9 -> 29.3       -
+#
+# At 64 and 128 it keeps the bias rows dB would evict (a 128-byte bias line
+# serves two tiles); at 256, which spills, it loses. Larger head dims are
+# unmeasured and stay temporal.
+_DB_NONTEMPORAL_MAX_HEAD_DIM = 128
+
+
+def default_db_nontemporal(head_dim: int) -> bool:
+    """Whether a bias build stores dB non-temporal at this head_dim."""
+    return head_dim <= _DB_NONTEMPORAL_MAX_HEAD_DIM
+
+
 # LLVM's `amdgpu-sched-strategy` function attribute. Unset ("" -> the default
 # GCN scheduler) everywhere except head_dim 512.
 #
@@ -517,6 +537,8 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "BwdDqKnobs | None" = None
         s = replace(s, tile_fastest_kv_bytes=default_tile_fastest_kv_bytes(hd, meta.causal))
     if s.bias_prefetch_dist is None:
         s = replace(s, bias_prefetch_dist=default_bias_prefetch_dist(hd, meta.bias))
+    if s.db_nontemporal is None:
+        s = replace(s, db_nontemporal=default_db_nontemporal(hd))
     if s.flat_work_group_size is None:
         s = replace(s, flat_work_group_size=32 * s.num_waves)
     # `block_m`, `num_waves` and `shards` state one fact twice over, so they

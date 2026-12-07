@@ -136,7 +136,8 @@ def ds(ctx, p, dp):
 
 @flyc.jit
 def store_db(ctx, ds_vals, kv_start, masked):
-    """dB = dS, one v8 per group of 8 columns. Guarded by the row (`ctx.q_in`)
+    """dB = dS, one v8 per group of 8 columns (non-temporal under the
+    `db_nontemporal` knob). Guarded by the row (`ctx.q_in`)
     and the caller wanting dB (`ctx.store_db`: nonzero dB strides). In a masked
     tile a group past seqlen_k is skipped, and the group holding seqlen_k is
     stored element by element up to it: dB's columns at or past seqlen_k (the
@@ -146,23 +147,24 @@ def store_db(ctx, ds_vals, kv_start, masked):
     db_ptr = ctx.db_ptr
     db_row = ctx.db_row
     elem = ctx.elem
+    nt = ctx.traits.db_nontemporal
     if ctx.q_in & ctx.store_db:
-        _store_db(s_cols, ds_vals, kv_start, seq, db_ptr, db_row, elem, masked)
+        _store_db(s_cols, ds_vals, kv_start, seq, db_ptr, db_row, elem, masked, nt)
 
 
 @flyc.jit
-def _store_db(s_cols, ds_vals, kv_start, seq, db_ptr, db_row, elem, masked):
+def _store_db(s_cols, ds_vals, kv_start, seq, db_ptr, db_row, elem, masked, nt):
     cols = s_cols(0, fx.Int32(kv_start))
     for o in range_constexpr(len(ds_vals) // 8):
         c0 = cols[o * 8]
         vals = [_db_value(ds_vals[o * 8 + r], elem) for r in range_constexpr(8)]
         if const_expr(masked):
             if c0 + fx.Int32(8) <= seq:
-                _db_group(db_ptr, db_row, c0, vals, elem)
+                _db_group(db_ptr, db_row, c0, vals, elem, nt)
             if (c0 < seq) & (c0 + fx.Int32(8) > seq):
                 _db_tail(db_ptr, db_row, c0, vals, seq, elem)
         else:
-            _db_group(db_ptr, db_row, c0, vals, elem)
+            _db_group(db_ptr, db_row, c0, vals, elem, nt)
 
 
 def _db_value(v, elem):
@@ -173,15 +175,16 @@ def _db_value(v, elem):
     return fx.Float32(_llvm.intr_arithmetic_fence(fx.as_ir_value(fx.Float32(v)))).to(elem)
 
 
-def _db_group(db_ptr, db_row, c0, vals, elem):
-    # Non-temporal: dB is written once and never read here, and the bias rows
-    # it would evict are (a 128-byte line serves two tiles).
+def _db_group(db_ptr, db_row, c0, vals, elem, nt):
+    # `nt` (the `db_nontemporal` knob): a streaming store. dB is written once
+    # and never read here, while the bias rows it would evict are (a 128-byte
+    # line serves two tiles).
     tensor_io.store_vec(db_ptr,
                         db_row + fx.Index(c0),
                         fx.Index(0),
                         Vec.from_elements(vals, elem).ir_value(),
                         elem,
-                        nontemporal=True)
+                        nontemporal=True if nt else None)
 
 
 @flyc.jit

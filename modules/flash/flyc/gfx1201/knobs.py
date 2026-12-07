@@ -93,6 +93,8 @@ class BwdDqKnobs(FlycQKnobs):
     # A bias build's B(j+1) carried in VGPRs (1), or B(j) loaded in its own
     # tile (0). Inert without a bias.
     bias_prefetch_dist: int | None = None
+    # A bias build's dB stores non-temporal (streaming). Inert without a bias.
+    db_nontemporal: bool | None = None
 
     flat_work_group_size: int | None = None
     sched_strategy: str | None = None

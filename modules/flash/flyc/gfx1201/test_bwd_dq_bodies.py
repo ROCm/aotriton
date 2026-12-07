@@ -393,6 +393,9 @@ KNOB_ARMS = (
     (64, 0, {"bias_prefetch_dist": 1}),
     (256, 0, {"bias_prefetch_dist": 1}),
     (384, 0, {"bias_prefetch_dist": 1}),
+    # dB's stores temporal where the policy streams them, and the reverse.
+    (64, 0, {"db_nontemporal": False}),
+    (256, 0, {"db_nontemporal": True}),
 )
 
 
