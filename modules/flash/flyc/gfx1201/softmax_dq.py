@@ -65,14 +65,17 @@ def flatten(s_accs, dp_accs):
 
 
 @flyc.jit
-def scores(ctx, s, kv_start, masked):
+def scores(ctx, s, kv_start, masked, bias=None):
     """S of the KV tile at `kv_start`: scaled to base 2 (`ctx.sm_log2e`), bias
     added (as bias * log2(e)), masked to -inf where `masked` (the forward's
-    mask: KV tail and band)."""
+    mask: KV tail and band). `bias` is the tile's `load_bias`, if the body
+    issued it ahead; else it is loaded here."""
     fm = ctx.fastmath
     s = [fm.mul(v, ctx.sm_log2e) for v in s]
     if const_expr(ctx.traits.bias):
-        s = softmax.add_bias(ctx, s, load_bias(ctx, kv_start, len(s) // 8, masked), kv_start, masked, 0)
+        if const_expr(bias is None):
+            bias = load_bias(ctx, kv_start, len(s) // 8, masked)
+        s = softmax.add_bias(ctx, s, bias, kv_start, masked, 0)
     if const_expr(masked):
         s = softmax.mask(ctx, s, kv_start, 0)
     return s
@@ -84,6 +87,20 @@ def load_bias(ctx, kv_start, groups, clamp):
     `ctx.b_row` is the row's element offset (its row clamped: a block's dead
     rows still run this load); columns count from the bias row's start."""
     return softmax.bias_groups(ctx, ctx.b_row, kv_start, 0, groups, clamp)
+
+
+def bias_prefetch(ctx, kv_start, t):
+    """`load_bias` of the KV tile at `kv_start`, the S GEMM `t`'s groups,
+    clamped: the body issues it a tile ahead (`bias_prefetch_dist=1`) and
+    carries it (`ctx.b_regs`), and the tile ahead of the last is past
+    seqlen_k."""
+    return load_bias(ctx, kv_start, t.out_tiles, True)
+
+
+def bias_first(ctx, kv_start, live, t, elem):
+    """The first tile's `bias_prefetch` if `live` (an Index 0 or 1), else zeros."""
+    zeros = [Vec.filled(8, 0.0, elem).ir_value() for _ in range(t.out_tiles)]
+    return ctx.first_tile(lambda: bias_prefetch(ctx, kv_start, t), live, zeros)
 
 
 def p_from_lse(ctx, s):

@@ -354,6 +354,36 @@ _DEFAULT_KT_LDS_LAYOUT = "scalar"
 _KV_PREFETCH_DIST_BY_HEAD_DIM: dict[int, int] = {192: 1}
 _DEFAULT_KV_PREFETCH_DIST = 0
 
+# Distance-1 bias prefetch: a bias build loads B(j+1) at the top of tile j and
+# carries it, so the bias's DRAM latency hides behind a whole iteration rather
+# than the S and dP GEMMs alone. The bias is a (B, H, Sq, Sk) stream read once,
+# and with dB written once it is most of this kernel's traffic.
+#
+# **0 everywhere: the arm is not bitwise.** The loaded values are the same, but
+# moving the load changes where it sits in the IR, and under the softmax's
+# fast-math flags (`reassoc`, `contract`) that changes how s * scale + bias *
+# log2(e) - lse is associated and fused: 1-ulp differences in a few dB and dQ
+# elements per case (`ab.py`). Issuing B(j) early in its own tile, uncarried,
+# moves it just the same. It is the user's call whether that is acceptable.
+#
+# What it would buy, interleaved, 2 reps, B1 H32 S8192 bf16 bias, pitch Sk
+# (8192), FlyDSL 0.4.2, TFLOPS 0 -> 1:
+#
+#   head_dim   16    32    48    64    80    96    128   160   192   256   384   512
+#             6.9   14.7  20.6  26.0  28.9  30.5  42.8  38.9  42.8  36.7  25.1  26.2
+#          -> 5.0   14.0  21.0  27.2  29.7  34.0  44.7  39.3  41.0  33.8  25.6  26.5
+#
+# With the pitch padded by 64 elements (see the README's bias layout): 64 28.4
+# -> 32.1, 128 47.8 -> 52.2, 256 43.0 -> 41.9. It loses where the carry costs
+# occupancy or spills: the 16-wave builds (16, 192-256) and 32.
+_BIAS_PREFETCH_HEAD_DIMS: frozenset[int] = frozenset()
+
+
+def default_bias_prefetch_dist(head_dim: int, bias: bool) -> int:
+    """0 or 1: a bias build's next-tile bias carried in VGPRs; 0 without a bias."""
+    return int(bool(bias) and head_dim in _BIAS_PREFETCH_HEAD_DIMS)
+
+
 # LLVM's `amdgpu-sched-strategy` function attribute. Unset ("" -> the default
 # GCN scheduler) everywhere except head_dim 512.
 #
@@ -485,6 +515,8 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "BwdDqKnobs | None" = None
         s = replace(s, kv_prefetch_dist=_KV_PREFETCH_DIST_BY_HEAD_DIM.get(hd, _DEFAULT_KV_PREFETCH_DIST))
     if s.tile_fastest_kv_bytes is None:
         s = replace(s, tile_fastest_kv_bytes=default_tile_fastest_kv_bytes(hd, meta.causal))
+    if s.bias_prefetch_dist is None:
+        s = replace(s, bias_prefetch_dist=default_bias_prefetch_dist(hd, meta.bias))
     if s.flat_work_group_size is None:
         s = replace(s, flat_work_group_size=32 * s.num_waves)
     # `block_m`, `num_waves` and `shards` state one fact twice over, so they

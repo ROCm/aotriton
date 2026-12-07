@@ -27,6 +27,8 @@ forward's O layout: no lane exchange anywhere.
 Distance 0: each tile is loaded and stored under one guard. `kv_prefetch_dist=1`
 carries K(j+1), V(j+1) in VGPRs across the back edge instead, issued right
 after tile j is stored (the policy picks it at head dim 192 only).
+The knob arm `bias_prefetch_dist=1` carries a bias build's B(j+1) the same
+way, issued first thing in tile j (`softmax_dq.bias_prefetch`).
 
 One body, not narrow + sharded. Head-dim shards (256-512: `shards` waves
 share a Q row sub-tile, each owning a slice of the head dim) change two things
@@ -102,6 +104,7 @@ class DqTraits:
     block_size: int
     kt_transposed: bool      # K^T loaded transposed (knob arm) or derived from K
     kv_prefetch_dist: int    # 0, or 1 (knob arm): K/V(j+1) carried across the back edge
+    bias_prefetch: bool      # a bias build's B(j+1) carried across the back edge
     kv_addr_hoist: bool
     lpt_tile_order: bool
     tile_fastest_kv_bytes: int  # renumber the grid tile-fastest past this much K/V (`utils.kv_over`)
@@ -185,6 +188,7 @@ def dq_traits(meta, knobs):
     assert knobs.block_m == MMA * (num_waves // shards), (knobs.block_m, num_waves, shards)
     assert knobs.kt_lds_layout in ("scalar", "transposed"), knobs.kt_lds_layout
     assert knobs.kv_prefetch_dist in (0, 1), knobs.kv_prefetch_dist
+    assert knobs.bias_prefetch_dist in (0, 1), knobs.bias_prefetch_dist
     block_size = knobs.flat_work_group_size or num_waves * WAVE
     assert block_size == num_waves * WAVE, f"flat_work_group_size {block_size} contradicts {num_waves} waves"
     assert not (meta.bias and meta.causal), "bias and causal are mutually exclusive, as in the forward"
@@ -201,6 +205,7 @@ def dq_traits(meta, knobs):
                   block_size=block_size,
                   kt_transposed=knobs.kt_lds_layout == "transposed",
                   kv_prefetch_dist=knobs.kv_prefetch_dist,
+                  bias_prefetch=bool(meta.bias) and knobs.bias_prefetch_dist == 1,
                   kv_addr_hoist=bool(knobs.kv_addr_hoist),
                   lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
                   tile_fastest_kv_bytes=knobs.tile_fastest_kv_bytes,
@@ -233,6 +238,8 @@ def build_dq_module_primary(meta, knobs):
     philox = Philox(width=tr.philox_width)
     host_causal_type, causal_type = host.fwd_causal_types(meta.causal_type)
     carried = ('dq', 'k_regs', 'v_regs') if tr.kv_prefetch_dist else ('dq',)
+    # The bias prefetch carries the next tile's bias too (`softmax_dq.bias_prefetch`).
+    carried = carried + (('b_regs',) if tr.bias_prefetch else ())
 
     @fx.struct
     class SharedStorage:
@@ -294,7 +301,7 @@ def build_dq_module_primary(meta, knobs):
         _ = tag                     # puts every traits field in the JIT cache key
         # ctx: the frozen traits plus the run-time state. `carried` crosses the
         # tile loop's back edge: the dQ accumulators, then (prefetch arm) the
-        # loaded K(j+1) and V(j+1) vectors.
+        # loaded K(j+1) and V(j+1) vectors, and a bias build's B(j+1).
         ctx = flex_gemm.Ctx(tr, carried=carried)
         ctx.fastmath = fastmath
         ctx.elem = elem
@@ -533,8 +540,9 @@ def build_dq_module_primary(meta, knobs):
 
         ctx.dq = [fx.as_ir_value(Vec.filled(8, 0.0, fx.Float32)) for _ in range(dqg.out_tiles)]
 
-        # ---- prologue (prefetch arm): the first walked tile's K and V -> VGPRs ----
-        if const_expr(tr.kv_prefetch_dist):
+        # ---- prologue (prefetch arm, bias): the first walked tile's K and V,
+        # and B, -> VGPRs ----
+        if const_expr(tr.kv_prefetch_dist or tr.bias_prefetch):
             if const_expr(tr.causal):
                 _kv_tiles_i32 = _r.n_full + _r.n_left + _r.n_right
             else:
@@ -545,6 +553,9 @@ def build_dq_module_primary(meta, knobs):
                 _first_col = fx.Index(_r.full_col0 if _r.n_full > fx.Int32(0) else _r.masked_col0)
             else:
                 _first_col = fx.Index(0)
+        if const_expr(tr.bias_prefetch):
+            ctx.b_regs = softmax_dq.bias_first(ctx, _first_col, _live, sg, elem)
+        if const_expr(tr.kv_prefetch_dist):
             _nk = flex_gemm.n_load(sg)
             _zeros = [Vec.filled(flex_gemm.VEC, 0.0, elem).ir_value() for _ in range(_nk + flex_gemm.n_load(dpg))]
 
@@ -589,6 +600,10 @@ def build_dq_module_primary(meta, knobs):
         def iteration(kv_start, masked, kv_next):
             if const_expr(kv_next is None):
                 kv_next = kv_start + fx.Index(block_n)
+            if const_expr(tr.bias_prefetch):
+                # B(j) arrived over the last iteration; B(j+1)'s loads go first.
+                b_regs = ctx.b_regs
+                ctx.b_regs = softmax_dq.bias_prefetch(ctx, kv_next, sg)
             # Every wave is done with the previous tile before it is overwritten.
             gpu.barrier()
             if const_expr(tr.kv_prefetch_dist):
@@ -611,7 +626,10 @@ def build_dq_module_primary(meta, knobs):
             s_accs, dp_accs = softmax_dq.reduce(ctx, s_accs, dp_accs)
             # dS = P * (dP - delta), P from the LSE; dropout masks dP.
             s, dp = softmax_dq.flatten(s_accs, dp_accs)
-            s = softmax_dq.scores(ctx, s, kv_start, masked)
+            if const_expr(tr.bias_prefetch):
+                s = softmax_dq.scores(ctx, s, kv_start, masked, b_regs)
+            else:
+                s = softmax_dq.scores(ctx, s, kv_start, masked)
             p = softmax_dq.p_from_lse(ctx, s)
             if const_expr(tr.dropout):
                 dp = softmax_dq.dropout(ctx, dp, kv_start)

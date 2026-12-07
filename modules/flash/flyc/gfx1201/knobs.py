@@ -90,6 +90,9 @@ class BwdDqKnobs(FlycQKnobs):
     kt_lds_layout: str | None = None
     kv_addr_hoist: bool | None = None
     kv_prefetch_dist: int | None = None
+    # A bias build's B(j+1) carried in VGPRs (1), or B(j) loaded in its own
+    # tile (0). Inert without a bias.
+    bias_prefetch_dist: int | None = None
 
     flat_work_group_size: int | None = None
     sched_strategy: str | None = None
