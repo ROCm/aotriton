@@ -261,8 +261,12 @@ attn_bwd(const attn_bwd_params& in,
       return hipErrorInvalidValue;
     }
     // flyc reads the wider Out at the cost of a bf16 one; split covers what it does not.
-    context.backend_index = flyc_bwd_available(context, gpu) ? OpAttnBwdContext::kMetro_Flyc
-                                                              : OpAttnBwdContext::kMetro_TritonSplit;
+    // flyc's varlen backward with a bias is wrong on gfx942, so that pair stays on split.
+    const bool varlen_bias = bool(in.B) && (varlen_mode_to_wire(varlen.qmode) != 0 ||
+                                            varlen_mode_to_wire(varlen.kmode) != 0);
+    context.backend_index = !varlen_bias && flyc_bwd_available(context, gpu)
+                                ? OpAttnBwdContext::kMetro_Flyc
+                                : OpAttnBwdContext::kMetro_TritonSplit;
   }
   AOTRITON_LOG(LOG_DEBUG, "v3::flash::attn_bwd context.backend_index = %d", static_cast<int>(context.backend_index));
   err = context.launch(gpu, stream);
