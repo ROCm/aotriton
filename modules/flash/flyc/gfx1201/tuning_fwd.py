@@ -117,6 +117,26 @@ _ROWS_PER_Q_TILE = 16
 # no longer fits; 8 is 92.5/92.0 against 84.4/81.2 TFLOPS non-causal/causal.
 # 48/80/96/160 were swept at the same time and are unchanged; 192 is already
 # at its optimum.
+#
+# Re-swept on the layout-API bodies, tile-fastest (B2 H32 S8192 bf16,
+# 0.4.2, interleaved medians, non-causal/causal TFLOPS). With the K/V re-reads
+# served by the cache, BLOCK_M no longer buys bandwidth, and no entry moved:
+#
+#   hd   (shards, BLOCK_M): TFLOPS
+#    64  (1, 256) 88.5/82.6   (1, 128) 88.3/84.0
+#    96  (1, 256) 97.1/91.1   (1, 128) 94.1/88.7
+#   128  (1, 128) 97.4/92.2   (1, 256) 80.0/79.8   (1, 64) 88.3/84.4
+#   192  (1, 128) 98.1/93.0   (1, 256) 98.3/92.6
+#   256  (1, 256) 95.0/90.9   (1, 128) 35.7/46.8
+#   384  (2, 64)  77.0/75.6   (2, 96) 78.9/75.1   (3, 64) 63.5/61.8   (4, 48) 64.8/63.2
+#   512  (4, 32)  54.0/54.2   (4, 64) 53.3/53.4   (4, 48) 45.9/36.6   (2, 64) 30.8/29.6
+#
+# hd 512 at (4, 48) and (4, 64) fit LDS only since the S reduction's scratch
+# may alias K (`fwd_sharded.py`); (4, 64) spills nothing where (4, 32) spills
+# 24 VGPRs, and is no faster: hd 512 is bound by the per-tile barriers and the
+# shards' duplicated softmax, not by spills or bandwidth. On FlyDSL 0.5.4 it
+# is 53.6/60.0 against 56.2/50.1 at (4, 32): revisit at the pin bump. More V
+# passes (`vo_chunks` 4 at hd 512, 2 at hd 384) cost 8-20%: two barriers each.
 _SHARDS_BY_HEAD_DIM = {224: 1, 256: 1, 384: 2}
 _Q_TILES_BY_HEAD_DIM = {48: 8, 64: 16, 80: 16, 96: 16, 128: 8, 160: 16, 192: 8, 224: 16, 256: 16, 384: 4, 512: 2}
 
@@ -152,6 +172,42 @@ _DIST0_BLOCK_M_BY_HEAD_DIM = {224: 64}
 # it requires NUM_S_VALS == 16, i.e. BLOCK_N == 32. Widening it would mean
 # rewriting that unroll (planned for the interval-decomposition work).
 _DIST0_BLOCK_N_BY_HEAD_DIM_NONCAUSAL = {16: 128, 32: 64}
+
+
+# Which blocks run side by side (`tile_fastest_kv_bytes`, `utils.grid_q_tile`).
+# The launch grid is head-fastest, so the blocks resident at once are Q tiles of
+# *different* heads, each streaming its own K and V. Where those do not fit the
+# cache, every block reads every KV tile from DRAM: at S8192, TFLOPS / BLOCK_M
+# (flops per K/V byte) put hd 384 (BLOCK_M 64, 41.0 TFLOPS) and 512 (BLOCK_M 32,
+# 21.0) both at ~650 GB/s, the card's DRAM bandwidth. Renumbering the grid so
+# consecutive blocks are Q tiles of one head lets them share each KV tile
+# through the cache. Interleaved medians, B2 H32 S8192 bf16, 0.4.2,
+# head-fastest -> tile-fastest:
+#
+#   hd   non-causal      causal        |  hd   non-causal      causal
+#   16   55.7 ->  55.7   51.0 ->  49.9 |  128  79.7 ->  96.8   86.5 ->  93.3
+#   32   71.5 ->  72.4   69.3 ->  67.2 |  160  91.0 ->  95.6   81.8 ->  85.8
+#   48   76.1 ->  76.5   74.2 ->  73.1 |  192  79.5 ->  98.2   79.8 ->  95.0
+#   64   85.8 ->  86.4   82.0 ->  80.5 |  224  94.6 ->  99.9   90.9 ->  95.6
+#   80   90.8 ->  95.2   87.1 ->  86.9 |  256  91.1 ->  95.8   88.0 ->  92.4
+#   96   91.5 ->  95.7   89.1 ->  90.4 |  384  41.0 ->  75.8   53.6 ->  74.4
+#                                      |  512  21.0 ->  53.9   26.5 ->  53.8
+#
+# Where the K and V fit the cache, there is nothing to gain and causal loses:
+# a head's tiles cost 1..n KV tiles each, and head-fastest keeps the resident
+# blocks on one tile index, hence of one duration (why the grid is
+# head-fastest). Causal, head-fastest -> tile-fastest, at shorter sequences:
+#
+#   B2 H16 S2048:  hd 128  91.3 -> 82.0   192  87.9 -> 82.9   256  80.8 -> 76.9
+#   B1 H8  S4096:  hd 128  94.9 -> 80.4   192  97.2 -> 86.7   256  92.2 -> 81.3
+#
+# (non-causal there: within +-4%, noise at these durations). So the kernel
+# renumbers at run time, when one batch entry's K and V (num_head_k *
+# max_seqlen_k * (hd + hd_v) * 2 bytes) exceed the last-level cache (64 MiB).
+# At S8192 H32 that is from hd 80 up (80 MiB); hd 64 (64 MiB) stays head-fastest,
+# which it prefers causal (82.0 vs 80.5) and barely loses non-causal (85.8 vs
+# 86.4). The threshold does not depend on the build, so it is one value.
+_TILE_FASTEST_KV_BYTES = 64 << 20
 
 
 def default_prefetch_dist(head_dim):
@@ -416,6 +472,8 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "FmhaKnobs | None" = None)
         raise ValueError(f"row_subtiles=2 requires head_dim <= {_ROW_SUBTILES_2_MAX_HEAD_DIM}, " f"got {hd}")
     if s.kv_addr_hoist is None:
         s = replace(s, kv_addr_hoist=_kv_addr_hoist(hd, meta.causal))
+    if s.tile_fastest_kv_bytes is None:
+        s = replace(s, tile_fastest_kv_bytes=_TILE_FASTEST_KV_BYTES)
     if s.k_prefetch_dist is None:
         # Two row sub-tiles require the prefetched, transposed V layout.
         s = replace(

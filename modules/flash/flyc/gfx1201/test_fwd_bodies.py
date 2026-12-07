@@ -188,13 +188,15 @@ def _check_varlen(tag, q, k, v, out, lse, cu_q, cu_k, scale, bias=None, mask_of=
         check_fwd(f"{tag} seq{z}", out[0, :, qs], lse[:, qs], ref, ref_lse)
 
 
+@pytest.mark.parametrize("renumber", (False, True))
 @pytest.mark.parametrize("feature", ("plain", "bias", "dropout"))
 @pytest.mark.parametrize("causal_type", (0, 2))
 @pytest.mark.parametrize("head_dim", ALL_HEAD_DIMS)
-def test_varlen(head_dim, causal_type, feature):
+def test_varlen(head_dim, causal_type, feature, renumber):
     """A compact batch (H4 Hk2): the bias is BHSS, (sequences, H, max_sq, max_sk)
     with rows and columns local to each sequence; the dropout stream's planes are
-    (sequence, head), its rows and columns local, pitched by the max lengths."""
+    (sequence, head), its rows and columns local, pitched by the max lengths.
+    `renumber`: the grid renumbered tile-fastest (`tile_fastest_kv_bytes` 0)."""
     bias, dropout = feature == "bias", feature == "dropout"
     if bias and causal_type:
         pytest.skip("bias and causal are mutually exclusive")
@@ -219,7 +221,8 @@ def test_varlen(head_dim, causal_type, feature):
 
         def keep_of(z, sq, sk):
             return keep_all[z, :, :sq, :sk]
-    key = (head_dim, "bf16", causal_type, bias, dropout, h)
+    overrides = (("tile_fastest_kv_bytes", 0),) if renumber else ()
+    key = (head_dim, "bf16", causal_type, bias, dropout, h, overrides)
     tag = f"{key} varlen"
     _run(tag, key, BODY_OF[head_dim], (q, k, v, 1, mq), out, lse, **kw)
     _check_varlen(tag,
@@ -402,6 +405,19 @@ KNOB_ARMS = (
     (512, 0, {"block_m": 64}, (333, 517)),
     (512, 2, {"block_m": 48}, (517, 333)),
     (384, 1, {"block_m": 96}, (333, 517)),
+    # the grid order: renumbered always (0), by the run-time test (1: true,
+    # 1 << 40: false) and never (-1), on each body; the policy's own value
+    # never renumbers shapes this small
+    (16, 0, {"tile_fastest_kv_bytes": 0}, (333, 517)),
+    (32, 1, {"tile_fastest_kv_bytes": 1}, (333, 517)),
+    (64, 2, {"tile_fastest_kv_bytes": 0}, (517, 333)),
+    (128, 0, {"tile_fastest_kv_bytes": 1}, (333, 517)),
+    (128, 1, {"tile_fastest_kv_bytes": -1}, (333, 517)),
+    (256, 1, {"tile_fastest_kv_bytes": 0}, (333, 517)),
+    (192, 0, {"tile_fastest_kv_bytes": 1 << 40}, (333, 517)),
+    (384, 2, {"tile_fastest_kv_bytes": 0}, (517, 333)),
+    (512, 0, {"tile_fastest_kv_bytes": 1}, (333, 517)),
+    (512, 1, {"tile_fastest_kv_bytes": 0}, (333, 517)),
     (192, 1, {"block_m": 64}, (333, 517)),
 )
 

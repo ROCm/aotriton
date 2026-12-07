@@ -55,6 +55,14 @@ body). Each body asserts against the knobs it does not build.
   staged in column chunks where it would not fit LDS beside K (hd 512). The
   reduction's scratch aliases V^T, or K where V^T is too small for it (hd 512
   at 12 or 16 waves; then the barrier comes before the slots are written).
+- **Grid order (forward)**: the launch grid is (head, Q tile, batch), head
+  fastest, fixed by the C++ shim. The kernel renumbers the blocks
+  (`utils.grid_q_tile`) so consecutive blocks are Q tiles of one head and
+  share its K and V through the cache, when a batch entry's K and V outgrow
+  the cache (`tile_fastest_kv_bytes`, a run-time test: 64 MiB). Head-fastest,
+  every resident block streamed a different head's K and V from DRAM: hd 384
+  and 512 were bound at ~650 GB/s (41 and 21 TFLOPS at S8192). Where K and V
+  fit, head-fastest stays: it keeps causal blocks of one duration together.
 - **dQ**: S^T, dP^T over the head dim, dQ^T over the tile; distance 0. Head-dim
   shards (384, 512) only add a column offset and the S + dP reduction in the
   `reduce` slot, so one body serves all head dims (gfx942 split its dQ because
@@ -159,7 +167,9 @@ except:
 - forward hd 512 causal is 6% slower (22.7 -> 21.3 TFLOPS): both builds sit
   at 256 VGPRs with about 45 spills, so it is register-allocation luck. Reading
   K with hand-written addresses and `fx.gemm` would give +12%; the plain
-  layout form was kept because it reads better (left to tuning).
+  layout form was kept because it reads better. Stage 2's grid order then
+  took it to 54 TFLOPS (it was DRAM-bound, not register-bound), and at 16
+  waves it spills nothing and is no faster (`tuning_fwd.py`).
 - dQ hd 512 causal is about 12% faster (37.6 -> 42.3 TFLOPS).
 
 ### Pitfalls of the layout API

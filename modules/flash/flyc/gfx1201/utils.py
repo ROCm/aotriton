@@ -108,6 +108,57 @@ def wave_lanes(warp_size):
     return tid, wave_id, lane, lane % 16, lane // 16
 
 
+def grid_q_tile(num_heads, max_seqlen_q, block_m, *, lpt, renumber=False):
+    """`(head, q_tile)` of this block on a (head, Q tile, batch) grid.
+
+    The launch grid is head-fastest (`FLYC_GRID_AXIS_ORDER`, fixed by the C++
+    shim), so consecutive blocks are different heads, which share no K or V.
+    `renumber` renumbers the blocks of one batch entry so that consecutive
+    blocks are Q tiles of one head instead: the blocks resident at a time walk
+    the same K and V, nearly in step, and the second and later reads of a KV
+    tile hit the cache rather than DRAM. The grid and every block's work are
+    unchanged; only which block takes which (head, tile) moves. It is False
+    (never: the ops the bodies had, in their order), True (always) or a
+    run-time bool.
+
+    `lpt` reverses the tile index (longest causal tiles first), within a head
+    where renumbered.
+    """
+    head = fx.Index(gpu.block_idx.x)
+    if const_expr(lpt or renumber is not False):
+        # Max_seqlen_q: the reversal and the renumbering permute the grid,
+        # sized from it.
+        ntiles = (fx.Index(max_seqlen_q) + (block_m - 1)) // block_m
+    tile = fx.Index(gpu.block_idx.y)
+    if const_expr(renumber is not False):
+        # One 32-bit division (heads * tiles of a batch entry fit 32 bits);
+        # the remainder from it.
+        linear = fx.Int32(head) + fx.Int32(num_heads) * fx.Int32(tile)
+        n32 = fx.Int32(ntiles)
+        quot = linear // n32
+        head_r, tile_r = fx.Index(quot), fx.Index(linear - quot * n32)
+        if const_expr(renumber is True):
+            head, tile = head_r, tile_r
+        else:
+            head = fx.Index(renumber.select(head_r, head))
+            tile = fx.Index(renumber.select(tile_r, tile))
+    if const_expr(lpt):
+        tile = ntiles - fx.Index(1) - tile
+    return head, tile
+
+
+def kv_over(threshold, num_head_k, max_seqlen_k, row_bytes):
+    """Whether one batch entry's K and V exceed `threshold` bytes:
+    `num_head_k * max_seqlen_k * row_bytes` (a K row plus a V row). `grid_q_tile`'s
+    `renumber`: False for a negative threshold (never), True for 0 (always),
+    else a run-time bool."""
+    if const_expr(threshold < 0):
+        return False
+    if const_expr(threshold == 0):
+        return True
+    return fx.Index(num_head_k) * fx.Index(max_seqlen_k) * row_bytes > fx.Index(threshold)
+
+
 def llvm_value(value):
     """Unwrap a FlyDSL scalar/vector wrapper for a raw LLVM pointer op."""
     if hasattr(value, "ir_value") and not isinstance(value, ir.Value):

@@ -63,6 +63,11 @@ class FmhaKnobs(FlycQKnobs):
     strides_constexpr: bool | None = None
 
     lpt_tile_order: bool | None = None
+    # Renumber the (head, Q tile) grid so consecutive blocks are Q tiles of
+    # one head, which share its K and V in the cache (`utils.grid_q_tile`),
+    # when one batch entry's K and V (num_head_k * max_seqlen_k rows of K and
+    # V, a run-time test) exceed this many bytes; 0 always, negative never.
+    tile_fastest_kv_bytes: int | None = None
     unsafe_no_kv_clamp: bool | None = None
 
     # Every body of the kernel (`fwd.py`, `fwd_narrow.py`, `fwd_sharded.py`)
