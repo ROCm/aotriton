@@ -205,7 +205,10 @@ class KernelDescription(Interface):
         defaults = self._perf_struct(
             **{n: self._perf_struct.choice_for(n, self.perf_value(n, f))
                for n in self._perf_struct.param_names()})
-        sigs = [KernelSignature(f, defaults, DEFAULT_COPT)]
+        # A schema may set its own untuned compiler options (build_schema).
+        own = getattr(self._perf_struct, 'DEFAULT_COMPILER_OPTIONS', {})
+        copt = [own.get(name, value) for name, value in zip(COMPILER_OPTIONS, DEFAULT_COPT)]
+        sigs = [KernelSignature(f, defaults, copt)]
         return lut_tensor, sigs, None
 
     def gen_signatures_for_tuning(self, f):
