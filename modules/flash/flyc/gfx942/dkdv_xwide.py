@@ -146,8 +146,13 @@ class DkdvXwideTraits:
     def kv_pin(self):
         """The resident K or V pinned to VGPRs ('v') or AGPRs ('a', MFMA reads B from
         either); padded builds leave LLVM free (the wide body's regalloc aborts). 512
-        dense: 'a' 344 TFLOPS (36 spills), 'v' 323 (138); 384 ties."""
-        return '' if self.padded else ('a' if self.head_dim > 384 else 'v')
+        dense: 'a' 344 TFLOPS (36 spills), 'v' 323 (138); 384 ties. 256 'a' (B4 H32 S8k:
+        37.9 -> 36.3 ms, scratch 364 -> 0 B) but 'v' with non-causal dropout (43.7 vs 44.2)."""
+        if self.padded:
+            return ''
+        if self.head_dim > 384 or (self.head_dim == 256 and (self.causal or not self.dropout)):
+            return 'a'
+        return 'v'
 
     @property
     def ops_vgpr(self):
