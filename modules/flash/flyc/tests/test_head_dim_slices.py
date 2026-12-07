@@ -140,6 +140,7 @@ def _dq_problem(head_dim, dtype, k_equal_columns, seed):
     v = torch.randn(shape_k, device="cuda", dtype=dtype, generator=gen)
     do = torch.randn(shape_q, device="cuda", dtype=dtype, generator=gen)
     bias = torch.randn(BATCH, NUM_HEADS, SEQLEN_Q, SEQLEN_K, device="cuda", dtype=dtype, generator=gen)
+    bias = jit_arch.score_tensor(bias)
     scale = head_dim ** -0.5
     s = q.float() @ k.float().transpose(-1, -2) * scale + bias.float()
     lse = torch.logsumexp(s, dim=-1)
@@ -152,7 +153,7 @@ def _dq_problem(head_dim, dtype, k_equal_columns, seed):
 def _run_dq(fn, problem):
     q, k, v, do, bias, lse, delta, scale = problem
     dq = torch.full_like(q, float("nan"))
-    db = torch.full_like(bias, float("nan"))
+    db = jit_arch.score_tensor(torch.full_like(bias, float("nan")))
     fn(q,
        k,
        v,

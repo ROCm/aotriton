@@ -146,7 +146,7 @@ def _dense_case(head_dim,
     dk = operand(b, hk, sk, d, dt=dt, nan_slack=padded)
     dv = operand(b, hk, sk, dv_, dt=dt, nan_slack=padded)
     scale = d ** -0.5
-    bias_t = torch.randn(b, h, sq, sk, device="cuda", dtype=dt) if bias else None
+    bias_t = operand(b, h, sq, sk, dt=dt, nan_slack=True) if bias else None
     keep = dense_keep(b, h, sq, sk) if dropout else None
     r = bwd_reference(q, k, v, do, scale, mask=band(causal_type, window, p, sq, sk), bias=bias_t, keep=keep)
     kw = dict(seqlen_k=sk,
@@ -212,7 +212,7 @@ def _varlen_case(head_dim, seqs, p=0, causal_type=0, window=None, bias=False, dr
     do = torch.randn_like(q)
     dk = torch.empty_like(k)
     dv = torch.empty_like(v)
-    bias_t = torch.randn(len(seqs), h, mq, mk, device="cuda", dtype=torch.bfloat16) if bias else None
+    bias_t = operand(len(seqs), h, mq, mk, dt=torch.bfloat16, nan_slack=True) if bias else None
     keep_all = dropout_keep(len(seqs) * h, mq, mk).view(len(seqs), h, mq, mk) if dropout else None
     scale = head_dim ** -0.5
     lse = torch.empty(h, tq, device="cuda")

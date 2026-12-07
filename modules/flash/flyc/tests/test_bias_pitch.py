@@ -21,8 +21,8 @@ so a kernel may read the bias, and mask-store dB, 8 columns at a time up to
   must stay NaN (the 8-wide store masks the columns at or past Sk).
 
 The rule is gfx1201's: gfx950 and gfx942 check no bias pitch, and the head
-dims here are gfx1201's bodies, so the module runs on the arches in
-`PITCH_RULE_ARCHES` only.
+dims here are gfx1201's bodies, so the module runs on gfx1201 only
+(`jit_arch.SCORE_PITCH_ARCHES` lists the arches with the rule).
 
 Each case runs in a child process (a fault kills the process that launched
 the kernel) and checks O, dQ, dB, dK and dV against a float32 reference, or
@@ -56,10 +56,9 @@ from fmha_meta import FmhaInputMetadata
 
 torch = pytest.importorskip("torch")
 ARCH = jit_arch.require(tuning_fwd)
-# The arches whose host requires a bias row pitch of ceil8(Sk). The others
-# check no bias pitch, and the head dims below are gfx1201's bodies.
-PITCH_RULE_ARCHES = ("gfx1201",)
-if ARCH not in PITCH_RULE_ARCHES:
+# The head dims below are gfx1201's bodies, and the arches outside
+# `jit_arch.SCORE_PITCH_ARCHES` check no bias pitch.
+if ARCH != "gfx1201" or ARCH not in jit_arch.SCORE_PITCH_ARCHES:
     pytest.skip(f"the bias layout rule tested here is gfx1201's, not {ARCH}'s", allow_module_level=True)
 
 B, H, SQ, SK = 1, 2, 133, 211

@@ -12,9 +12,10 @@
 `run` builds every case through `tuning_<kernel>.plan` and `.builder` of the
 `--flyc` tree (default: this one), launches it once on inputs that depend only
 on the case's name, and saves the outputs, NaN-filled beforehand (slack
-columns included), as `<out>/<case>.pt`. Run both trees with this file, so the
-inputs match. `compare` reports, per kernel, how many cases are bit-for-bit
-equal (NaN payloads included) and which differ.
+columns included, dB's too: its row pitch is ceil8(Sk)), as `<out>/<case>.pt`.
+Run both trees with this file, so the inputs match. `compare` reports, per
+kernel, how many cases are bit-for-bit equal (NaN payloads included) and which
+differ.
 
 The cases: `isa.py`'s build matrix (every head dim of the ladders, each
 feature in bf16 and f16, the knob arms), plus, per head dim, bottom-right
@@ -141,8 +142,15 @@ def run_case(b, out):
         w = d if folded else -(-d // 8) * 8
         return torch.full((batch, heads, rows, w), float('nan'), device='cuda', dtype=dt)
 
+    def score(src):
+        # A bias or dB row pitch covers ceil8(max_seqlen_k) (the 8xD contract,
+        # `host._check_score_pitch`), the slack NaN.
+        full = torch.full((z, H, mq, -(-mk // 8) * 8), float('nan'), device='cuda', dtype=dt)
+        full[..., :mk] = src
+        return full
+
     if b['bias']:
-        kw['bias'] = randn(z, H, mq, mk)
+        kw['bias'] = score(randn(z, H, mq, mk))[..., :mk]
     if b['dropout']:
         kw.update(dropout_p=0.2,
                   philox_seed=0x123456789ABCDEF0,
@@ -166,8 +174,8 @@ def run_case(b, out):
         if b['kernel'] == 'dq':
             dq = nan_like(H, sq_t, head_dim)
             if b['bias']:
-                kw['dbias'] = torch.full_like(kw['bias'], float('nan'))
-                saved['dbias'] = kw['dbias']
+                saved['dbias'] = score(float('nan'))
+                kw['dbias'] = saved['dbias'][..., :mk]
             fn(q, k, v, do, dq[..., :head_dim], lse, delta, batch, mq, **kw)
             saved['dq'] = dq
         else:

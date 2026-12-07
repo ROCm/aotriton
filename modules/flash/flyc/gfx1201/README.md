@@ -260,13 +260,26 @@ shared by more than one sequence or head (`fmha_utils.check_score_tensor`,
 shared with gfx950); a dB with all three leading strides zero is the null dB
 and is never stored. `../tests/test_varlen_bias.py` holds the contract.
 
-**The bias's memory layout.** Like Q, K and V, a bias or dB needs only its
-logical shape (above) and a contiguous last axis; the batch and head strides
-are free, 0 included. Unlike Q/K/V's head-dim pitch (`fmha_utils.strides_of`,
-the "8xD protocol": at least `ceil8(D)`, because every access on that axis is
-8 columns wide and the chunk holding the last column runs to `ceil8(D)`), a
-bias row pitch of exactly seqlen_k is enough, because no kernel touches a
-column at or past seqlen_k:
+**The bias's memory layout: the 8xD contract, Sk as D.** A bias or dB has its
+logical shape (above), a contiguous last axis, and free batch and head strides
+(0 included). Its row pitch, `stride(2)`, must be at least `ceil8(Sk)`
+(`ceil8(max_seqlen_k)` under varlen), the rule Q, K and V follow for their
+head-dim pitch (`fmha_utils.strides_of`), with the bias's last axis as "D",
+even though a BHSS bias's last axis is a sequence. Allocate the last dimension
+padded to `ceil8(Sk)` and slice.
+
+Why: a lane's bias values are 8 consecutive KV columns of one Q row (forward
+and dQ), and dQ's dB values likewise, so the natural access is one 8-wide load
+or store per group. The group holding the last live column runs to
+`ceil8(Sk)`; at a tighter pitch it lands in the next row, and on the final row
+it leaves the tensor. With the rule, a kernel may read a bias, and store dB
+masked within the row, 8 columns at a time in every KV tile, the ragged tail
+included; columns at or past Sk are read and discarded (the mask), never
+written. The JIT launch glue refuses a tighter pitch with a `ValueError`
+(`host._check_score_pitch`, after `fmha_utils.check_score_tensor`); a null dB
+(all three leading strides zero, never stored) is exempt. The rule is
+gfx1201's: `check_score_tensor` serves gfx950 too, whose kernels need no bias
+pitch, and the C++ API states no pitch (`include/aotriton/flash.h`).
 
 | Kernel | bias read | dB store |
 |---|---|---|
@@ -274,12 +287,11 @@ column at or past seqlen_k:
 | dQ | the same (`softmax_dq._bias`) | one element at a time, each column guarded (`softmax_dq.store_db`) |
 | dK/dV (narrow, team) | one element at a time: a lane's 8 values are 8 Q rows, a row pitch apart (`softmax_bwd._bias`) | - |
 
-So the pitch rule applies to none of them, and the host checks no pitch.
-`../tests/test_bias_pitch.py` holds it: a tight bias (and dB) ending at an
-unmapped guard page, and a padded one with NaN slack, both correct on every
-body. (The full-tile 8-wide reads of a tight, odd pitch are not 16-byte
-aligned; the global loads tolerate it, as they do for a Q/K/V pitch that is
-not a multiple of 8.)
+`../tests/test_bias_pitch.py` holds the rule: a tight bias, or dB, is refused
+on every kernel; a padded one (pitch `ceil8(Sk)`, NaN slack) ending at an
+unmapped guard page is correct on every body and leaves dB's slack untouched.
+(The 8-wide reads of a pitch that is not a multiple of 8 are not 16-byte
+aligned; the global loads tolerate it, as they do for such a Q/K/V pitch.)
 
 ## Lessons from the gfx1201 rewrite
 

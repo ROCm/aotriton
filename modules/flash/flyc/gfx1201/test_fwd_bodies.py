@@ -113,7 +113,7 @@ def _dense(body, d, dtype, causal_type, win, bias, dropout, padded, shape):
     lse = torch.empty(b * h, sq, device="cuda")
     scale = d ** -0.5
     kw = dict(seqlen_k=sk, scale=scale)
-    bias_t = torch.randn(b, h, sq, sk, device="cuda", dtype=dt) if bias else None
+    bias_t = operand(b, h, sq, sk, dt=dt, nan_slack=True) if bias else None
     if bias:
         kw["bias"] = bias_t
     keep = None
@@ -210,7 +210,7 @@ def test_varlen(head_dim, causal_type, feature, renumber):
     v = torch.randn_like(k)
     out = torch.empty_like(q)
     lse = torch.empty(h, tq, device="cuda")
-    bias_t = torch.randn(len(SEQS), h, mq, mk, device="cuda", dtype=torch.bfloat16) if bias else None
+    bias_t = operand(len(SEQS), h, mq, mk, dt=torch.bfloat16, nan_slack=True) if bias else None
     kw = dict(seqlen_k=mk, num_seqlens=len(SEQS), varlen=varlen, scale=head_dim ** -0.5)
     keep_of = None
     if bias:

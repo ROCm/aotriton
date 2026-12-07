@@ -127,7 +127,7 @@ def _dense_case(head_dim,
     dq = operand(b, h, sq, d, dt=dt, nan_slack=padded)
     scale = d ** -0.5
     mask = band(causal_type, window, p, sq, sk)
-    bias_t = torch.randn(b, h, sq, sk, device="cuda", dtype=dt) if bias else None
+    bias_t = operand(b, h, sq, sk, dt=dt, nan_slack=True) if bias else None
     keep = dense_keep(b, h, sq, sk) if dropout else None
     r = bwd_reference(q, k, v, do, scale, mask=mask, bias=bias_t, keep=keep)
     kw = dict(seqlen_k=sk, scale=scale)
@@ -136,7 +136,7 @@ def _dense_case(head_dim,
     kw["varlen"] = fmha.varlen_dense(principal_diagonal=PRINCIPAL_DIAGONAL[p], lse_layout=LSE_LAYOUTS[lse_layout])
     dbias = None
     if bias:
-        dbias = torch.empty(b, h, sq, sk, device="cuda", dtype=dt)
+        dbias = operand(b, h, sq, sk, dt=dt, nan_slack=True)
         kw["bias"] = bias_t
     if dropout:
         kw.update(dropout_kwargs())
@@ -188,7 +188,7 @@ def test_bias_no_db(head_dim):
     v = torch.randn_like(k)
     do = torch.randn_like(q)
     dq = torch.empty_like(q)
-    bias = torch.randn(b, h, sq, sk, device="cuda", dtype=torch.bfloat16)
+    bias = operand(b, h, sq, sk, dt=torch.bfloat16, nan_slack=True)
     scale = head_dim ** -0.5
     r = bwd_reference(q, k, v, do, scale, bias=bias)
     db_row = torch.full((1, 1, 1, sk), float("nan"), device="cuda", dtype=torch.bfloat16)
@@ -228,7 +228,7 @@ def _varlen_case(head_dim,
     v = torch.randn_like(k)
     do = torch.randn_like(q)
     dq = torch.empty_like(q)
-    bias_t = torch.randn(len(seqs), h, mq, mk, device="cuda", dtype=torch.bfloat16) if bias else None
+    bias_t = operand(len(seqs), h, mq, mk, dt=torch.bfloat16, nan_slack=True) if bias else None
     keep_all = dropout_keep(len(seqs) * h, mq, mk).view(len(seqs), h, mq, mk) if dropout else None
     scale = head_dim ** -0.5
     lse = torch.empty(h, tq, device="cuda")
@@ -252,7 +252,7 @@ def _varlen_case(head_dim,
         kw["window"] = window
     dbias = None
     if bias:
-        dbias = torch.empty(len(seqs), h, mq, mk, device="cuda", dtype=torch.bfloat16)
+        dbias = operand(len(seqs), h, mq, mk, dt=torch.bfloat16, nan_slack=True)
         kw["bias"] = bias_t
     if dropout:
         kw.update(dropout_kwargs())

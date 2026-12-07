@@ -248,11 +248,11 @@ def _problem(case_name, dtype_str, head_dim):
                    for s in (shape_q, shape_k, shape_k, shape_q))
     full = (n, NUM_HEADS, mq, mk)
     if case.broadcast is None:
-        bias = _with_slack(full, dtype, gen)
+        bias = jit_arch.score_tensor(_with_slack(full, dtype, gen))
     else:
         leaf = list(full)
         leaf[case.broadcast] = 1
-        bias = _with_slack(tuple(leaf), dtype, gen).expand(full)
+        bias = jit_arch.score_tensor(_with_slack(tuple(leaf), dtype, gen)).expand(full)
     return Problem(case, q, k, v, do, bias, cu_q, cu_k)
 
 
@@ -376,7 +376,10 @@ def _run_dkdv(fn, pb, sm_scale, bias, lse, delta):
 
 def _dbias_like(pb):
     """A per-sequence dB, NaN-filled: (Z, Hq, max_sq, max_sk), no zero stride."""
-    return torch.full((pb.num_seqs, NUM_HEADS, pb.max_q, pb.max_k), float("nan"), device="cuda", dtype=pb.q.dtype)
+    return jit_arch.score_tensor(torch.full((pb.num_seqs, NUM_HEADS, pb.max_q, pb.max_k),
+                                            float("nan"),
+                                            device="cuda",
+                                            dtype=pb.q.dtype))
 
 
 @pytest.mark.parametrize("pass_name", list(PASSES))

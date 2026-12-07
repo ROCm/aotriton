@@ -83,8 +83,10 @@ def main():
     v = torch.randn_like(k)
     scale = a.head_dim ** -0.5
     common = dict(seqlen_k=sk, scale=scale)
+    # gfx1201's bias and dB row pitch covers ceil8(seqlen_k) (the 8xD contract).
+    pitch = -(-sk // 8) * 8
     if a.bias:
-        common['bias'] = torch.randn(a.batch, a.heads, a.seqlen, sk, device='cuda', dtype=dt)
+        common['bias'] = torch.randn(a.batch, a.heads, a.seqlen, pitch, device='cuda', dtype=dt)[..., :sk]
     if a.kernel == 'fwd':
         o = torch.full_like(q, float('nan'))
         lse = torch.full((a.batch * a.heads, a.seqlen), float('nan'), device='cuda')
@@ -103,7 +105,7 @@ def main():
             outs = (dq,)
             if a.bias:
                 # The dQ kernel's dB argument; gfx950 names it `db`.
-                db = torch.full_like(common['bias'], float('nan'))
+                db = torch.full((a.batch, a.heads, a.seqlen, pitch), float('nan'), device='cuda', dtype=dt)[..., :sk]
                 common['db' if arch == 'gfx950' else 'dbias'] = db
                 outs = (dq, db)
 

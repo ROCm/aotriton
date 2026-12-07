@@ -222,7 +222,7 @@ def _bias(batch, sq, sk, dtype_str, gen):
         scatter = torch.rand((sq, sk), device="cuda", generator=gen) < 0.25
         b[1, 0][scatter] = ninf
         b[1, 1] = ninf
-    return b
+    return jit_arch.score_tensor(b)
 
 
 def _band(window, sq, sk):
@@ -401,7 +401,7 @@ def _run(pass_name, build, pb, causal_type, label):
     if pass_name == "dq":
         dq = torch.full_like(pb.q, float("nan"))
         if bias:
-            kw[DB_ARG] = torch.full_like(pb.bias, float("nan"))
+            kw[DB_ARG] = jit_arch.score_tensor(torch.full_like(pb.bias, float("nan")))
         fn(pb.q,
            pb.k,
            pb.v,

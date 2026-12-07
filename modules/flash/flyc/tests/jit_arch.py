@@ -60,3 +60,27 @@ def build(dispatcher, arch, meta, variant=None, **runtime):
     for name, value in (pins or {}).items():
         assert getattr(knobs, name) == value, f"{name}={value} override ignored: {getattr(knobs, name)}"
     return dispatcher.builder(arch, meta, knobs), knobs
+
+
+# The arches whose host requires a bias or dB row pitch, `stride(2)`, of at
+# least ceil8(Sk): the 8xD contract of Q/K/V's head-dim pitch, the bias's last
+# axis as D (gfx1201's `host._check_score_pitch`). The others check no pitch.
+SCORE_PITCH_ARCHES = ("gfx1201",)
+
+
+def score_tensor(t, arch=None):
+    """`t`, a bias or dB `(..., Sk)`, laid out for `arch` (default: this GPU's).
+
+    On an arch in `SCORE_PITCH_ARCHES`, a copy viewed from a `(..., ceil8(Sk))`
+    tensor whose slack is NaN, so a read of it would show; elsewhere `t` itself,
+    the layout those arches have always been tested with. Pitch a broadcast
+    bias before `expand()`, which keeps the row pitch.
+    """
+    if (arch or device_arch()) not in SCORE_PITCH_ARCHES:
+        return t
+    torch = pytest.importorskip("torch")
+    sk = t.shape[-1]
+    full = torch.full((*t.shape[:-1], -(-sk // 8) * 8), float("nan"), device=t.device, dtype=t.dtype)
+    out = full[..., :sk]
+    out.copy_(t)
+    return out
