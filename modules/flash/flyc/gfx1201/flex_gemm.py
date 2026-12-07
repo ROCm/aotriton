@@ -79,6 +79,8 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
+import flyc_polyfill as common_utils
+
 from . import utils
 
 WAVE = 32
@@ -883,22 +885,31 @@ def _store_kv_grads(fm, dk, dv, sm_scale, dk_out, dv_out, row, dk_cols, dv_cols,
         utils.write_v8(dv_out[0], dv_out[1], row, fx.Index(dv_cols[o]), v16)
 
 
-def _block_step(ctx, iteration, it, carried, per_group):
+def _block_step(ctx, iteration, it, carried, per_group, total, with_next):
     ctx.restore(carried)
     it_i32 = fx.Int32(it)
     group = it_i32 // per_group
-    iteration(group, it_i32 - group * per_group)
+    if const_expr(with_next):
+        # The last iteration's successor is itself: a prefetch past the end
+        # stays on a real query head and block.
+        nxt = common_utils.smin(it_i32 + fx.Int32(1), fx.Int32(total) - fx.Int32(1))
+        ngroup = nxt // per_group
+        iteration(group, it_i32 - group * per_group, ngroup, nxt - ngroup * per_group)
+    else:
+        iteration(group, it_i32 - group * per_group)
     return ctx.carry()
 
 
 @flyc.jit
-def run_q_blocks(ctx, iteration, total, per_group):
+def run_q_blocks(ctx, iteration, total, per_group, with_next=False):
     """The dK/dV loop: `total` iterations over Q blocks with the query heads of
     a GQA group folded into the index (`it -> (it // per_group, it %
     per_group)`, Int32s, handed to `iteration(group, block)`), every one
-    masked: one emitted body. Carries `ctx.carried`; returns the values."""
+    masked: one emitted body. `with_next`: `iteration(group, block,
+    next_group, next_block)`, the successor (the last one's is itself) for a
+    prefetch. Carries `ctx.carried`; returns the values."""
     init = ctx.carry()
     res = init
     for it, carried in range(fx.Index(0), fx.Index(total), 1, init=init):
-        res = yield _block_step(ctx, iteration, it, carried, per_group)
+        res = yield _block_step(ctx, iteration, it, carried, per_group, total, with_next)
     return _as_list(res)

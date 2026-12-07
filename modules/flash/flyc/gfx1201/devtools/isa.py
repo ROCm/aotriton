@@ -157,6 +157,9 @@ DKDV_KNOB_ARMS = (
     (256, 0, {'contraction_shards': 2}),
     (192, 0, {'split_head_dim': False}),
     (512, 1, {'lpt_tile_order': True}),
+    (192, 0, {'q_prefetch_dist': 1}),
+    (384, 1, {'q_prefetch_dist': 0, 'waves_per_eu': 0}),
+    (128, 0, {'waves_per_eu': 8}),
 )
 
 KERNELS = ('fwd', 'dq', 'dkdv')

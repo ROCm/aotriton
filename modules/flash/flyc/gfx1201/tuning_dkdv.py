@@ -435,6 +435,10 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "BwdDkDvKnobs | None" = No
         s = replace(s, num_waves=default_num_waves(hd, hdv))
     if s.block_m is None:
         s = replace(s, block_m=default_block_m(hd, hdv, s.num_waves, s.split_head_dim, s.transposed_source))
+    if s.q_prefetch_dist is None:
+        s = replace(s, q_prefetch_dist=0)
+    if s.waves_per_eu is None:
+        s = replace(s, waves_per_eu=0)
     if not _fits_lds(s.block_m, hd, hdv, s.num_waves, s.split_head_dim, s.transposed_source):
         raise ValueError(
             f"block_m={s.block_m} with head_dim=({hd}, {hdv}) needs "

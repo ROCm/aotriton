@@ -26,6 +26,14 @@ narrow body would:
                         P, dS (`softmax_bwd`); dV, dK of the wave's slice
         barrier
 
+`q_prefetch_dist` 1 splits the first line: the block's global loads were
+issued one iteration earlier and are only stored here, and the next block's
+(`run_q_blocks(..., with_next=True)`) are issued right after the barrier, in
+flight over this block's GEMMs; the vectors ride the back edge in VGPRs (a
+handful per thread: the whole workgroup stages a block). At distance 0 every
+iteration waits out a global load before its first barrier, which only
+another workgroup on the WGP can hide.
+
 Split and wide are one body: their schedule, roles, hooks and stores are the
 same, and they differ only in the exchange read (C = 1 or C > 1) and in a
 shard's first column, a few lines each.
@@ -51,7 +59,8 @@ hand-written.
 This body is the kernel with `split_head_dim` on, with the kernel name, launch
 ABI and call interface of `dkdv.py`. Knobs: `contraction_shards`,
 `transposed_source` (the policy pairs C = 2 with "derived" at 320 and above,
-C = 1 with "tile" below; either combination builds), and the narrow body's.
+C = 1 with "tile" below; either combination builds), `q_prefetch_dist` (0 or
+1, above), and the narrow body's.
 
 With more than one Q sub-tile per block (block_m 32: the policy never picks it
 here) a barrier orders a partner's read of a slot before the next sub-tile's
@@ -107,6 +116,8 @@ class DkdvTeamTraits:
     num_waves: int
     shards: int              # C: contraction shards; a team is 2C waves
     transposed: str          # Q^T / dO^T source: "tile" or "derived"
+    q_prefetch: bool         # the next Q block's loads ride the back edge
+    waves_per_eu: int        # 0: the compiler's occupancy
     addr_hoist: bool
     lpt_tile_order: bool
     fp_mode: str
@@ -186,6 +197,7 @@ def dkdv_team_traits(meta, knobs):
     assert knobs.num_waves % (2 * c) == 0, f"num_waves {knobs.num_waves}: not a multiple of the {2 * c}-wave team"
     assert (hd // 16) % (2 * c) == 0, f"a {2 * c}-wave team needs head_dim / 16 divisible by {2 * c}"
     assert knobs.transposed_source in ("tile", "derived"), knobs.transposed_source
+    assert knobs.q_prefetch_dist in (0, 1), knobs.q_prefetch_dist
     assert hd % 16 == 0 and hd > 0, hd
     assert knobs.block_m % MMA == 0 and knobs.block_m > 0, knobs.block_m
     assert meta.dtype_str in ("f16", "bf16"), meta.dtype_str
@@ -200,6 +212,8 @@ def dkdv_team_traits(meta, knobs):
                           num_waves=knobs.num_waves,
                           shards=c,
                           transposed=knobs.transposed_source,
+                          q_prefetch=knobs.q_prefetch_dist == 1,
+                          waves_per_eu=knobs.waves_per_eu,
                           addr_hoist=bool(knobs.addr_hoist),
                           lpt_tile_order=bool(knobs.lpt_tile_order),
                           fp_mode=knobs.fp_mode,
@@ -296,7 +310,7 @@ def build_dkdv_team_module_primary(meta, knobs):
         _ = tag                     # puts every traits field in the JIT cache key
         # ctx: the frozen traits plus the run-time state. `carried` crosses the
         # Q-block loop's back edge: the wave's dK^T, then dV^T accumulators.
-        ctx = flex_gemm.Ctx(tr, carried=('dk', 'dv'))
+        ctx = flex_gemm.Ctx(tr, carried=('dk', 'dv', 'pf') if tr.q_prefetch else ('dk', 'dv'))
         ctx.fastmath = fastmath
         ctx.elem = elem
 
@@ -561,15 +575,65 @@ def build_dkdv_team_module_primary(meta, knobs):
             return reduced
 
         # ---- one Q block of one query head; `group` and `block` are Int32 ----
-        def iteration(group, block):
-            head_q = fx.Index(fx.Int32(head_k) * group_i32 + group)
-            ctx.q_row0 = _first_row_i32 + block * fx.Int32(block_m)
-            _q_row_start = fx.Index(ctx.q_row0)
+        def q_head(group):
+            return fx.Index(fx.Int32(head_k) * group_i32 + group)
 
-            # Q and dO addressing for this query head (uniform: SGPR arithmetic).
+        def q_reads(head_q):
+            """Q's and dO's readers (row-major, transposed) and LSE/Delta's row
+            addressing (a thunk) for this query head (uniform: SGPR arithmetic). Rows past
+            seqlen_q are clamped by the address: LDS gets duplicates of a real
+            row, and the P mask keeps them out."""
             _addr_kw_q = dict(seqlen_k=seqlen_q_v, seq_last=q_seq_last, hoist=tr.addr_hoist, clamp=True)
             _, _, q_addr = utils.make_addr_pair(q_st, head_q, _q_batch_v, ctx.q_row_off, **_addr_kw_q)
             _, _, do_addr = utils.make_addr_pair(do_st, head_q, _q_batch_v, ctx.q_row_off, **_addr_kw_q)
+            fetch_q = utils.reader(q_addr, lambda b, o: tensor_io.load_vec(q_ptr, b, o, flex_gemm.VEC, elem))
+            fetch_do = utils.reader(do_addr, lambda b, o: tensor_io.load_vec(do_ptr, b, o, flex_gemm.VEC, elem))
+            fetch_qt = utils.reader(q_addr, lambda b, o: utils.global_load_tr_v8(q_ptr_i64, b, o, v8_type))
+            fetch_dot = utils.reader(do_addr, lambda b, o: utils.global_load_tr_v8(do_ptr_i64, b, o, v8_type))
+            rows = lambda: fmha.lse_row_addressing(varlen_bits,
+                                                   _q_batch_v,
+                                                   head_q,
+                                                   num_head_q,
+                                                   lse_tokens,
+                                                   ctx.q_row_off)
+            return fetch_q, fetch_do, fetch_qt, fetch_dot, rows
+
+        # The prefetch's vectors per thread: Q, dO, [Q^T, dO^T]; then LSE, Delta.
+        _pf_counts = [flex_gemm.n_load(role_gemm), flex_gemm.n_load(do_gemm)]
+        if const_expr(tr.transposed == "tile"):
+            _pf_counts += [flex_gemm.n_load(dk_gemm), flex_gemm.n_load(dv_gemm)]
+
+        def load_block(group, block):
+            """The Q block's global loads (`q_prefetch`), unguarded: they cross
+            the back edge. `stage_block` stores them."""
+            fetch_q, fetch_do, fetch_qt, fetch_dot, rows = q_reads(q_head(group))
+            row0 = _first_row_i32 + block * fx.Int32(block_m)
+            start = fx.Index(row0)
+            vecs = gemm_load(role_gemm, q_plan, qk_cols, fetch_q(start))
+            vecs = vecs + gemm_load(do_gemm, do_plan, vo_cols, fetch_do(start))
+            if const_expr(tr.transposed == "tile"):
+                vecs = vecs + gemm_load(dk_gemm, qt_plan, qk_cols, fetch_qt(start))
+                vecs = vecs + gemm_load(dv_gemm, dot_plan, vo_cols, fetch_dot(start))
+            return vecs + softmax_bwd.load_rows(l_ptr, delta_ptr, tid, row0, seqlen_q_i32, rows(), block_m=block_m)
+
+        def stage_block(vecs):
+            """`load_block`'s vectors -> LDS, where distance 0 stages them."""
+            parts = []
+            i = 0
+            for n in _pf_counts:
+                parts.append(vecs[i:i + n])
+                i += n
+            gemm_stage(role_gemm, q_plan, qk_cols, lds_qdo, parts[0])
+            gemm_stage(do_gemm, do_plan, vo_cols, lds_qdo, parts[1])
+            if const_expr(tr.transposed == "tile"):
+                gemm_stage(dk_gemm, qt_plan, qk_cols, lds_qdo, parts[2])
+                gemm_stage(dv_gemm, dot_plan, vo_cols, lds_qdo, parts[3])
+            softmax_bwd.publish_rows(ctx.lds_byte_base, ctx.rowq_byte0, tid, vecs[i:], block_m=block_m)
+
+        def iteration(group, block, next_group=None, next_block=None):
+            head_q = q_head(group)
+            ctx.q_row0 = _first_row_i32 + block * fx.Int32(block_m)
+            _q_row_start = fx.Index(ctx.q_row0)
             if const_expr(tr.bias):
                 ctx.b_head = fx.Index(z_i32) * fx.Index(stride_b_batch) + head_q * fx.Index(stride_b_head)
                 ctx.stride_b_seq_q = stride_b_seq_q
@@ -581,41 +645,38 @@ def build_dkdv_team_module_primary(meta, knobs):
                                                          max_seqlen_q,
                                                          max_seqlen_k)[0]
 
-            # Rows past seqlen_q are clamped by the address: LDS gets duplicates
-            # of a real row, and the P mask keeps them out.
-            fetch_q = utils.reader(q_addr, lambda b, o: tensor_io.load_vec(q_ptr, b, o, flex_gemm.VEC, elem))
-            fetch_do = utils.reader(do_addr, lambda b, o: tensor_io.load_vec(do_ptr, b, o, flex_gemm.VEC, elem))
-            gemm_load_stage(role_gemm, q_plan, qk_cols, lds_qdo, fetch_q(_q_row_start))
-            gemm_load_stage(do_gemm, do_plan, vo_cols, lds_qdo, fetch_do(_q_row_start))
-            if const_expr(tr.transposed == "tile"):
-                fetch_qt = utils.reader(q_addr, lambda b, o: utils.global_load_tr_v8(q_ptr_i64, b, o, v8_type))
-                fetch_dot = utils.reader(do_addr, lambda b, o: utils.global_load_tr_v8(do_ptr_i64, b, o, v8_type))
-                gemm_stage(dk_gemm,
-                           qt_plan,
-                           qk_cols,
-                           lds_qdo,
-                           gemm_load(dk_gemm, qt_plan, qk_cols, fetch_qt(_q_row_start)))
-                gemm_stage(dv_gemm,
-                           dot_plan,
-                           vo_cols,
-                           lds_qdo,
-                           gemm_load(dv_gemm, dot_plan, vo_cols, fetch_dot(_q_row_start)))
-            softmax_bwd.stage_rows(l_ptr,
-                                   delta_ptr,
-                                   ctx.lds_byte_base,
-                                   ctx.rowq_byte0,
-                                   tid,
-                                   ctx.q_row0,
-                                   seqlen_q_i32,
-                                   fmha.lse_row_addressing(varlen_bits,
-                                                           _q_batch_v,
-                                                           head_q,
-                                                           num_head_q,
-                                                           lse_tokens,
-                                                           ctx.q_row_off),
-                                   block_m=block_m,
-                                   block_size=tr.block_size)
-            gpu.barrier()
+            if const_expr(tr.q_prefetch):
+                # This block's loads, issued one iteration ago -> LDS; then the
+                # next block's, in flight over this one's GEMMs.
+                stage_block(ctx.pf)
+                gpu.barrier()
+                ctx.pf = load_block(next_group, next_block)
+            else:
+                fetch_q, fetch_do, fetch_qt, fetch_dot, rows = q_reads(head_q)
+                gemm_load_stage(role_gemm, q_plan, qk_cols, lds_qdo, fetch_q(_q_row_start))
+                gemm_load_stage(do_gemm, do_plan, vo_cols, lds_qdo, fetch_do(_q_row_start))
+                if const_expr(tr.transposed == "tile"):
+                    gemm_stage(dk_gemm,
+                               qt_plan,
+                               qk_cols,
+                               lds_qdo,
+                               gemm_load(dk_gemm, qt_plan, qk_cols, fetch_qt(_q_row_start)))
+                    gemm_stage(dv_gemm,
+                               dot_plan,
+                               vo_cols,
+                               lds_qdo,
+                               gemm_load(dv_gemm, dot_plan, vo_cols, fetch_dot(_q_row_start)))
+                softmax_bwd.stage_rows(l_ptr,
+                                       delta_ptr,
+                                       ctx.lds_byte_base,
+                                       ctx.rowq_byte0,
+                                       tid,
+                                       ctx.q_row0,
+                                       seqlen_q_i32,
+                                       rows(),
+                                       block_m=block_m,
+                                       block_size=tr.block_size)
+                gpu.barrier()
 
             for qt in range_constexpr(q_subtiles):
                 qs = qt * MMA
@@ -636,7 +697,14 @@ def build_dkdv_team_module_primary(meta, knobs):
             # Every wave is done with this block before the next overwrites it.
             gpu.barrier()
 
-        ctx.restore(flex_gemm.run_q_blocks(ctx, iteration, _total_i32, _nb_safe_i32))
+        if const_expr(tr.q_prefetch):
+            # The first block's loads, if a block is walked: block 0 of query
+            # head 0 of the group.
+            _live = fx.Index(fx.Int32(1) if _total_i32 > fx.Int32(0) else fx.Int32(0))
+            _zeros = [Vec.filled(flex_gemm.VEC, 0.0, elem).ir_value() for _ in range(sum(_pf_counts))]
+            _zeros += [fx.as_ir_value(fx.Float32(0.0)) for _ in range(2)]
+            ctx.pf = ctx.first_tile(lambda: load_block(fx.Int32(0), fx.Int32(0)), _live, _zeros)
+        ctx.restore(flex_gemm.run_q_blocks(ctx, iteration, _total_i32, _nb_safe_i32, tr.q_prefetch))
 
         # ---- epilogue: the wave's slices of dK * sm_scale and dV, live rows ----
         dk_base = dk_tbase(_k_start_addr)
@@ -771,7 +839,9 @@ def build_dkdv_team_module_primary(meta, knobs):
                                    stride_b_batch,
                                    stride_b_head,
                                    stride_b_seq_q,
-                                   value_attrs=fmha.kernel_attrs(tr.block_size, sched_strategy=tr.sched_strategy))
+                                   value_attrs=fmha.kernel_attrs(tr.block_size,
+                                                                 waves_per_eu=tr.waves_per_eu,
+                                                                 sched_strategy=tr.sched_strategy))
         launcher.launch(grid=(num_kv_tiles, fx.Index(num_head_k), nseq_idx),
                         block=(tr.block_size, 1, 1),
                         stream=stream)

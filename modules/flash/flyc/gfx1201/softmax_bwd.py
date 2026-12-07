@@ -70,6 +70,32 @@ def _stage_row(lse_ptr, delta_ptr, lds_byte_base, byte0, r, row0, seqlen_q, base
     utils.lds_f32_store(lds_byte_base, byte0, r + fx.Int32(block_m), _load_f32(delta_ptr, off))
 
 
+@flyc.jit
+def load_rows(lse_ptr, delta_ptr, tid, row0, seqlen_q, addressing, *, block_m):
+    """`stage_rows`' loads alone, for a prefetch: [LSE, Delta] of row
+    min(tid, block_m - 1) of the Q block at `row0` (every thread loads: the
+    values cross the back edge), `publish_rows` stores them. Needs a block of
+    at least `block_m` threads."""
+    base, pitch = addressing
+    r = fx.Int32(tid) if fx.Int32(tid) < fx.Int32(block_m) else fx.Int32(block_m - 1)
+    rr = row0 + r
+    ok = rr < seqlen_q
+    off = base + fx.Index(fx.Index(rr) if ok else fx.Index(0)) * pitch
+    return [fx.as_ir_value(_load_f32(lse_ptr, off)), fx.as_ir_value(_load_f32(delta_ptr, off))]
+
+
+@flyc.jit
+def publish_rows(lds_byte_base, byte0, tid, rows, *, block_m):
+    """`load_rows`' values -> LDS, where `stage_rows` puts them."""
+    if fx.Int32(tid) < fx.Int32(block_m):
+        _publish_row(lds_byte_base, byte0, fx.Int32(tid), rows[0], rows[1], block_m)
+
+
+def _publish_row(lds_byte_base, byte0, r, lse, delta, block_m):
+    utils.lds_f32_store(lds_byte_base, byte0, r, fx.Float32(lse))
+    utils.lds_f32_store(lds_byte_base, byte0, r + fx.Int32(block_m), fx.Float32(delta))
+
+
 def _load_f32(ptr, off):
     """One f32 of a rank-2 row tensor: scalar, the row pitch promises no vector alignment."""
     return tensor_io.load_elem(ptr, off, fx.Float32)

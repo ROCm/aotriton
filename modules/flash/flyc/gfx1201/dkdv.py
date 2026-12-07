@@ -38,7 +38,8 @@ f32 per thread, not a WMMA map), the Q-block runner and the schedule.
 Distance 0, one buffer, every iteration masked: the loop has one body. This
 body is the kernel with `split_head_dim` off. Knobs: `block_m` (16 or 32: Q
 sub-tiles per block), `num_waves`, `transposed_source`, `addr_hoist`,
-`sched_strategy`, `fp_mode`, `lpt_tile_order`.
+`sched_strategy`, `waves_per_eu`, `fp_mode`, `lpt_tile_order`
+(`q_prefetch_dist` is the team body's).
 
 This file is also the dK/dV kernel's entry: `build_dkdv_module_primary` builds
 the body `tuning_dkdv.body` selects, this one or `dkdv_team.py` (under
@@ -91,6 +92,7 @@ class DkdvNarrowTraits:
     block_m: int             # Q rows per block: block_m / 16 sub-tiles
     num_waves: int           # one per 16 KV rows
     transposed: str          # Q^T / dO^T source: "tile" or "derived"
+    waves_per_eu: int        # 0: the compiler's occupancy
     addr_hoist: bool
     lpt_tile_order: bool
     fp_mode: str
@@ -158,6 +160,7 @@ def dkdv_narrow_traits(meta, knobs):
     assert not knobs.split_head_dim, "split_head_dim: the team body, not the narrow one"
     assert knobs.contraction_shards == 1, knobs.contraction_shards
     assert knobs.transposed_source in ("tile", "derived"), knobs.transposed_source
+    assert knobs.q_prefetch_dist == 0, f"q_prefetch_dist {knobs.q_prefetch_dist}: the team body only"
     assert hd % 16 == 0 and hd > 0 and hdv % 16 == 0 and hdv > 0, (hd, hdv)
     assert knobs.block_m % MMA == 0 and knobs.block_m > 0, knobs.block_m
     assert knobs.num_waves >= 1, knobs.num_waves
@@ -173,6 +176,7 @@ def dkdv_narrow_traits(meta, knobs):
                             block_m=knobs.block_m,
                             num_waves=knobs.num_waves,
                             transposed=knobs.transposed_source,
+                            waves_per_eu=knobs.waves_per_eu,
                             addr_hoist=bool(knobs.addr_hoist),
                             lpt_tile_order=bool(knobs.lpt_tile_order),
                             fp_mode=knobs.fp_mode,
@@ -659,7 +663,9 @@ def build_dkdv_narrow_module_primary(meta, knobs):
                                    stride_b_batch,
                                    stride_b_head,
                                    stride_b_seq_q,
-                                   value_attrs=fmha.kernel_attrs(tr.block_size, sched_strategy=tr.sched_strategy))
+                                   value_attrs=fmha.kernel_attrs(tr.block_size,
+                                                                 waves_per_eu=tr.waves_per_eu,
+                                                                 sched_strategy=tr.sched_strategy))
         launcher.launch(grid=(num_kv_tiles, fx.Index(num_head_k), nseq_idx),
                         block=(tr.block_size, 1, 1),
                         stream=stream)

@@ -130,6 +130,16 @@ class BwdDkDvKnobs(FlycKVKnobs):
     contraction_shards: int | None = None
     transposed_source: str | None = None
 
+    # Q-block prefetch distance. 0: each block's Q, dO (and Q^T, dO^T, LSE,
+    # Delta) are loaded and staged at its start. 1: the next block's are
+    # loaded right after this one's are staged, and ride the back edge in
+    # VGPRs.
+    q_prefetch_dist: int | None = None
+
+    # `rocdl.waves_per_eu`: the waves per SIMD the register allocator keeps
+    # room for. 0 leaves it to the compiler.
+    waves_per_eu: int | None = None
+
     # Function attributes and floating-point latitude. `fp_mode` is the
     # forward's: the explicit flag set on the softmax-ish arithmetic.
     sched_strategy: str | None = None

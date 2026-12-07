@@ -11,8 +11,9 @@ with NaN slack, GQA, f16 and bf16; varlen with both LSE layouts, and the TH layo
 on a dense call; VarlenBits bit 18 (`principal_diagonal_choice`) over dense and
 varlen shapes; head_dim != head_dim_v; and the knob arms the policy does not pick
 (block_m, transposed_source, num_waves, lpt_tile_order, addr_hoist, fp_mode,
-sched_strategy, contraction_shards, split_head_dim). `test_team_race` pins the
-fix of the team's exchange race at two Q sub-tiles per block.
+sched_strategy, contraction_shards, split_head_dim, q_prefetch_dist,
+waves_per_eu). `test_team_race` pins the fix of the team's exchange race at two
+Q sub-tiles per block.
 
 Each build comes from the dispatcher (`tuning_dkdv.plan` / `builder`, plus the
 case's knob overrides) and asserts the body (`tuning_dkdv.body`) and team width
@@ -317,6 +318,15 @@ KNOB_ARMS = (
     (256, 0, {"contraction_shards": 2}, (333, 517)),
     (192, 2, {"split_head_dim": False}, (517, 333)),
     (256, 0, {"split_head_dim": False}, (333, 517)),
+    (192, 0, {"q_prefetch_dist": 1}, (333, 517)),
+    (224, 2, {"q_prefetch_dist": 0, "transposed_source": "derived"}, (517, 333)),
+    (320, 0, {"q_prefetch_dist": 0}, (333, 517)),
+    (192, 1, {"q_prefetch_dist": 1, "block_m": 32, "transposed_source": "derived"}, (333, 517)),
+    (384, 1, {"q_prefetch_dist": 0, "waves_per_eu": 0}, (333, 517)),
+    (448, 2, {"q_prefetch_dist": 0, "sched_strategy": ""}, (517, 333)),
+    (512, 0, {"q_prefetch_dist": 1, "num_waves": 8}, (333, 517)),
+    (128, 1, {"waves_per_eu": 8}, (333, 517)),
+    (256, 0, {"waves_per_eu": 8}, (333, 517)),
 )
 
 
