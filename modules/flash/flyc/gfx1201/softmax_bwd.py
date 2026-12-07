@@ -14,7 +14,8 @@ Int32. The KV column is the lane's resident B row (`ctx.kv_row`, from
 
 - LSE and Delta: staged once per Q block into LDS as f32 (`stage_rows`), read
   per element (`p_ds`);
-- bias: one scalar load per element (a lane's 8 rows are a row pitch apart);
+- bias: one `global_load_tr_b128` per sub-tile (a lane's 8 rows are a row
+  pitch apart; an 8x8 transpose across 8 lanes gathers them, `_bias_tr`);
 - the mask: one predicate per element, applied to P after exp2 (P = 0);
 - dropout: one Philox call per element, its slot within the 32-bit span picked
   by a run-time select chain on kv % randoms_per_offset.
@@ -112,6 +113,8 @@ def p_ds(ctx, qs, operands):
     q_rows = ctx.q_rows(qs)
     l_rows = ctx.l_rows(qs)
     kv_dead = ctx.kv_row_i32 >= ctx.seqlen_k
+    if const_expr(ctx.traits.bias):
+        bias = _bias_tr(ctx, q_rows)
     p_vals = []
     ds_vals = []
     for si in range_constexpr(8):
@@ -124,7 +127,7 @@ def p_ds(ctx, qs, operands):
         sv, dp_of = operands(si)
         s = fm.mul(sv, ctx.sm_log2e)
         if const_expr(ctx.traits.bias):
-            s = _bias(ctx, s, q_row, q_ok)
+            s = fm.add(s, fm.mul(fx.Float32(Vec(bias)[si].to(fx.Float32)), fx.Float32(LOG2E)))
         e = fm.sub(s, fm.mul(fx.Float32(lse), fx.Float32(LOG2E)))
         p = rocdl.exp2(f32, fx.as_ir_value(e))
         # One select for every reason the pair is not real: rows and columns
@@ -146,16 +149,30 @@ def p_ds(ctx, qs, operands):
 
 
 @flyc.jit
-def _bias(ctx, s, q_row, q_ok):
-    """After the scale, before exp2, as in the forward (bias * log2(e)). BHSS: slot z, local row and column
-    (`ctx.b_head` is the slot and head). Both clamped: a dead row or column still loads, the mask removes it."""
-    fm = ctx.fastmath
-    kv_row = ctx.kv_row
-    bq = fx.Index(q_row) if q_ok else fx.Index(0)
-    bk = kv_row if (ctx.kv_row_i32 < ctx.seqlen_k) else fx.Index(0)
-    boff = ctx.b_head + bq * fx.Index(ctx.stride_b_seq_q) + bk
-    bv = fx.Float32(fx.as_dsl_value(tensor_io.load_elem(ctx.b_ptr, boff, ctx.elem)).to(fx.Float32))
-    return fm.add(s, fm.mul(bv, fx.Float32(LOG2E)))
+def _bias_tr(ctx, q_rows):
+    """The lane's 8 bias values, Q rows `q_rows` at its KV column, in one
+    `global_load_tr_b128`: within a group of 8 lanes the KV columns are 8
+    consecutive ones (c0 + i at lane i, the WMMA's N axis) and the Q rows the
+    same 8, so lane i supplies the address of row q_rows[0] + i at column c0,
+    8 contiguous columns, and the 8x8 transpose hands lane j column c0 + j of
+    every row. Added after the scale, before exp2, as in the forward
+    (bias * log2(e)). BHSS: slot z, local row and column (`ctx.b_head` is the
+    slot and head).
+
+    The 8 columns from c0 lie inside the row while c0 < seqlen_k: the row
+    pitch covers ceil8(seqlen_k) (the 8xD contract, `host._check_score_pitch`).
+    Clamped like the rest: a row past seqlen_q reads row 0, a group past
+    seqlen_k column 0, and a column in [seqlen_k, c0 + 8) reads the row's
+    slack; the mask removes all of them (P = 0 by a select)."""
+    i = ctx.kv_row_i32 & fx.Int32(7)
+    c0 = ctx.kv_row_i32 - i
+    row = q_rows[0] + i
+    bq = fx.Index(row) if row < ctx.seqlen_q else fx.Index(0)
+    bk = fx.Index(c0) if c0 < ctx.seqlen_k else fx.Index(0)
+    return utils.global_load_tr_v8(ctx.b_ptr_i64,
+                                   ctx.b_head,
+                                   bq * fx.Index(ctx.stride_b_seq_q) + bk,
+                                   Vec.make_type(8, ctx.elem))
 
 
 @flyc.jit

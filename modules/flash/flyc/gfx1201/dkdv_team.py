@@ -321,7 +321,8 @@ def build_dkdv_team_module_primary(meta, knobs):
         do_ptr = utils.pointer_to_llvm_ptr(DO)
         do_ptr_i64 = fx.as_ir_value(fx.Int64(fx.ptrtoint(DO)))
         if const_expr(tr.bias):
-            ctx.b_ptr = utils.pointer_to_llvm_ptr(B)
+            # The bias is read by `global_load_tr_b128` (`softmax_bwd._bias_tr`).
+            ctx.b_ptr_i64 = fx.as_ir_value(fx.Int64(fx.ptrtoint(B)))
         dk_ptr = utils.pointer_to_llvm_ptr(DK)
         dv_ptr = utils.pointer_to_llvm_ptr(DV)
         l_ptr = utils.pointer_to_llvm_ptr(LSE)
