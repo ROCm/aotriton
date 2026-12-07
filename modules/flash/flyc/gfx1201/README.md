@@ -74,7 +74,13 @@ body). Each body asserts against the knobs it does not build.
   (dP) over contraction shard c, exchanges partials through private LDS slots
   (C = 1 "split": the partner's slot; C > 1 "wide": every slot, reduced), then
   accumulates its own slice of dK^T/dV^T. Split and wide differ only in the
-  exchange read and the first k-step, so they are one body.
+  exchange read and the first k-step, so they are one body. `q_prefetch_dist`
+  1 issues the next Q block's loads right after the barrier that publishes
+  this one's (the vectors ride the back edge, like the forward's K and V).
+  Its long-sequence speed is a matter of occupancy: a SIMD holds a second
+  16-wave workgroup only at <= 192 VGPRs, so the policy picks the prefetch,
+  `waves_per_eu` 8 (the allocation capped at 192) and the scheduler per head
+  dim (`tuning_dkdv._TEAM_SCHEDULE`).
 
 ## The model on gfx1201
 
@@ -229,7 +235,10 @@ dense, Sq == Sk), `unsafe_no_kv_clamp` (precondition `seqlen_k % BLOCK_N ==
 0`; the prefetch past the last tile and loads that overshoot a tile stay in
 bounds without the per-lane clamp); dQ `kv_prefetch_dist=1` (K, V of tile
 j+1 carried in VGPRs) and `kt_lds_layout='transposed'` (K^T loaded transposed
-instead of derived). Forward combinations no body builds were dropped at the
+instead of derived); dK/dV `q_prefetch_dist` and `waves_per_eu` where
+`tuning_dkdv._TEAM_SCHEDULE` leaves them off (the prefetch is the team
+body's only, and moves no result: the same loads, staged one iteration
+later). Forward combinations no body builds were dropped at the
 switch-over: `v_prefetch_dist=0`, a `v_lds_layout` that does not match the
 prefetch distance, `row_subtiles=2` outside the main body, and K distance 0
 with shards.
