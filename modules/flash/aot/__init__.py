@@ -26,6 +26,8 @@ from .bwd_kernel_dk_dv import bwd_kernel_dk_dv
 from .bwd_kernel_dq import bwd_kernel_dq
 from .bwd_kernel_fuse import bwd_kernel_fuse
 from .bwd_preprocess import bwd_preprocess
+from .bwd_kernel_dq_exact import bwd_kernel_dq_exact
+from .bwd_kernel_dk_dv_exact import bwd_kernel_dk_dv_exact
 from .debug_simulate_encoded_softmax import debug_simulate_encoded_softmax
 from .aiter_fwd import aiter_fmha_v3_fwd
 from .aiter_bwd import aiter_fmha_v3_bwd
@@ -101,6 +103,17 @@ def metro_bwd_flyc(params):
     flyc_bwd_dq(params)
 
 
+# Opt-in exact backward. The dQ kernel runs first: it corrects the Delta that
+# bwd_preprocess takes from the stored Out and writes it back for the dK/dV
+# kernel. Selected only by force_backend_index or AOTRITON_BWD_EXACT=1.
+@ati.start
+@ati.metro_kernel
+def metro_bwd_exact(params):
+    bwd_preprocess(params)
+    bwd_kernel_dq_exact(params)
+    bwd_kernel_dk_dv_exact(params)
+
+
 # --- operators (declarative @ati.operator form) ---------------------------
 #
 # Stacked-@: @ati.start (top) ends the stack; @ati.operator (bottom, next to def)
@@ -128,6 +141,7 @@ def op_attn_fwd():
 @ati.start
 @ati.tune.binning(max_seqlen_q=ati.tune.binning.le,
                   max_seqlen_k=ati.tune.binning.le)
+@ati.backend(4, metro_bwd_exact, 'triton_split_exact')
 # flyc, index 3 -- the metro, so the Delta the flyc kernels read is produced.
 # Same linker ordering as the forward's flyc backend: flyc kdescs are built
 # before the operators and have their functional space bound afterwards

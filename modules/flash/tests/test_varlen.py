@@ -43,7 +43,8 @@ from _common_test import (
 # also out when the FORWARD is pinned to flyc, and that half was added to
 # _core_test_backward.py only -- so every fp32 varlen case asked for a kernel
 # that was never built. Importing the name is what stops the two drifting again.
-from _core_test_backward import DTYPES, SKIP_BWD, NONPOS_SCALES, AOTRITON_UT_ARCH, remove_outside
+from _core_test_backward import (DTYPES, SKIP_BWD, NONPOS_SCALES, AOTRITON_UT_ARCH, remove_outside,
+                                 skip_without_exact_kernel)
 
 FOR_RELEASE = int(os.getenv('FOR_RELEASE', default='0'))
 
@@ -210,6 +211,7 @@ def _do_test_varlen(N_HEADS, D_HEAD, seqlens_q, seqlens_k, causal, sm_scale, dro
     else:
         HDIM_QK, HDIM_VO = D_HEAD
     HDIM_MAX = max(HDIM_QK, HDIM_VO)
+    skip_without_exact_kernel(dtype, HDIM_MAX, False)
     if sm_scale == 'l1':
         sm_scale = 1.0 / HDIM_QK
     elif sm_scale == 'l2':
@@ -656,6 +658,8 @@ def test_logsumexp_layout(gpu_id, varlen_type, lse_layout):
 def _varlen_bias_skip_reason():
     if FWD_IMPL == 'aiter' or BWD_IMPL == 'aiter':
         return 'aiter has no bias support'
+    if BWD_IMPL == 'triton_split_exact':
+        return 'triton_split_exact is compiled without bias'
     arch = torch.cuda.get_device_properties(0).gcnArchName if torch.cuda.is_available() else ''
     if AOTRITON_UT_ARCH.startswith('gfx1201') or arch.startswith('gfx1201'):
         return 'gfx1201 flyc kernels still read a packed varlen bias from slot 0 (old contract)'

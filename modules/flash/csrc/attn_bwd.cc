@@ -8,8 +8,12 @@
 #include <flash/shim.bwd_kernel_dk_dv.h>
 #include <flash/shim.bwd_kernel_dq.h>
 #include <flash/shim.bwd_preprocess.h>
+#include <flash/shim.bwd_kernel_dq_exact.h>
+#include <flash/shim.bwd_kernel_dk_dv_exact.h>
 #include <flash/iface.op_attn_bwd.h>
 #include <aotriton/_internal/log.h>
+#include <cstdlib>
+#include <cstring>
 
 #include "varlen.h"
 #include "params_abi_compat.h"
@@ -43,6 +47,41 @@ dim3 BwdKernelDqContext::grid_calculator() const {
   auto H = uint32_t(params->Q->size(1));
   auto B = varlen_bwd_seq_count(params);
   return NUM_XCDS > 1 ? dim3 { H, S, B } : dim3 { S, H, B };
+}
+
+dim3 BwdKernelDqExactContext::grid_calculator() const {
+  auto S = AOTRITON_NS::cdiv<uint32_t>(params->max_seqlen_q, this->BLOCK_M);
+  auto H = uint32_t(params->Q->size(1));
+  auto B = varlen_bwd_seq_count(params);
+  return dim3 { H, S, B };
+}
+
+dim3 BwdKernelDkDvExactContext::grid_calculator() const {
+  auto S = AOTRITON_NS::cdiv<uint32_t>(params->max_seqlen_k, this->BLOCK_N);
+  auto H = uint32_t(params->K->size(1));
+  auto B = varlen_bwd_seq_count(params);
+  return dim3 { H, S, B };
+}
+
+// AOTRITON_BWD_EXACT=1 (any value but empty or "0") makes a bf16 backward that
+// forces no backend run triton_split_exact when it has kernels for the call.
+// Otherwise, and for fp16 and fp32, the call takes its usual path. Read once per
+// process.
+static bool
+exact_requested() {
+  static const bool requested = [] {
+    const char* v = std::getenv("AOTRITON_BWD_EXACT");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+  }();
+  return requested;
+}
+
+// True if both exact kernels have an image for this call. Lookup only: nothing is launched.
+static bool
+exact_has_kernels(const OpAttnBwdContext& context, Gpu gpu) {
+  BwdKernelDqExactContext dq(context, true);
+  BwdKernelDkDvExactContext dkdv(context, true);
+  return dq.lookup_optimal(gpu) == hipSuccess && dkdv.lookup_optimal(gpu) == hipSuccess;
 }
 
 attn_bwd_params::attn_bwd_params()
@@ -220,8 +259,19 @@ attn_bwd(const attn_bwd_params& in,
   if (params_version >= 4 && options) {
     deterministic = options->deterministic;
   }
-  if (options && options->force_backend_index >= 0) {
+  const bool forced = options && options->force_backend_index >= 0;
+  bool exact = !forced && exact_requested() && in.Q.dtype() == DType::kBFloat16;
+  if (exact && !exact_has_kernels(context, gpu)) {
+    AOTRITON_LOG(LOG_INFO, "v3::flash::attn_bwd: AOTRITON_BWD_EXACT is set, but triton_split_exact "
+                           "has no kernel for these inputs, using the default path");
+    exact = false;
+  }
+  if (forced) {
     context.backend_index = static_cast<OpAttnBwdContext::BackendEnum>(options->force_backend_index);
+    context.disable_fallback = true;
+  } else if (exact) {
+    // No fallback: the generic one is triton_split.
+    context.backend_index = OpAttnBwdContext::BackendEnum::kMetro_TritonSplitExact;
     context.disable_fallback = true;
   } else if (deterministic) {
     context.backend_index = OpAttnBwdContext::BackendEnum::kMetro_TritonSplit;

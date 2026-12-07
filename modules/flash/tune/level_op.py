@@ -129,6 +129,8 @@ def _build_op_dict():
                     continue
                 if n == 'flyc' and dtype == 'float32':
                     continue
+                if n == 'triton_split_exact':   # opt-in only, never a tuning choice
+                    continue
                 out.append(n)
             return out
 
@@ -157,7 +159,7 @@ def _build_op_dict():
         BACKEND_ENUM = 'OpAttnFwdBackend'
 
     class attn_bwd(SdpaOpCommon, _bwd_kernel_dk_dv):
-        # triton_split=0, triton_fuse=1, aiter=2, flyc=3.
+        # triton_split=0, triton_fuse=1, aiter=2, flyc=3, triton_split_exact=4.
         BACKEND_ENUM = 'OpAttnBwdBackend'
 
         OUTPUT_TNAMES = ["dk", "dv", "dq", "db"]

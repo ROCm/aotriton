@@ -145,9 +145,22 @@ class PerfSchema(StackedSpec):
 def build_schema(src) -> PerfSchema:
     """Synthesize a perf struct from the author's @dataclass: replace each numpy field
     type with its constexpr TypedChoice class, keeping the field's default. Every field
-    MUST declare a default (the untuned/empty-path value)."""
+    MUST declare a default (the untuned/empty-path value).
+
+    The dataclass may also carry a class attribute (not a field; annotate it
+    `ClassVar` or leave it unannotated) `DEFAULT_COMPILER_OPTIONS`, a dict over
+    waves_per_eu / num_warps / num_stages: the compiler options of the untuned/empty
+    path, which otherwise uses DEFAULT_COPT. A schema-only kernel then compiles its
+    one signature with them; options it leaves out keep DEFAULT_COPT's values."""
     assert dataclasses.is_dataclass(src), \
         f'ati.tune.schema expects a @dataclass, got {src!r}'
+    default_copts = getattr(src, 'DEFAULT_COMPILER_OPTIONS', None)
+    if default_copts is not None:
+        unknown = set(default_copts) - set(_COMPILER_OPTIONS)
+        if unknown:
+            raise TypeError(
+                f"perf schema {src.__name__!r}: DEFAULT_COMPILER_OPTIONS names "
+                f"{sorted(unknown)}, which are not compiler options {_COMPILER_OPTIONS}")
     specs = []
     for f in dataclasses.fields(src):
         tcc = _resolve_tcc(f.name, f.type)
@@ -162,6 +175,8 @@ def build_schema(src) -> PerfSchema:
         specs.append((f.name, tcc, default))     # annotation = the constexpr CLASS
     struct = dataclasses.make_dataclass(src.__name__, specs,
                                         bases=(PerfStructBase,), slots=True)
+    if default_copts is not None:
+        struct.DEFAULT_COMPILER_OPTIONS = dict(default_copts)
     return PerfSchema(struct)
 
 

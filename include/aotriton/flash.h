@@ -69,7 +69,11 @@ struct AOTRITON_API attn_options {
     flyc_bwd_dkdv = 7,
     flyc_bwd_dq = 8,
 
-    MaxKernels = 9
+    // The exact backward's kernels (triton_split_exact).
+    bwd_kernel_dq_exact = 9,
+    bwd_kernel_dk_dv_exact = 10,
+
+    MaxKernels = 11
   };
 
   // Fine-grained kernel control within Metro backends
