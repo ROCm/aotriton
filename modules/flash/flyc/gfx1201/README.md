@@ -52,7 +52,9 @@ body). Each body asserts against the knobs it does not build.
   non-causal to spread the per-tile softmax cost.
 - **Forward sharded**: `shards` waves share a Q tile, each contracting its
   slice of the head dim; S is summed through LDS in the `reduce` slot. V^T is
-  staged in column chunks where it would not fit LDS beside K (hd 512).
+  staged in column chunks where it would not fit LDS beside K (hd 512). The
+  reduction's scratch aliases V^T, or K where V^T is too small for it (hd 512
+  at 12 or 16 waves; then the barrier comes before the slots are written).
 - **dQ**: S^T, dP^T over the head dim, dQ^T over the tile; distance 0. Head-dim
   shards (384, 512) only add a column offset and the S + dP reduction in the
   `reduce` slot, so one body serves all head dims (gfx942 split its dQ because

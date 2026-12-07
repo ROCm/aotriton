@@ -862,6 +862,8 @@ def reduce_s_across_shards(
     f32_per_wave,
     warp_size,
     fastmath,
+    barrier_before=False,
+    barrier_after=True,
 ):
     """Sum one Q row sub-tile's S accumulators across the QK shards, through LDS.
 
@@ -894,9 +896,17 @@ def reduce_s_across_shards(
     BLOCK_DMODEL 384 (forward: 2 shards; dQ: 4) and 512 (4). Every other width
     reduces nothing and never reaches here -- worth knowing when gating a change
     to it, since the usual 128 build does not execute a line of this.
+
+    `barrier_before` and `barrier_after` place the scratch's guards for the
+    region it aliases: a barrier before the slots are written (the region's
+    last readers are done) and one after the peers are read (before the region
+    is next written). The default suits scratch written into right after the
+    caller's own barrier and rewritten right after the reduction.
     """
     s_flat = [fx.as_ir_value(Vec(a)[r]) for a in s_accs for r in range_constexpr(8)]
 
+    if barrier_before:
+        gpu.barrier()
     own = wave_id * fx.Index(f32_per_wave)
     for e in range_constexpr(len(s_flat)):
         lds_f32_store(lds_byte_base, byte0, own + fx.Index(e * warp_size) + lane, s_flat[e])
@@ -928,7 +938,8 @@ def reduce_s_across_shards(
                 slot = base_group + fx.Index(k * f32_per_wave + e * warp_size) + lane
                 acc = add(acc, lds_f32_load(lds_byte_base, byte0, slot))
             s_flat[e] = acc
-    gpu.barrier()
+    if barrier_after:
+        gpu.barrier()
 
     return [
         Vec.from_elements([fx.Float32(s_flat[st * 8 + r]) for r in range_constexpr(8)], fx.Float32).ir_value()

@@ -397,6 +397,12 @@ KNOB_ARMS = (
     (384, 2, {"shards": 3}, (517, 333)),
     (512, 0, {"shards": 2}, (333, 517)),
     (512, 1, {"shards": 2}, (333, 517)),
+    # BLOCK_M off the policy (hd 512 at 12 and 16 waves: the S reduction's
+    # scratch aliases K)
+    (512, 0, {"block_m": 64}, (333, 517)),
+    (512, 2, {"block_m": 48}, (517, 333)),
+    (384, 1, {"block_m": 96}, (333, 517)),
+    (192, 1, {"block_m": 64}, (333, 517)),
 )
 
 

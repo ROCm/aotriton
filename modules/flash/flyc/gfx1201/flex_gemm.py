@@ -86,6 +86,7 @@ MMA = 16        # WMMA M = N = K
 LANE_K = 8      # K elements a lane holds of an operand: MMA / (WAVE / MMA)
 PAD = 4         # LDS row padding (elements): 8-byte aligned rows, no swizzle
 VEC = 8         # cooperative-load vector (elements): the 16-byte alignment contract
+LDS_BYTES = 65536  # LDS a workgroup may allocate on gfx120x
 
 
 def elem_type(dtype):

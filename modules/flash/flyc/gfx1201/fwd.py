@@ -30,8 +30,8 @@ staging's `global_load_tr_b128` and the schedule stay hand-written (see
 This body is the forward at K prefetch distance 1, transposed V, unsharded
 and unchunked: the policy's head dims 48-256. Its knobs: `row_subtiles` (one A
 read feeds 2 WMMAs; hd 80), `block_n` (32; non-causal may take a larger power
-of two), `kv_addr_hoist`, `sched_strategy`, `fp_mode`, `lpt_tile_order`,
-`flat_work_group_size`, `d_offset` (a V/O column window),
+of two), `block_m`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`,
+`lpt_tile_order`, `flat_work_group_size`, `d_offset` (a V/O column window),
 `strides_constexpr` (folded strides) and `unsafe_no_kv_clamp`.
 
 This file is also the forward kernel's entry: `build_fwd_module_primary` builds
@@ -65,7 +65,7 @@ from .flex_gemm import (
     gemm_stage,
     gemm_stream,
 )
-from .tuning_fwd import q_tiles_per_block, resolve_shards, vo_chunks
+from .tuning_fwd import resolve_shards, vo_chunks
 
 KERNEL_NAME = "flash_attn_func_aiw_kernel"
 WAVE = flex_gemm.WAVE
@@ -162,8 +162,10 @@ def fwd_traits(meta, knobs):
                          "an attention mask, so combining it with a causal one has no "
                          "defined meaning. Fold the causal pattern into the bias tensor, "
                          "or drop the bias")
-    # BLOCK_M is invariant to row_subtiles: the same rows on half the waves.
-    num_waves = max(1, q_tiles_per_block(hd, 1) // rs)
+    # BLOCK_M (the policy's `q_tiles_per_block` Q tiles, or a pinned value) is
+    # invariant to row_subtiles: the same rows on half the waves.
+    assert knobs.block_m % (MMA * rs) == 0, f"block_m {knobs.block_m} over {rs} row sub-tiles"
+    num_waves = knobs.block_m // (MMA * rs)
     block_size = knobs.flat_work_group_size or num_waves * WAVE
     sched = "max-memory-clause" if knobs.sched_strategy is None else knobs.sched_strategy
     sm_scale = 1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale
@@ -202,6 +204,8 @@ def build_fwd_main_module_primary(meta, knobs):
     block_n = tr.block_n
     block_m = tr.block_m
     lds_elems = qk.a.tile_elems + pv.a.tile_elems
+    # Past 64 KiB the launch fails without an error and leaves O unwritten.
+    assert lds_elems * 2 <= flex_gemm.LDS_BYTES, f"LDS {lds_elems * 2} B over {flex_gemm.LDS_BYTES}"
     # Python objects the kernel captures: built here, not in the kernel, where
     # an assignment would make the AST rewriter treat them as loop state.
     fastmath = utils.FastMath(tr.fp_mode)
