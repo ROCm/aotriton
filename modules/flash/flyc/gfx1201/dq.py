@@ -617,7 +617,7 @@ def build_dq_module_primary(meta, knobs):
                 dp = softmax_dq.dropout(ctx, dp, kv_start)
             ds = softmax_dq.ds(ctx, p, dp)
             if const_expr(tr.bias):
-                softmax_dq.store_db(ctx, ds, kv_start)
+                softmax_dq.store_db(ctx, ds, kv_start, masked)
             ds_packs = softmax_dq.packs(ctx, ds)
             # dQ(j): K^T over the tile, the wave's slice of output columns.
             ctx.dq = gemm_stream_plain(dqg, kt_read_plan, qk_cols, lds_kv, [ds_packs], [ctx.dq], col0=shard_off)[0]

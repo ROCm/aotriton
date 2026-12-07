@@ -74,44 +74,67 @@ def scores(ctx, s_accs, kv_start, masked, qt):
             s.append(Vec(s_accs[o])[r])
     s = [fm.mul(v, ctx.c_scale) for v in s]
     if const_expr(ctx.traits.bias):
-        s = _bias(ctx, s, kv_start, masked, qt)
+        s = add_bias(ctx, s, load_bias(ctx, kv_start, qt, len(s_accs), masked), kv_start, masked, qt)
     if const_expr(masked):
         s = mask(ctx, s, kv_start, qt)
     return s
 
 
 @flyc.jit
-def _bias(ctx, s, kv_start, masked, qt):
-    """After the scale, before the mask; rows and columns local to the sequence
+def load_bias(ctx, kv_start, qt, groups, clamp):
+    """Row sub-tile `qt`'s bias over the KV tile at `kv_start`, raw: one v8 per
+    accumulator group, `groups` of them (`bias_groups`; `clamp` in a tile
+    that may reach past seqlen_k). Rows and columns are local to the sequence
     (`ctx.b_base` is its slot), the row clamped: a block's dead rows still run
     this load."""
-    fm = ctx.fastmath
-    elem = ctx.elem
     bq = ctx.q_rows[qt] if (ctx.q_row_i32s[qt] < ctx.seqlen_q) else fx.Index(0)
     b_row = ctx.b_base + bq * fx.Index(ctx.stride_b_seq_q)
-    if const_expr(masked):
-        # One element at a time, its address clamped: a group's eight columns
-        # can run past seqlen_k (a v8 faulted at seqlen_k 1063, hdim 24).
+    return bias_groups(ctx, b_row, kv_start, qt, groups, clamp)
+
+
+@flyc.jit
+def bias_groups(ctx, b_row, kv_start, qt, groups, clamp):
+    """One v8 per group of 8 contiguous columns of the bias row at element
+    `b_row`, the group's first column `ctx.s_cols(qt, kv_start)[8 * o]`: the
+    accumulators' groups, in every tile.
+
+    A full tile's columns all lie below seqlen_k. Otherwise (`clamp`, trace
+    time) a group may not: the row pitch covers ceil8(seqlen_k) (the 8xD
+    contract, `host._check_score_pitch`), so a group starting below seqlen_k
+    still lies in its row, up to 7 columns of it in the slack; one starting
+    at or past seqlen_k (in the tail tile, or dQ's prefetch past the last
+    tile) reads the row's first group instead. `add_bias` drops both."""
+    out = []
+    if const_expr(clamp):
         cols = ctx.s_cols(qt, fx.Int32(kv_start))
-        for i in range_constexpr(len(s)):
-            bcol = cols[i]
-            bin_ = bcol < ctx.seqlen_k
-            bsafe = fx.Index(fx.Int32(bcol) if bin_ else fx.Int32(0))
-            braw = fx.Float32(fx.as_dsl_value(tensor_io.load_elem(ctx.b_ptr, b_row + bsafe, elem)).to(fx.Float32))
-            bs = fx.Float32(braw if bin_ else fx.Float32(0.0))
-            s[i] = fm.add(s[i], fm.mul(bs, fx.Float32(LOG2E)))
     else:
-        # Full tiles: a value's 8 columns are contiguous, one v8 each.
         cols = ctx.s_cols(qt, fx.Index(kv_start))
-        for o in range_constexpr(len(s) // 8):
-            bv = tensor_io.load_vec(ctx.b_ptr,
-                                    b_row + cols[o * 8],
-                                    fx.Index(0),
-                                    8,
-                                    elem)
-            for r in range_constexpr(8):
-                bs = fx.Float32(Vec(bv)[r].to(fx.Float32))
-                s[o * 8 + r] = fm.add(s[o * 8 + r], fm.mul(bs, fx.Float32(LOG2E)))
+    for o in range_constexpr(groups):
+        if const_expr(clamp):
+            c0 = cols[o * 8]
+            col = fx.Index(fx.Int32(c0) if c0 < ctx.seqlen_k else fx.Int32(0))
+        else:
+            col = cols[o * 8]
+        out.append(tensor_io.load_vec(ctx.b_ptr, b_row + col, fx.Index(0), 8, ctx.elem))
+    return out
+
+
+@flyc.jit
+def add_bias(ctx, s, bias, kv_start, masked, qt):
+    """After the scale, before the mask: s + bias * log2(e), the bias `bias`
+    (`load_bias`'s v8s). In a masked tile a column at or past seqlen_k adds 0
+    (its score becomes -inf anyway; the read value may be another column's or
+    the row's slack)."""
+    fm = ctx.fastmath
+    if const_expr(masked):
+        cols = ctx.s_cols(qt, fx.Int32(kv_start))
+    for o in range_constexpr(len(s) // 8):
+        for r in range_constexpr(8):
+            i = o * 8 + r
+            bs = fx.Float32(Vec(bias[o])[r].to(fx.Float32))
+            if const_expr(masked):
+                bs = fx.Float32(bs if cols[i] < ctx.seqlen_k else fx.Float32(0.0))
+            s[i] = fm.add(s[i], fm.mul(bs, fx.Float32(LOG2E)))
     return s
 
 
