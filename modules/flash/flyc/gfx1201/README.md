@@ -283,9 +283,21 @@ pitch, and the C++ API states no pitch (`include/aotriton/flash.h`).
 
 | Kernel | bias read | dB store |
 |---|---|---|
-| forward (main, narrow, sharded) | 8 columns at a time in full KV tiles, whose columns all lie below seqlen_k; one element at a time, column clamped, in a masked tile (the ragged tail, a band edge) (`softmax._bias`) | - |
-| dQ | the same (`softmax_dq._bias`) | one element at a time, each column guarded (`softmax_dq.store_db`) |
-| dK/dV (narrow, team) | one element at a time: a lane's 8 values are 8 Q rows, a row pitch apart (`softmax_bwd._bias`) | - |
+| forward (main, narrow, sharded) | one v8 per accumulator group (8 columns of a row), in every KV tile; in a masked one a group starting at or past seqlen_k reads column 0 instead and a column past it adds 0 (`softmax.load_bias`, `add_bias`) | - |
+| dQ | the same (`softmax_dq.load_bias`); the knob arm `bias_prefetch_dist=1` carries B(j+1) (off: not bitwise, see `tuning_dq`) | one v8 per group (non-temporal up to head_dim 128, `db_nontemporal`); in a masked tile a group past seqlen_k is skipped and the one holding seqlen_k is stored element by element up to it (`softmax_dq.store_db`) |
+| dK/dV (narrow, team) | one `global_load_tr_b128` per Q sub-tile: a lane's 8 values are 8 Q rows at its KV column, and 8 lanes hold 8 consecutive columns, so each lane addresses 8 columns of one row and the 8x8 transpose hands every lane its column (`softmax_bwd._bias_tr`) | - |
+
+**A power-of-two row pitch is slow.** When Sk is a large power of two, the rows a
+workgroup reads (dQ: and writes) at one KV tile sit a power of two apart, and
+each tile touches only 64 bytes of a row's 128-byte line; the measurements
+below fit the rows aliasing in the caches (the other half of a line is gone
+before the next tile wants it), though the mechanism is inferred, not
+profiled. Pitch 8192 -> 8256 (64 elements of slack), B2 H32 S8192 bf16, FlyDSL
+0.4.2, TFLOPS: forward hd64 35.0 -> 55.0, hd128 41.5 -> 59.6, hd256 70.0 ->
+81.7; dQ before its v8 dB stores (B1) hd64 14.9 -> 33.3. dK/dV is unaffected:
+its tiles walk Q rows, so concurrent workgroups read different columns. The
+rule's minimum, `ceil8(Sk)`, is the slow layout when Sk is a large power of
+two; a caller who can should pad the row by 64 elements more.
 
 `../tests/test_bias_pitch.py` holds the rule: a tight bias, or dB, is refused
 on every kernel; a padded one (pitch `ceil8(Sk)`, NaN slack) ending at an

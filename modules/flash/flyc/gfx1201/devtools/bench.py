@@ -17,6 +17,7 @@ Interleave old and new runs and take medians: the GPU is power-capped.
 
 import argparse
 import importlib
+import json
 import os
 import statistics
 import sys
@@ -51,6 +52,7 @@ def main():
     p.add_argument('--dtype', default='bf16', choices=['bf16', 'f16'])
     p.add_argument('--bias', action='store_true', help='a bias build, with a dense (B, H, Sq, Sk) bias')
     p.add_argument('--builder', default=None, help='module:function with the dispatcher builder ABI')
+    p.add_argument('--overrides', default=None, help='knob overrides for the plan, as JSON: {"block_n": 64}')
     p.add_argument('--iters', type=int, default=20)
     p.add_argument('--reps', type=int, default=5, help='timed repetitions; the median is reported')
     p.add_argument('--seed', type=int, default=0)
@@ -69,7 +71,12 @@ def main():
                              bias=a.bias)
     # The forward's per-call rules read the lengths; the backward's take none.
     runtime = dict(max_seqlen_q=a.seqlen, max_seqlen_k=sk) if a.kernel == 'fwd' else {}
-    meta, knobs = dispatcher.plan(arch, meta, **runtime)
+    meta, knobs = dispatcher.plan(arch,
+                                  meta,
+                                  overrides=json.loads(a.overrides) if a.overrides else None,
+                                  **runtime)
+    if a.overrides:
+        print(knobs)
     if a.builder:
         module, func = a.builder.split(':')
         fn = getattr(importlib.import_module(module), func)(meta, knobs)
