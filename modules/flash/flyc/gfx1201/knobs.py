@@ -103,6 +103,10 @@ class BwdDqKnobs(FlycQKnobs):
     fp_mode: str | None = None
 
     lpt_tile_order: bool | None = None
+    # The forward's: renumber the (head, Q tile) grid so consecutive blocks
+    # are Q tiles of one head (`utils.grid_q_tile`) when one batch entry's K
+    # and V exceed this many bytes (a run-time test); 0 always, negative never.
+    tile_fastest_kv_bytes: int | None = None
 
     FLYC_SOURCE = "gfx1201/dq.py"
     FLYC_KERNEL_NAME = "bwd_dq_kernel"

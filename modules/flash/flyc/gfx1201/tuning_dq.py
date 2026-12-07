@@ -13,13 +13,15 @@ It imports nothing from ``flydsl``, so it is trivially stable-only and can be
 read (or edited) without a GPU in the room. The forward tuning module has the
 same property; keep it.
 
-**Lightly tuned.** Four knobs have been swept, all at B=1 H=8 N=4096 f16 in
-both masking modes: the wave count and ``kt_lds_layout`` on a single
-un-interleaved run, and ``shards`` and ``sched_strategy`` interleaved over
-3 reps at the two sharded widths. Those four tables are measurements.
-``kv_addr_hoist`` is an unswept default and says so at its definition; so is
-``block_n``, except at head_dim 512 where it is arithmetic rather than tuning.
-Treat the rest as hypotheses.
+**Two rounds of tuning.** The first swept four knobs at B=1 H=8 N=4096 f16
+in both masking modes, under the head-fastest grid: the wave count and
+``kt_lds_layout`` on a single un-interleaved run, and ``shards`` and
+``sched_strategy`` interleaved over 3 reps at the two sharded widths. The
+second (stage 2, long sequences) re-swept every knob at B=2 H=32 N=8192 bf16
+under the grid order it introduced, interleaved in one process, 3-5 reps,
+medians, FlyDSL 0.4.2: it rewrote the grid order, and the head dims 192 and
+up. Its tables say "stage 2"; the older ones describe the head-fastest grid
+and the shapes they were measured at.
 
 One caveat on the un-interleaved numbers: they come from one run each, and
 ``sdpa_lore_gfx1201.md`` records that this board drifts about 5% -- measured
@@ -80,6 +82,61 @@ def _round_to_ladder(head_dim: int) -> int:
 # WMMA per (Q row block, KV column block), and this kernel does not implement
 # the forward's ROW_SUBTILES knob.
 _ROWS_PER_WAVE = 16
+
+# Which workgroups run side by side (`tile_fastest_kv_bytes`, the forward's
+# knob and `utils.grid_q_tile`). The grid is (head, q tile, batch), head
+# fastest, so the workgroups resident at once are one q tile of many heads,
+# each streaming its own head's K and V. Every workgroup reads the whole KV
+# sequence: 2 * seqlen_k * head_dim elements per BLOCK_M rows of work, 1.5 *
+# BLOCK_M flops per byte, so where the K and V do not fit the cache the
+# narrow-BLOCK_M builds sit on DRAM bandwidth (hd 384/512, BLOCK_M 32 at the
+# time: 28-31 TFLOPS, 0.6 TB/s). Renumbering the blocks so consecutive ones
+# are q tiles of one head lets them read the same K and V nearly in step,
+# from the cache. The lanes and the arithmetic do not change: bitwise the
+# same.
+#
+# Stage 2, TFLOPS head-fastest -> renumbered, B2 H32 S8192 (5 reps up to 224,
+# 3 above; 256-512 on the builds of the time: 256 unsharded at 16 waves,
+# 384/512 at 4 shards), non-causal / causal, with one batch entry's K and V:
+#
+#   head_dim  K+V MiB  non-causal       causal
+#   16          16     70.6 ->  70.9   71.0 -> 68.8
+#   32          32     87.0 ->  88.0   84.9 -> 83.2
+#   48          48     90.0 ->  92.1   88.4 -> 87.9
+#   64          64     96.1 ->  99.0   96.4 -> 96.4
+#   80          80     88.5 ->  92.8   87.7 -> 89.6
+#   96          96     86.7 ->  96.0   87.8 -> 91.7
+#   128        128     91.7 -> 100.5   92.0 -> 96.4
+#   160        160     71.2 ->  69.4   70.0 -> 74.3
+#   192        192     75.0 ->  74.6   74.3 -> 78.4
+#   224        224     47.1 ->  52.4   46.0 -> 51.3
+#   256        256     55.6 ->  57.6   60.7 -> 64.7
+#   384        384     28.3 ->  54.7   30.0 -> 54.9
+#   512        512     30.8 ->  58.7   42.6 -> 59.2
+#
+# Where the K and V fit the cache there is nothing to gain, and the order
+# costs: B16 H32 S1024 (8-64 MiB) non-causal, 64/128/192/256/384 lose 1-5%
+# renumbered (192: 87.4 -> 83.1); B8 H32 S2048 (16-128 MiB), 64-256 lose
+# up to 2%, while 512 (128 MiB) gains 10% (48.6 -> 53.7). Causal at hd 48/64
+# loses up to 3% at S8192 (48/64 MiB) and gains 2-4% at S16384 (96/128 MiB:
+# 86.5 -> 88.5, 93.4 -> 97.1). So it is the forward's run-time test, one
+# batch entry's K and V (num_head_k * max_seqlen_k * 2 * head_dim * 2 bytes)
+# over the last-level cache, 64 MiB, with one exception: 160 non-causal
+# loses 7.6% renumbered at S8192 (160 MiB; 68.9 -> 63.7) and gains 6% at
+# S16384 (320 MiB; 65.9 -> 70.0), a register-allocation cliff of a build,
+# so its threshold is 256 MiB.
+#
+# Under the renumbering the two masking modes of 384 and 512 agree; under
+# head-fastest hd 512 causal ran 38% faster than non-causal, which is how the
+# layout-API port could move one mode (+12.5%) and not the other: the build
+# was bound by K/V traffic, whose cache behaviour the schedule's timing moves.
+_TILE_FASTEST_KV_BYTES = 64 << 20
+_TILE_FASTEST_KV_BYTES_BY_BUILD: dict[tuple[int, bool], int] = {(160, False): 256 << 20}
+
+
+def default_tile_fastest_kv_bytes(head_dim: int, causal: bool) -> int:
+    """K and V bytes of one batch entry past which the grid is renumbered."""
+    return _TILE_FASTEST_KV_BYTES_BY_BUILD.get((head_dim, causal), _TILE_FASTEST_KV_BYTES)
 
 # Waves per workgroup, i.e. BLOCK_M / 16.
 #
@@ -340,6 +397,8 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "BwdDqKnobs | None" = None
         s = replace(s, block_n=default_block_n(hd, meta.causal))
     if s.kv_addr_hoist is None:
         s = replace(s, kv_addr_hoist=_kv_addr_hoist(hd, meta.causal))
+    if s.tile_fastest_kv_bytes is None:
+        s = replace(s, tile_fastest_kv_bytes=default_tile_fastest_kv_bytes(hd, meta.causal))
     if s.flat_work_group_size is None:
         s = replace(s, flat_work_group_size=32 * s.num_waves)
     # `block_m`, `num_waves` and `shards` state one fact twice over, so they

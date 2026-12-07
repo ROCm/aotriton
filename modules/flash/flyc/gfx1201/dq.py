@@ -49,8 +49,9 @@ and delta loads, global loads and the schedule.
 The dQ kernel's only body, hence its entry (`build_dq_module_primary`) and
 `knobs.FLYC_SOURCE`. It takes every knob of `BwdDqKnobs`: `num_waves`,
 `shards`, `block_n`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`,
-`lpt_tile_order`, `flat_work_group_size`, and the two arms the policy does not
-pick, `kt_lds_layout='transposed'` and `kv_prefetch_dist=1`.
+`lpt_tile_order`, `flat_work_group_size`, `tile_fastest_kv_bytes` (the grid
+order), and the two arms the policy does not pick, `kt_lds_layout='transposed'`
+and `kv_prefetch_dist=1`.
 """
 
 import math
@@ -104,6 +105,7 @@ class DqTraits:
     kv_prefetch_dist: int    # 0, or 1 (knob arm): K/V(j+1) carried across the back edge
     kv_addr_hoist: bool
     lpt_tile_order: bool
+    tile_fastest_kv_bytes: int  # renumber the grid tile-fastest past this much K/V (`utils.kv_over`)
     fp_mode: str
     sched_strategy: str
     philox_width: int
@@ -202,6 +204,7 @@ def dq_traits(meta, knobs):
                   kv_prefetch_dist=knobs.kv_prefetch_dist,
                   kv_addr_hoist=bool(knobs.kv_addr_hoist),
                   lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
+                  tile_fastest_kv_bytes=knobs.tile_fastest_kv_bytes,
                   fp_mode=knobs.fp_mode,
                   sched_strategy="" if knobs.sched_strategy is None else knobs.sched_strategy,
                   philox_width=knobs.philox_width,
@@ -342,16 +345,19 @@ def build_dq_module_primary(meta, knobs):
         # K, V) and dQ's output columns (K^T, the store) alike.
         shard_off = shard_id * fx.Index(tr.slice)
 
-        # Grid (head, q tile, batch), head fastest: under causal a tile's cost
-        # grows with its index, so a scheduling group of one tile index has a
-        # uniform duration. LPT reverses the tile index: costly tiles first.
-        head_q = fx.Index(gpu.block_idx.x)
-        if const_expr(tr.lpt_tile_order):
-            # Max_seqlen_q: the reversal permutes the grid, sized from it.
-            _ntiles = (fx.Index(max_seqlen_q) + (block_m - 1)) // block_m
-            q_tile_idx = _ntiles - fx.Index(1) - fx.Index(gpu.block_idx.y)
-        else:
-            q_tile_idx = fx.Index(gpu.block_idx.y)
+        # Grid (head, q tile, batch), head fastest; renumbered so consecutive
+        # blocks are q tiles of one head, which share its K and V in the cache,
+        # where those outgrow it (`tile_fastest_kv_bytes`). LPT reverses the
+        # tile index: costly causal tiles first.
+        _renumber = utils.kv_over(tr.tile_fastest_kv_bytes,
+                                  num_head_k,
+                                  max_seqlen_k,
+                                  2 * tr.head_dim * 2)
+        head_q, q_tile_idx = utils.grid_q_tile(num_head_q,
+                                               max_seqlen_q,
+                                               block_m,
+                                               lpt=tr.lpt_tile_order,
+                                               renumber=_renumber)
         start_q = q_tile_idx * block_m
 
         # Under varlen the grid's Q extent is Max_seqlen_q's, so whole blocks

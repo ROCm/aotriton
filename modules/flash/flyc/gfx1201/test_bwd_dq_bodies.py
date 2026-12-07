@@ -10,7 +10,8 @@ varlen with both LSE layouts, and the TH layout on a dense call; VarlenBits bit 
 (`principal_diagonal_choice`) over dense and varlen shapes; and every value of
 the knobs: `kv_prefetch_dist` (0, 1) and `kt_lds_layout` ('scalar', i.e. K^T
 derived from the K tile, and 'transposed') at every head dim, plus fp_mode,
-lpt_tile_order, kv_addr_hoist, sched_strategy, block_n, num_waves and shards.
+lpt_tile_order, kv_addr_hoist, sched_strategy, block_n, num_waves, shards and
+tile_fastest_kv_bytes (the grid order).
 
 Each build comes from the dispatcher (`tuning_dq.plan` / `builder`, plus the
 case's knob overrides). Rows that see no key run twice, with the forward's +inf
@@ -203,7 +204,15 @@ def test_bias_no_db(head_dim):
     check_dq(f"dQ {tag}", dq, r["dq"], r["live"])
 
 
-def _varlen_case(head_dim, seqs, p=0, causal_type=0, window=None, bias=False, dropout=False, lse_layout="ht"):
+def _varlen_case(head_dim,
+                 seqs,
+                 p=0,
+                 causal_type=0,
+                 window=None,
+                 bias=False,
+                 dropout=False,
+                 lse_layout="ht",
+                 overrides=()):
     """A compact batch of `seqs` (H4 Hk2), each sequence against its own fp64
     reference, with each LSE variant of rows that see no key. The bias (and dB) is
     BHSS, (sequences, H, max_sq, max_sk) with rows and columns local to each
@@ -247,7 +256,7 @@ def _varlen_case(head_dim, seqs, p=0, causal_type=0, window=None, bias=False, dr
         kw["bias"] = bias_t
     if dropout:
         kw.update(dropout_kwargs())
-    key = (head_dim, "bf16", causal_type, bias, dropout, h, ())
+    key = (head_dim, "bf16", causal_type, bias, dropout, h, overrides)
     owned = [(z, slice(None), slice(0, sq), slice(0, sk)) for z, (sq, sk) in enumerate(seqs)]
     for lse_name, lse_in in dead_lse_variants(lse, live):
         rows = (lse_in, delta)
@@ -274,6 +283,18 @@ def test_varlen(head_dim, causal_type, feature, lse_layout):
                  bias=feature == "bias",
                  dropout=feature == "dropout",
                  lse_layout=lse_layout)
+
+
+@pytest.mark.parametrize("causal_type", (0, 2))
+@pytest.mark.parametrize("head_dim", (64, 256, 512))
+def test_varlen_renumbered(head_dim, causal_type):
+    """The grid renumbered tile-fastest (`tile_fastest_kv_bytes=0`) on a compact
+    batch: each sequence's blocks are renumbered within its grid slot."""
+    _varlen_case(head_dim,
+                 SEQS,
+                 causal_type=causal_type,
+                 dropout=True,
+                 overrides=(("tile_fastest_kv_bytes", 0),))
 
 
 @pytest.mark.parametrize("dropout", (False, True))
@@ -358,6 +379,14 @@ KNOB_ARMS = (
     # The reduction scratch past K and V (16 waves), and 8 shards aliasing V.
     (384, 2, {"shards": 4, "num_waves": 16}),
     (512, 1, {"shards": 8}),
+    # The grid renumbered tile-fastest (`tile_fastest_kv_bytes`): always (0),
+    # by the run-time test, true here (1 byte), and never (negative).
+    (128, 0, {"tile_fastest_kv_bytes": 0}),
+    (512, 2, {"tile_fastest_kv_bytes": 0}),
+    (16, 2, {"tile_fastest_kv_bytes": 0}),
+    (384, 1, {"tile_fastest_kv_bytes": 1}),
+    (96, 0, {"tile_fastest_kv_bytes": 1}),
+    (256, 2, {"tile_fastest_kv_bytes": -1}),
 )
 
 
