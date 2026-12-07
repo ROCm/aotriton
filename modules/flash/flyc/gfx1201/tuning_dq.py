@@ -189,8 +189,21 @@ def default_tile_fastest_kv_bytes(head_dim: int, causal: bool) -> int:
 # help either (measured at 384, -10%) and at 512 does not fit: the reduction
 # buffer scales with the wave count and stops aliasing V.
 #
-# 8 waves is therefore the answer at both, from opposite directions.
-_NUM_WAVES_BY_HEAD_DIM: dict[int, int] = {16: 16, 192: 16, 224: 16, 256: 16, 384: 8, 512: 8}
+# 8 waves was therefore the answer at both, from opposite directions.
+#
+# Stage 2 moved 256 and 384 to 2 shards (see `_SHARDS_BY_HEAD_DIM`), where the
+# wave count was swept again, renumbered, BLOCK_N 16, TFLOPS non-causal /
+# causal:
+#
+#   head_dim   w4 (m32)    w6 (m48)    w8 (m64)    w10 (m80)   w12 (m96)   w16 (m128)
+#   256       72.5/70.9   64.8/57.9   81.9/80.5   66.2/61.0   70.3/--     69.9/--
+#   384          --          --       58.3/58.5   45.7/44.1   61.5/59.4   49.7/--
+#
+# (384: w12 with `kv_addr_hoist` off, the setting that ships, the others
+# with it on; w12 with the policy's scheduler attribute too is 71.0/70.7.)
+# Not monotone, so a table: the winners keep their registers (256 at w8: 235
+# VGPRs, no spill; 384 at w12: 256 VGPRs, 0-8 bytes of scratch).
+_NUM_WAVES_BY_HEAD_DIM: dict[int, int] = {16: 16, 192: 16, 224: 16, 256: 8, 384: 12, 512: 8}
 _DEFAULT_NUM_WAVES = 8
 
 # Head-dim shards: waves cooperating on one Q row sub-tile, each holding only
@@ -214,7 +227,29 @@ _DEFAULT_NUM_WAVES = 8
 # shards at 8 waves measured 13.8/14.0 TFLOPS at 512 against 24.1/28.5 for 4.
 # Going to 16 waves to recover BLOCK_M does not fit -- the reduction buffer
 # scales with the wave count.
-_SHARDS_BY_HEAD_DIM: dict[int, int] = {384: 4, 512: 4}
+#
+# Stage 2 (renumbered grid) turned two of these around. 256 unsharded sits
+# on the register wall (256 VGPRs, 135-205 spilled, 544-616 bytes of
+# scratch, about 20 scratch accesses per KV tile); 2 shards make it the 128
+# profile (235 VGPRs, no spill). And 384 at 2 shards (a 192-wide slice) beats
+# 4 (96 wide), against the expectation above: 4 shards spend 18 WMMAs per
+# wave per KV tile against about 390 instructions and 8 barriers, so the
+# fixed per-tile cost (the reduction, the softmax, the barriers) dominates.
+# TFLOPS, non-causal / causal:
+#
+#   head_dim   before                       after
+#   256        57.6/64.7 (1 shard, w16)     81.9/80.5 (2 shards, w8, BLOCK_N 16)
+#   384        54.7/54.9 (4 shards, w8)     71.0/70.7 (2 shards, w12, BLOCK_N 16)
+#
+# 192 at 2 shards loses (59.1 at w8, 77.4 at w16, against 90.0 unsharded with
+# the transposed K^T and the prefetch) and 128 too (75.3 against 100.4). 512
+# stays at 4: 2 shards would be the 256-wide slice, the wall again.
+#
+# Numerics: sharding changes the S and dP summation (two partial sums over
+# the head dim, added across waves in the fixed `add_in_order` tree), so 256
+# and 384 round differently from their previous builds; every shard of a row
+# still holds the same bits (`tests/test_head_dim_slices.py`).
+_SHARDS_BY_HEAD_DIM: dict[int, int] = {256: 2, 384: 2, 512: 4}
 _DEFAULT_SHARDS = 1
 
 # KV columns per tile.
@@ -226,12 +261,17 @@ _DEFAULT_SHARDS = 1
 # the padding entirely lands on exactly 65536 with no room for the reduction
 # buffer. BLOCK_N 16 halves it to 33024 and leaves the padding intact.
 #
+# The sharded widths take it too, for their reduction scratch: one f32 slot
+# per S and dP value per wave, `num_waves * 2 * BLOCK_N * 16 * 4` bytes, which
+# at BLOCK_N 32 and 8 waves is another 32 KiB. 256 at 2 shards, 8 waves, would
+# need 33280 + 32768 bytes; 384 at 12 waves already uses 49408 at BLOCK_N 16.
+#
 # Everywhere else 32 stands. BLOCK_N is the width of the S and dP
 # accumulators, which are *dead* register pressure in this kernel -- unlike the
 # forward, where a wider tile amortises the per-tile softmax. Widening it would
 # add 2 * BLOCK_N/16 * 8 VGPRs against a head_dim-proportional budget that is
 # already the binding constraint. Revisit only at head_dim <= 32.
-_BLOCK_N_BY_HEAD_DIM: dict[int, int] = {384: 16, 512: 16}
+_BLOCK_N_BY_HEAD_DIM: dict[int, int] = {256: 16, 384: 16, 512: 16}
 _DEFAULT_BLOCK_N = 32
 
 # How K reaches GEMM3 (`dq += K^T @ dS^T`).
@@ -264,6 +304,31 @@ _DEFAULT_BLOCK_N = 32
 # Kept as a knob rather than deleted: the two arms are bitwise identical, so
 # it is a free A/B for anything that changes the LDS or traffic budget (a KV
 # prefetch, a wider BLOCK_N, a fused dK/dV that has K^T resident anyway).
+#
+# Stage 2: the renumbered grid did change that budget. The second K load
+# now comes mostly from the cache, and the arm pays where the scalar reads
+# are the bulk of the LDS work. TFLOPS, renumbered, non-causal / causal,
+# scalar -> transposed (and both arms with the prefetch):
+#
+#   head_dim   scalar       transposed    prefetch     both
+#   64         99.5/--      97.8/--       97.8/--        --
+#   128       101.0/--      95.4/--       96.0/--        --
+#   160        69.8/73.8    43.5/47.1     47.9/49.4    39.1/37.8
+#   192        75.6/77.4    81.5/83.4     88.0/87.1    90.3/91.6
+#   224        52.2/50.2    36.2/49.2     42.8/41.3    41.3/39.5
+#   256        56.9/63.2    67.0/70.6     53.8/52.6    56.8/56.6  (unsharded)
+#
+# So 192 takes both arms (+19%), and only 192: its neighbours collapse
+# (160 and 224 by a third, the register-allocator cliffs again; hd192 with
+# both is at 256 VGPRs and 20 bytes of scratch). 256 gains from the
+# transposed arm unsharded but not at 2 shards (74.6 against 79.5 scalar),
+# nor at 384 2 shards (54.7 against 57.7) or 512 (58.5 against 58.9 under
+# max-memory-clause, 29.2 against 60.2 under the default scheduler).
+# A third arm was tried and dropped: K^T stored transposed from K's own
+# registers (sixteen 16-bit LDS stores per thread at hd 128, no second
+# load), 83.3 against 101.6 at 128 and 60.8 against 67.8 (transposed) at 256
+# unsharded: the scattered 16-bit stores conflict on the banks.
+_KT_LDS_LAYOUT_BY_HEAD_DIM: dict[int, str] = {192: "transposed"}
 _DEFAULT_KT_LDS_LAYOUT = "scalar"
 
 # Distance-1 K/V prefetch, as the forward's `k_prefetch_dist`/`v_prefetch_dist`.
@@ -279,6 +344,14 @@ _DEFAULT_KT_LDS_LAYOUT = "scalar"
 # The carry is cheap: 1-2 batches each for K and V at every head_dim on the
 # ladder, so 8-16 VGPRs. dQ measures 150/221/231/256 VGPRs at head_dim
 # 64/128/192/256, so it fits everywhere except 256, which already spills 132.
+#
+# Stage 2 measured it at every width under the renumbered grid (table at
+# `_KT_LDS_LAYOUT_BY_HEAD_DIM`, and at the sharded widths: 75.5 against 79.5
+# at 256, 50.7 against 57.7 at 384, 60.1 against 60.2 at 512). With K and V
+# mostly in the cache the exposed latency is short, and the carry's registers
+# cost more than it hides, except at 192, where it takes the whole gain with
+# the transposed K^T.
+_KV_PREFETCH_DIST_BY_HEAD_DIM: dict[int, int] = {192: 1}
 _DEFAULT_KV_PREFETCH_DIST = 0
 
 # LLVM's `amdgpu-sched-strategy` function attribute. Unset ("" -> the default
@@ -303,7 +376,14 @@ _DEFAULT_KV_PREFETCH_DIST = 0
 # give 36.0 / 36.2, i.e. neither adds to the other. That is the signature of
 # both fixing one bottleneck: exposed load latency. The scheduler attribute is
 # preferred because it costs no registers and no loop-carried values.
-_SCHED_STRATEGY_BY_HEAD_DIM: dict[int, str] = {512: "max-memory-clause"}
+#
+# Stage 2, renumbered: with the loads mostly cache hits that bottleneck is
+# gone, and at 512 the default scheduler is now ahead (60.2/59.7 against
+# 59.0/58.7, 5 reps). The attribute moves to 384 at 2 shards, 12 waves,
+# where it is worth +15% with `kv_addr_hoist` off (71.0/70.7 against
+# 61.5/59.4) and is erratic with it on (64.4/55.1): a build at the register
+# wall, where both settings move the allocation.
+_SCHED_STRATEGY_BY_HEAD_DIM: dict[int, str] = {384: "max-memory-clause"}
 
 
 def default_sched_strategy(head_dim: int) -> str:
@@ -349,7 +429,11 @@ def default_block_n(head_dim: int, causal: bool) -> int:
 # warmup reads 37.6/37.5 against 36.3/35.8 to within 0.1 TFLOPS, which is the
 # lore's stated signature of a real effect against drift. 16 to 256 remain
 # unswept and off.
-_KV_ADDR_HOIST_HEAD_DIMS: frozenset[int] = frozenset({384, 512})
+#
+# Stage 2, renumbered: still on at 512 (60.2/59.7 against 57.4/57.0 off, 5
+# reps). Off at 384, whose build changed (2 shards, 12 waves): with the
+# scheduler attribute, 71.0/70.7 off against 64.4/55.1 on.
+_KV_ADDR_HOIST_HEAD_DIMS: frozenset[int] = frozenset({512})
 
 
 def _kv_addr_hoist(head_dim: int, causal: bool) -> bool:
@@ -368,8 +452,6 @@ def _kv_addr_hoist(head_dim: int, causal: bool) -> bool:
 
 
 _KNOBS_FALLBACK = BwdDqKnobs(
-    kt_lds_layout=_DEFAULT_KT_LDS_LAYOUT,
-    kv_prefetch_dist=_DEFAULT_KV_PREFETCH_DIST,
     fp_mode="noninf",
     lpt_tile_order=True,
 )
@@ -397,6 +479,10 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "BwdDqKnobs | None" = None
         s = replace(s, block_n=default_block_n(hd, meta.causal))
     if s.kv_addr_hoist is None:
         s = replace(s, kv_addr_hoist=_kv_addr_hoist(hd, meta.causal))
+    if s.kt_lds_layout is None:
+        s = replace(s, kt_lds_layout=_KT_LDS_LAYOUT_BY_HEAD_DIM.get(hd, _DEFAULT_KT_LDS_LAYOUT))
+    if s.kv_prefetch_dist is None:
+        s = replace(s, kv_prefetch_dist=_KV_PREFETCH_DIST_BY_HEAD_DIM.get(hd, _DEFAULT_KV_PREFETCH_DIST))
     if s.tile_fastest_kv_bytes is None:
         s = replace(s, tile_fastest_kv_bytes=default_tile_fastest_kv_bytes(hd, meta.causal))
     if s.flat_work_group_size is None:

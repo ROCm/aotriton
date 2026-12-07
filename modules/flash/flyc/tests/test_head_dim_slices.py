@@ -21,9 +21,9 @@ l, and dS). An fp64-tolerance test cannot see that; these can:
   disagree the result depends on which store lands last. Several runs must
   give the same dB, bit for bit.
 
-The head dims are the wide ones every ladder has (384, 512) and 128, one
-wave per row slice everywhere, as a control. Knob variants: gfx1201 dQ at
-8 shards.
+The head dims are the wide ones every ladder has (384, 512), 256 (sharded
+in gfx1201's dQ) and 128, one wave per row slice everywhere, as a control.
+Knob variants: gfx1201 dQ at 8 shards.
 
 Builds for the first GPU's arch through the dispatchers; skips on an arch
 without a row, or without `AOTRITON_FLYDSL_KERNEL_ROOT`.
@@ -47,7 +47,7 @@ torch = pytest.importorskip("torch")
 ARCH = jit_arch.require(tuning_fwd)
 
 DTYPES = {"bf16": torch.bfloat16, "f16": torch.float16}
-HEAD_DIMS = (128, 384, 512)
+HEAD_DIMS = (128, 256, 384, 512)
 BATCH = 2
 NUM_HEADS = 4
 SEQLEN_Q = 1000

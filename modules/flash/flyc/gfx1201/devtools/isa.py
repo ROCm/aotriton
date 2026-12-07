@@ -125,7 +125,7 @@ DQ_KNOB_ARMS = tuple((hd, ct, ov) for hd in HEAD_DIMS for ov in (_PF, _KT, {**_P
     (128, 1, {'lpt_tile_order': False}),
     (128, 0, {'kv_addr_hoist': True}),
     (512, 1, {'kv_addr_hoist': False}),
-    (512, 0, {'sched_strategy': ''}),
+    (512, 0, {'sched_strategy': 'max-memory-clause'}),
     (128, 0, {'tile_fastest_kv_bytes': 0}),
     (512, 1, {'tile_fastest_kv_bytes': -1}),
     (64, 0, {'block_n': 16}),

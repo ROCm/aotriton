@@ -318,10 +318,10 @@ def test_principal_diagonal(head_dim, p, window, shape):
         _dense_case(head_dim, shape, causal_type=3, window=window, p=p)
 
 
-# The two arms the policy never picks, alone and together, at every head dim:
-# K/V(j+1) carried in VGPRs (`kv_prefetch_dist=1`) and K^T loaded transposed
-# (`kt_lds_layout='transposed'`); the policy's (0, 'scalar': K^T derived from the
-# K tile) is every other test's.
+# The two schedule arms, alone and together, at every head dim: K/V(j+1)
+# carried in VGPRs (`kv_prefetch_dist=1`) and K^T loaded transposed
+# (`kt_lds_layout='transposed'`). The policy picks both at 192 only; (0,
+# 'scalar': K^T derived from the K tile) is every other width's.
 _PF = (("kv_prefetch_dist", 1),)
 _KT = (("kt_lds_layout", "transposed"),)
 SCHEDULES = {"pf1": _PF, "kt_tr": _KT, "pf1_kt_tr": _PF + _KT}
@@ -365,12 +365,13 @@ KNOB_ARMS = (
     (384, 2, {"lpt_tile_order": False}),
     (128, 0, {"kv_addr_hoist": True}),
     (256, 1, {"kv_addr_hoist": True}),
-    (384, 0, {"kv_addr_hoist": False}),
+    (384, 0, {"kv_addr_hoist": True}),
     (512, 1, {"kv_addr_hoist": False}),
-    (512, 0, {"sched_strategy": ""}),
+    (512, 0, {"sched_strategy": "max-memory-clause"}),
+    (384, 2, {"sched_strategy": ""}),
     (128, 0, {"sched_strategy": "max-memory-clause"}),
     (64, 0, {"block_n": 16}),
-    (256, 1, {"block_n": 16}),
+    (256, 1, {"shards": 1, "num_waves": 16, "block_n": 32}),
     (128, 0, {"num_waves": 4}),
     (192, 1, {"num_waves": 8}),
     (384, 0, {"shards": 2, "num_waves": 8}),

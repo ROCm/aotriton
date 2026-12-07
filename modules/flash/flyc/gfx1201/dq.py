@@ -24,11 +24,11 @@ forward's O layout: no lane exchange anywhere.
                   P, dropout on dP, dS         [dB = dS]
                   dQ += K^T(j).dS(j)
 
-Distance 0 (the policy's): each tile is loaded and stored under one guard. The
-knob arm `kv_prefetch_dist=1` carries K(j+1), V(j+1) in VGPRs across the back
-edge instead, issued right after tile j is stored.
+Distance 0: each tile is loaded and stored under one guard. `kv_prefetch_dist=1`
+carries K(j+1), V(j+1) in VGPRs across the back edge instead, issued right
+after tile j is stored (the policy picks it at head dim 192 only).
 
-One body, not narrow + sharded. Head-dim shards (384 and 512: `shards` waves
+One body, not narrow + sharded. Head-dim shards (256-512: `shards` waves
 share a Q row sub-tile, each owning a slice of the head dim) change two things
 only: a column offset, which one value carries for all three GEMMs and the
 store (the S/dP contraction axis is dQ's output axis), and the S + dP reduction,
@@ -49,9 +49,8 @@ and delta loads, global loads and the schedule.
 The dQ kernel's only body, hence its entry (`build_dq_module_primary`) and
 `knobs.FLYC_SOURCE`. It takes every knob of `BwdDqKnobs`: `num_waves`,
 `shards`, `block_n`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`,
-`lpt_tile_order`, `flat_work_group_size`, `tile_fastest_kv_bytes` (the grid
-order), and the two arms the policy does not pick, `kt_lds_layout='transposed'`
-and `kv_prefetch_dist=1`.
+`lpt_tile_order`, `flat_work_group_size`, `kt_lds_layout`, `kv_prefetch_dist`
+and `tile_fastest_kv_bytes` (the grid order).
 """
 
 import math

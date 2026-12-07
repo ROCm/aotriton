@@ -219,11 +219,14 @@ hand-written kernels did; the switch-over changed no result.
 | dropout's 1/(1-p) | with 1/l at the O store | on dP | on P and dP per element |
 | `fp_mode` (softmax arithmetic) | `noninf` by default; `fast` (adds `ninf`) and `safe` | same | same |
 
-The head-dim shards (forward 384/512, dQ 384/512) sum their partial S (and dP)
+The head-dim shards (forward 384/512, dQ 256-512) sum their partial S (and dP)
 in one pairwise tree over XOR-ordered peers (`utils.reduce_s_across_shards`),
 the same on every shard, so all shards of a row hold bitwise-equal S; the
 hand-written kernels' rotated order left them a last bit apart at 4 shards
-(`../tests/test_head_dim_slices.py`).
+(`../tests/test_head_dim_slices.py`). The adds carry no `reassoc`, the single
+add of 2 shards included for dQ (`in_order_pair`): with it the backend
+rewrote `(own + peer) - delta` as `(own - delta) + peer`, and dQ's two shards
+disagreed on dS.
 
 `noninf` is load-bearing: the kernels write -inf into masked scores and read a
 +inf LSE for rows that see no key, and `ninf` once deleted the forward's KV tail
@@ -235,10 +238,11 @@ dense, Sq == Sk), `unsafe_no_kv_clamp` (precondition `seqlen_k % BLOCK_N ==
 0`; the prefetch past the last tile and loads that overshoot a tile stay in
 bounds without the per-lane clamp); dQ `kv_prefetch_dist=1` (K, V of tile
 j+1 carried in VGPRs) and `kt_lds_layout='transposed'` (K^T loaded transposed
-instead of derived); dK/dV `q_prefetch_dist` and `waves_per_eu` where
-`tuning_dkdv._TEAM_SCHEDULE` leaves them off (the prefetch is the team
-body's only, and moves no result: the same loads, staged one iteration
-later). Forward combinations no body builds were dropped at the
+instead of derived) everywhere but hd 192, which takes both; dK/dV
+`q_prefetch_dist` and `waves_per_eu` where `tuning_dkdv._TEAM_SCHEDULE`
+leaves them off (the prefetch is the team body's only, and moves no result:
+the same loads, staged one iteration later). Forward combinations no body
+builds were dropped at the
 switch-over: `v_prefetch_dist=0`, a `v_lds_layout` that does not match the
 prefetch distance, `row_subtiles=2` outside the main body, and K distance 0
 with shards.
