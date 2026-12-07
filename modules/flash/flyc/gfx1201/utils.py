@@ -915,6 +915,7 @@ def reduce_s_across_shards(
     fastmath,
     barrier_before=False,
     barrier_after=True,
+    in_order_pair=False,
 ):
     """Sum one Q row sub-tile's S accumulators across the QK shards, through LDS.
 
@@ -943,6 +944,16 @@ def reduce_s_across_shards(
     (`FastMath.add_in_order`). At 2 shards the tree is the one add it always
     was, and the peer is spelled `(shard_id + 1) % 2`, as it was.
 
+    **`in_order_pair`: the 2-shard add without `reassoc` too.** One add has no
+    tree to re-associate, but with `reassoc` it can still be re-associated
+    with what *follows* it, and there the operand order matters: each shard
+    adds `own + peer`, so `(own + peer) - x` may become `(own - x) + peer`,
+    which rounds differently on the two shards. dQ hits it (its S and dP sums
+    feed `dP - delta` and the scale): at 2 shards dQ's shards disagreed on dS
+    in the last bit and dB came out non-deterministic
+    (`tests/test_head_dim_slices.py`). dQ passes True; the default keeps the
+    forward's 2-shard build as it is.
+
     Called only when `num_shards > 1`, which on the current ladder is
     BLOCK_DMODEL 384 (forward: 2 shards; dQ: 4) and 512 (4). Every other width
     reduces nothing and never reaches here -- worth knowing when gating a change
@@ -966,8 +977,9 @@ def reduce_s_across_shards(
     base_group = q_tile_in_block * fx.Index(num_shards * f32_per_wave)
 
     # Without `reassoc`, or the compiler may re-associate the tree, and differently
-    # on each shard's operand order. One add (2 shards) has nothing to re-associate.
-    add = fastmath.add if num_shards == 2 else fastmath.add_in_order
+    # on each shard's operand order. One add (2 shards) has no tree, but see
+    # `in_order_pair`.
+    add = fastmath.add if num_shards == 2 and not in_order_pair else fastmath.add_in_order
 
     def peer(k):
         if num_shards == 2:

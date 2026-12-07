@@ -574,7 +574,10 @@ def build_dq_module_primary(meta, knobs):
                                                 num_shards=shards,
                                                 f32_per_wave=red_f32_per_wave,
                                                 warp_size=WAVE,
-                                                fastmath=fastmath)
+                                                fastmath=fastmath,
+                                                # 2 shards: `reassoc` would let a shard
+                                                # fold its own partial into dP - delta
+                                                in_order_pair=True)
 
         if const_expr(shards > 1):
             ctx.reduce_sdp = reduce_sdp
