@@ -19,10 +19,11 @@ DQ_NO_DB = {}
 
 def dq_no_db_args(bias):
     """dQ launch arguments for no dB: a bias build takes a dB, and all-zero
-    strides ask it to store nothing."""
+    strides ask it to store nothing. A view of the bias itself: this runs in
+    every timed launch, so it must allocate and launch nothing."""
     if bias is None:
         return {}
-    return {"dbias": bias.new_zeros(bias.shape[3]).as_strided(bias.shape, (0, 0, 0, 1))}
+    return {"dbias": bias.as_strided(bias.shape, (0, 0, 0, 1))}
 
 
 # Per body, the wave counts and KV tiles to sweep. Fewer waves shrink
