@@ -221,7 +221,8 @@ def make_dq_launch(launch,
                                                         philox_seed,
                                                         philox_offset1,
                                                         philox_offset2,
-                                                        Q.device)
+                                                        Q.device,
+                                                        stream)
         bp, dbp, bs, dbs = fmha.bias_args(bias_type, True, bias, dbias, Q)
         if bias_type:
             _check_bias("bias", bias, Q, batch_size, num_seqlens, mq, mk)
