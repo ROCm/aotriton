@@ -188,17 +188,19 @@ def variants(meta: FmhaInputMetadata):
 
 def _seqlen_rules(meta: FmhaInputMetadata):
     """`_SHORT_SEQ`'s builds for the calls in their boxes; the others keep the policy's."""
-    for body_name, waves, block_n, preds in _SHORT_SEQ.get((meta.block_dmodel, meta.padded_head, meta.causal), ()):
+    for entry in _SHORT_SEQ.get((meta.block_dmodel, meta.padded_head, meta.causal), ()):
+        *head, preds = entry
+        pins = head[0] if len(head) == 1 else dict(zip(('body', 'num_waves', 'block_n'), head))
         when = tuple(getattr(ati, op)(name, value) for name, op, value in preds)
         when = when[0] if len(when) == 1 else when
-        yield ati.derives('body', to=body_name, when=when)
-        yield ati.derives('num_waves', to=waves, when=when)
-        yield ati.derives('block_n', to=block_n, when=when)
+        for knob, value in pins.items():
+            yield ati.derives(knob, to=value, when=when)
 
 
-# Per-sequence-length builds: (body, num_waves, block_n, box) per (tile, padded,
-# causal), the box an AND of `max_seqlen_q`/`max_seqlen_k` bounds. Fewer waves
-# mean fewer query rows per block (`block_m`), which short Q needs.
+# Per-sequence-length builds per (tile, padded, causal): (body, num_waves,
+# block_n, box), or (pins, box) where more knobs move; the box is an AND of
+# `max_seqlen_q`/`max_seqlen_k` bounds. Fewer waves mean fewer query rows per
+# block (`block_m`), which short Q needs.
 #
 # Fitted on the coverage sweep (flyc/devtools/coverage_sweep.py --arch gfx942,
 # 2026-12-03; Sq x Sk over 1..8192, bf16 and fp16, features none/dropout/bias,
@@ -208,9 +210,12 @@ def _seqlen_rules(meta: FmhaInputMetadata):
 # geomean over its cells and no cell is > 3% slower than the policy's build;
 # comments give the geomean, the worst cell and the cells within 3% of the
 # fastest candidate (policy -> rules), at the head dim swept (padded: hd40 on 64,
-# 100 on 128, 240 on 256). Absent scopes have one candidate (160, 192, 224, 512,
-# padded 160 and 224: the wide/xwide bodies build no other wave count there); 384
-# was not in these sweeps and keeps #285's grid-order rule above.
+# 100 on 128, 240 on 256). The wide/xwide rungs build no other wave count:
+# there the grid order and (xwide) waves per EU were swept (2026-12-07; padded
+# at hd136 on 160, 200 on 224). Only causal 160 and 192 cleared the bar; at 224,
+# 512, padded 160 and 224 and non-causal 160 and 192 the policy's build is
+# within 3% of the fastest on 75-99% of cells. 384 was not in these sweeps and
+# keeps #285's grid-order rule above.
 _SHORT_SEQ = {
     # hd32: geomean 1.853x, worst cell 1.024, within 3% of best 15% -> 87% (600 cells)
     (32, False, False): [
@@ -315,6 +320,16 @@ _SHORT_SEQ = {
         ('xwide', 8, 16, (('max_seqlen_q', 'gt', 128), ('max_seqlen_q', 'le', 256), ('max_seqlen_k', 'le', 16))),
         ('xwide', 8, 16, (('max_seqlen_q', 'gt', 256), ('max_seqlen_q', 'le', 1024), ('max_seqlen_k', 'le', 4096))),
         ('xwide', 8, 16, (('max_seqlen_q', 'gt', 1024), ('max_seqlen_k', 'gt', 64))),
+    ],
+    # hd160: geomean 1.044x, worst cell 1.020, within 3% of best 76% -> 99% (1600 cells)
+    (160, False, True): [
+        ({'body': 'wide', 'num_waves': 4, 'block_n': 32, 'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_q', 'le', 4096), ('max_seqlen_k', 'le', 4096))),
+        ({'body': 'wide', 'num_waves': 4, 'block_n': 32, 'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 4096),)),
+    ],
+    # hd192: geomean 1.044x, worst cell 1.026, within 3% of best 76% -> 99% (1600 cells)
+    (192, False, True): [
+        ({'body': 'wide', 'num_waves': 4, 'block_n': 32, 'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_q', 'le', 1000), ('max_seqlen_k', 'le', 1024))),
+        ({'body': 'wide', 'num_waves': 4, 'block_n': 32, 'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 1000),)),
     ],
 }
 

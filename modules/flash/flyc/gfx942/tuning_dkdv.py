@@ -171,16 +171,19 @@ def variants(meta: FmhaInputMetadata):
             yield ati.derives(knob, to=value, when=when)
 
 
-# Per-sequence-length geometries per (tile, padded, causal): knob pins and the box,
-# an AND of `max_seqlen_q`/`max_seqlen_k` bounds, they hold for. Fewer key rows per block (narrow: waves x kv_blocks; wide bodies:
-# kv_subs) for short K, where a 128-key block walks padding.
+# Per-sequence-length geometries per (tile, padded, causal): knob pins and the
+# box, an AND of `max_seqlen_q`/`max_seqlen_k` bounds, they hold for. Fewer key
+# rows per block (narrow: waves x kv_blocks; wide bodies: kv_subs) for short K,
+# where a 128-key block walks padding; at 512 also the grid order.
 #
 # Fitted as the forward's `_SHORT_SEQ` (gfx942/tuning_fwd.py), on the split
 # backward of the coverage sweep (2026-12-03; Sq x Sk 1..8192, bf16 and fp16,
 # features none/dropout/bias, every mask; each variant changes dK/dV only, so
 # the times are the whole split backward and the dK/dV share gains more).
 # Kept where the scope gains >= 3% in geomean and no cell is > 3% slower; padded
-# scopes were swept at hd40 (64), 100 (128), 200 (224) and 240 (256).
+# scopes were swept at hd40 (64), 100 (128), 200 (224) and 240 (256). The wide
+# bodies' rungs (160-512) were re-swept with the grid order too (2026-12-07):
+# 160, 192 and padded 160 keep the policy's build.
 _SHORT_SEQ = {
     # hd32: geomean 1.056x, worst cell 1.000, within 3% of best 16% -> 28% (600 cells)
     (32, False, False): [
@@ -231,15 +234,14 @@ _SHORT_SEQ = {
         ({'num_waves': 4, 'kv_blocks': 1}, (('max_seqlen_q', 'gt', 1000), ('max_seqlen_q', 'le', 4096), ('max_seqlen_k', 'le', 100))),
         ({'num_waves': 2, 'kv_blocks': 2}, (('max_seqlen_q', 'gt', 4096), ('max_seqlen_k', 'le', 64))),
     ],
-    # hd224: geomean 1.055x, worst cell 1.000, within 3% of best 56% -> 86% (600 cells)
+    # hd224: geomean 1.056x, worst cell 1.000, within 3% of best 39% -> 66% (600 cells)
     (224, False, False): [
         ({'kv_subs': 2}, (('max_seqlen_k', 'le', 64),)),
     ],
-    # hd224: geomean 1.038x, worst cell 1.024, within 3% of best 51% -> 80% (1600 cells)
+    # hd224: geomean 1.034x, worst cell 1.009, within 3% of best 20% -> 39% (1600 cells)
     (224, False, True): [
-        ({'kv_subs': 2}, (('max_seqlen_q', 'le', 1),)),
-        ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 1), ('max_seqlen_q', 'le', 4096), ('max_seqlen_k', 'le', 64))),
-        ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 4096), ('max_seqlen_k', 'le', 100))),
+        ({'kv_subs': 2}, (('max_seqlen_q', 'le', 1), ('max_seqlen_k', 'gt', 100))),
+        ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 1), ('max_seqlen_k', 'le', 64))),
     ],
     # hd256: geomean 1.128x, worst cell 1.005, within 3% of best 34% -> 91% (600 cells)
     (256, False, False): [
@@ -275,7 +277,7 @@ _SHORT_SEQ = {
         ({'num_waves': 4, 'kv_blocks': 1}, (('max_seqlen_q', 'gt', 1024), ('max_seqlen_q', 'le', 4096), ('max_seqlen_k', 'le', 256))),
         ({'num_waves': 4, 'kv_blocks': 1}, (('max_seqlen_q', 'gt', 4096), ('max_seqlen_k', 'le', 100))),
     ],
-    # hd200: geomean 1.040x, worst cell 1.000, within 3% of best 62% -> 92% (600 cells)
+    # hd200: geomean 1.040x, worst cell 1.000, within 3% of best 38% -> 62% (600 cells)
     (224, True, False): [
         ({'kv_subs': 2}, (('max_seqlen_k', 'le', 64),)),
     ],
@@ -290,6 +292,12 @@ _SHORT_SEQ = {
         ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 100), ('max_seqlen_q', 'le', 128), ('max_seqlen_k', 'le', 4096))),
         ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 128), ('max_seqlen_q', 'le', 256), ('max_seqlen_k', 'le', 256))),
         ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_k', 'le', 16))),
+    ],
+    # hd512: geomean 1.037x, worst cell 1.027, within 3% of best 36% -> 88% (600 cells)
+    (512, False, False): [
+        ({'kv_subs': 2}, (('max_seqlen_q', 'le', 4096), ('max_seqlen_k', 'le', 16))),
+        ({'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'le', 4096), ('max_seqlen_k', 'gt', 16))),
+        ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 4096), ('max_seqlen_k', 'le', 1024))),
     ],
 }
 

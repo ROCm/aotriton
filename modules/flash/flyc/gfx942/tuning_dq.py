@@ -105,9 +105,11 @@ def variants(meta: FmhaInputMetadata):
             yield ati.derives(knob, to=value, when=when)
 
 
-# Per-sequence-length wave counts per (tile, padded, causal): knob pins and the box,
-# an AND of `max_seqlen_q`/`max_seqlen_k` bounds, they hold for. Fewer waves (block_m 64/128) for short Q, where a 256-row block walks
-# padding. The wide body runs 4 waves only.
+# Per-sequence-length geometries per (tile, padded, causal): knob pins and the
+# box, an AND of `max_seqlen_q`/`max_seqlen_k` bounds, they hold for. Fewer query
+# rows per block for short Q, where a 256-row block walks padding: narrow fewer
+# waves (block_m 64/128); wide, 4 waves only, 16 rows per wave (wave_m), and the
+# grid order at longer Q (swept 2026-12-07; 512 keeps the policy's build).
 #
 # Fitted as the forward's `_SHORT_SEQ` (gfx942/tuning_fwd.py), on the split
 # backward of the coverage sweep (2026-12-03; Sq x Sk 1..8192, bf16 and fp16,
@@ -191,6 +193,82 @@ _SHORT_SEQ = {
         ({'num_waves': 4}, (('max_seqlen_q', 'gt', 1), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'le', 16))),
         ({'num_waves': 2}, (('max_seqlen_q', 'gt', 1), ('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'gt', 16))),
         ({'num_waves': 4}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128))),
+    ],
+    # hd160: geomean 1.052x, worst cell 1.018, within 3% of best 37% -> 92% (600 cells)
+    (160, False, False): [
+        ({'wave_m': 16}, (('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'le', 1024))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 100), ('max_seqlen_k', 'le', 16))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 100), ('max_seqlen_q', 'le', 4096), ('max_seqlen_k', 'le', 16))),
+        ({'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 100), ('max_seqlen_q', 'le', 4096), ('max_seqlen_k', 'gt', 16))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 4096), ('max_seqlen_k', 'le', 16))),
+    ],
+    # hd160: geomean 1.078x, worst cell 1.024, within 3% of best 37% -> 93% (1600 cells)
+    (160, False, True): [
+        ({'wave_m': 16}, (('max_seqlen_q', 'le', 64), ('max_seqlen_k', 'le', 1024))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128), ('max_seqlen_k', 'le', 100))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_k', 'le', 16))),
+        ({'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_k', 'gt', 16))),
+    ],
+    # hd192: geomean 1.043x, worst cell 1.020, within 3% of best 48% -> 97% (600 cells)
+    (192, False, False): [
+        ({'wave_m': 16}, (('max_seqlen_q', 'le', 64),)),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128), ('max_seqlen_k', 'le', 16))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 128), ('max_seqlen_q', 'le', 1024), ('max_seqlen_k', 'le', 16))),
+        ({'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 128), ('max_seqlen_q', 'le', 1024), ('max_seqlen_k', 'gt', 16))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 1024), ('max_seqlen_k', 'le', 16))),
+    ],
+    # hd192: geomean 1.072x, worst cell 1.030, within 3% of best 42% -> 99% (1600 cells)
+    (192, False, True): [
+        ({'wave_m': 16}, (('max_seqlen_q', 'le', 64),)),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128), ('max_seqlen_k', 'le', 100))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 128), ('max_seqlen_q', 'le', 1000), ('max_seqlen_k', 'le', 16))),
+        ({'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 128), ('max_seqlen_q', 'le', 1000), ('max_seqlen_k', 'gt', 16))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 1000), ('max_seqlen_k', 'le', 1))),
+        ({'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 1000), ('max_seqlen_k', 'gt', 1))),
+    ],
+    # hd224: geomean 1.050x, worst cell 1.030, within 3% of best 39% -> 69% (600 cells)
+    (224, False, False): [
+        ({'wave_m': 16}, (('max_seqlen_q', 'le', 64),)),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 256), ('max_seqlen_k', 'le', 16))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_q', 'le', 1000), ('max_seqlen_k', 'le', 100))),
+        ({'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_q', 'le', 1000), ('max_seqlen_k', 'gt', 100))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 1000), ('max_seqlen_k', 'le', 16))),
+    ],
+    # hd224: geomean 1.080x, worst cell 1.030, within 3% of best 20% -> 68% (1600 cells)
+    (224, False, True): [
+        ({'wave_m': 16}, (('max_seqlen_q', 'le', 64),)),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128), ('max_seqlen_k', 'le', 100))),
+        ({'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 128), ('max_seqlen_q', 'le', 1024), ('max_seqlen_k', 'le', 1000))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 1024), ('max_seqlen_k', 'le', 16))),
+        ({'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 1024), ('max_seqlen_k', 'gt', 16))),
+    ],
+    # hd136: geomean 1.038x, worst cell 1.014, within 3% of best 42% -> 76% (600 cells)
+    (160, True, False): [
+        ({'wave_m': 16}, (('max_seqlen_q', 'le', 64),)),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128), ('max_seqlen_k', 'le', 16))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 128), ('max_seqlen_k', 'le', 100))),
+    ],
+    # hd136: geomean 1.060x, worst cell 1.027, within 3% of best 39% -> 88% (1600 cells)
+    (160, True, True): [
+        ({'wave_m': 16}, (('max_seqlen_q', 'le', 64),)),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 128), ('max_seqlen_k', 'le', 256))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 128), ('max_seqlen_q', 'le', 4096), ('max_seqlen_k', 'le', 64))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 4096), ('max_seqlen_k', 'le', 100))),
+        ({'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 4096), ('max_seqlen_k', 'gt', 100))),
+    ],
+    # hd200: geomean 1.065x, worst cell 1.007, within 3% of best 38% -> 77% (600 cells)
+    (224, True, False): [
+        ({'wave_m': 16}, (('max_seqlen_q', 'le', 64),)),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 100), ('max_seqlen_k', 'le', 100))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 100), ('max_seqlen_k', 'le', 128))),
+    ],
+    # hd200: geomean 1.159x, worst cell 1.022, within 3% of best 15% -> 82% (1600 cells)
+    (224, True, True): [
+        ({'wave_m': 16}, (('max_seqlen_q', 'le', 64),)),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 64), ('max_seqlen_q', 'le', 256), ('max_seqlen_k', 'le', 128))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_q', 'le', 1024), ('max_seqlen_k', 'le', 100))),
+        ({'GRID_AXIS_ORDER': 0}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_q', 'le', 1024), ('max_seqlen_k', 'gt', 100))),
+        ({'wave_m': 16}, (('max_seqlen_q', 'gt', 1024), ('max_seqlen_k', 'le', 128))),
     ],
 }
 
