@@ -184,3 +184,33 @@ def live_pairs(sq, sk, mask):
 # GEMMs per live (query, key) pair and head-dim column, two flops each: fwd
 # QK, PV; dQ S, dP, dQ; dK/dV S, dP, dV, dK (`devtools/bench.py`).
 GEMMS = {"fwd": 2, "dq": 3, "dkdv": 4}
+
+
+def live_keys(sq, sk, mask):
+    """KV rows some query row of one sequence attends to under `mask`."""
+    d = sk - sq
+    if mask == "win_br_128_0":
+        return max(0, min(sk - 1, sq - 1 + d) - max(0, d - 128) + 1)
+    return sk
+
+
+def min_bytes(kernel, hd, sq, sk, feature, mask="none"):
+    """DRAM bytes one (batch, head) of a cell must move at least: every input
+    read once, every output written once (2-byte elements, f32 LSE/delta);
+    K and V (and dK, dV) only the rows some query attends to.
+
+    The roofline's memory side: with the FLOP count it gives the intensity a
+    cell cannot beat, whatever the kernel does (`coverage_summary`'s
+    attainable figure).
+    """
+    e = 2 * hd
+    sk = live_keys(sq, sk, mask)
+    if kernel == "fwd":
+        n = (2 * sq + 2 * sk) * e + 4 * sq
+    elif kernel == "dq":
+        n = (3 * sq + 2 * sk) * e + 8 * sq
+    else:
+        n = (2 * sq + 4 * sk) * e + 8 * sq
+    if feature == "bias":
+        n += 2 * sq * sk * (2 if kernel == "dq" else 1)
+    return n

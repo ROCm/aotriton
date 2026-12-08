@@ -14,10 +14,14 @@ Prints, in this order:
    geometric mean of the policy's efficiency against it over the short region
    (`--short`: Sq or Sk at most this), the worst cell, and how often and by how
    much the best correct alternative beats the policy.
-3. Per group (`--groups` filters by substring of the tag), three Sq x Sk
+3. Per group (`--groups` filters by substring of the tag), four Sq x Sk
    matrices: the policy's TFLOPS, its percentage of the best correct
-   candidate at that cell, and its percentage of the long reference. Plus the
-   winning candidate per cell.
+   candidate at that cell, of the long reference, and of the *attainable*
+   figure: min(long reference, minimum DRAM bytes x `--bw_gbs`), the roofline
+   with the long reference as the compute roof. A cell low against the long
+   reference but high against the attainable figure is bound by its own
+   arithmetic intensity (a tiny Sk), not by the kernel. Plus the winning
+   candidate per cell.
 4. Wins per candidate, per kernel.
 
 `--csv f` also writes one row per timed record (compact: the raw records keep
@@ -100,6 +104,7 @@ def main():
     p.add_argument("--noise", type=float, default=0.03, help="speedups within this fraction are ties")
     p.add_argument("--max_cells", type=int, default=16, help="cells listed per failure symptom")
     p.add_argument("--csv", default=None)
+    p.add_argument("--bw_gbs", type=float, default=640.0, help="DRAM bandwidth for the attainable figure")
     args = p.parse_args()
 
     recs = latest(space.load_records(args.out_dir))
@@ -148,6 +153,20 @@ def main():
     overview = []
     wins = collections.defaultdict(collections.Counter)
     detail = {}
+    # The compute roof of a group: its own policy TFLOPS at its largest square
+    # cell, or the unmasked group's (same kernel, head dim, dtype, feature) if
+    # that is higher -- a window's long cell is bound by the window's own
+    # intensity, not by the kernel's compute rate.
+    own_ref = {}
+    for g, rs in by_group.items():
+        sq_cells = [r for r in rs if r["sq"] == r["sk"] and r["candidate"] == "policy"]
+        if sq_cells:
+            own_ref[g] = max(sq_cells, key=lambda r: r["sq"])["tf"]
+
+    def compute_roof(g):
+        unmasked = (g[0], g[1], g[2], "none", g[4])
+        return max(own_ref.get(g, 0.0), own_ref.get(unmasked, 0.0))
+
     for g, rs in sorted(by_group.items()):
         cells = collections.defaultdict(dict)
         for r in rs:
@@ -156,8 +175,8 @@ def main():
         if not squares:
             continue
         ref_cell = squares[-1]
-        ref_tf = cells[ref_cell]["policy"]["tf"]
-        eff_best, eff_long, best_of, pol_tf = {}, {}, {}, {}
+        ref_tf = compute_roof(g)
+        eff_best, eff_long, best_of, pol_tf, eff_att = {}, {}, {}, {}, {}
         for c, cand in cells.items():
             pol = cand.get("policy")
             policy_ok = ok_check.get((g, *c, "policy"), {"OK"}) == {"OK"}
@@ -171,6 +190,9 @@ def main():
                 continue
             pol_tf[c] = pol["tf"]
             eff_long[c] = pol["tf"] / ref_tf
+            # TFLOPS the memory side allows: flops / (bytes / bandwidth).
+            mem_tf = pol["flops"] * args.bw_gbs * 1e-3 / (pol["B"] * pol["H"] * space.min_bytes(g[0], g[1], *c, g[4], g[3]))
+            eff_att[c] = pol["tf"] / min(ref_tf, mem_tf)
             if good:
                 best = min(good, key=lambda r: r["us"])
                 best_of[c] = best["candidate"]
@@ -183,20 +205,23 @@ def main():
                          ref_cell,
                          ref_tf,
                          geomean([eff_long[c] for c in short]),
+                         geomean([eff_att[c] for c in short]),
                          worst,
                          eff_long.get(worst),
                          len(beaten),
                          len(short),
                          geomean([1 / eff_best[c] for c in short if c in eff_best])))
-        detail[g] = (cells, pol_tf, eff_best, eff_long, best_of, ref_cell, ref_tf)
+        detail[g] = (cells, pol_tf, eff_best, eff_long, best_of, ref_cell, ref_tf, eff_att)
 
     print("\n" + "=" * 100 + "\n2. OVERVIEW (policy build; efficiency = policy TF / long reference TF)\n" + "=" * 100)
+    print("   long reference: the policy at the largest square cell, or the unmasked group's if higher")
     print(f"   short region: Sq <= {args.short} or Sk <= {args.short}. 'beaten': cells where the best correct "
           f"alternative is > {args.noise:.0%} faster; 'gain': geomean best/policy over the short region")
-    print(f"   {'group':<36} {'ref cell':>12} {'ref TF':>7} {'short eff':>9} {'worst cell':>12} {'eff':>5} "
-          f"{'beaten':>8} {'gain':>6}")
-    for g, rc, rtf, ge, wc, we, nb, ns, gain in overview:
-        print(f"   {tag(g):<36} {f'{rc[0]}x{rc[1]}':>12} {rtf:>7.1f} {ge:>9.1%} "
+    print("   'short att': the same geomean against the attainable figure (see 3.)")
+    print(f"   {'group':<36} {'ref cell':>12} {'ref TF':>7} {'short eff':>9} {'short att':>9} {'worst cell':>12} "
+          f"{'eff':>5} {'beaten':>8} {'gain':>6}")
+    for g, rc, rtf, ge, ga, wc, we, nb, ns, gain in overview:
+        print(f"   {tag(g):<36} {f'{rc[0]}x{rc[1]}':>12} {rtf:>7.1f} {ge:>9.1%} {ga:>9.1%} "
               f"{(f'{wc[0]}x{wc[1]}' if wc else '-'):>12} {(we or 0):>5.0%} {f'{nb}/{ns}':>8} {gain:>6.3f}")
 
     print("\n" + "=" * 100 + "\n4. WINS per candidate (fastest correct, every cell)\n" + "=" * 100)
@@ -205,7 +230,7 @@ def main():
 
     if not args.no_matrices:
         print("\n" + "=" * 100 + "\n3. MATRICES per group\n" + "=" * 100)
-        for g, (cells, pol_tf, eff_best, eff_long, best_of, ref_cell, ref_tf) in sorted(detail.items()):
+        for g, (cells, pol_tf, eff_best, eff_long, best_of, ref_cell, ref_tf, eff_att) in sorted(detail.items()):
             t = tag(g)
             if args.groups and not any(s in t for s in args.groups):
                 continue
@@ -220,6 +245,8 @@ def main():
             print(matrix(grid, grid, lambda a, b: f"{eff_best[(a, b)]:.0%}" if (a, b) in eff_best else "-"))
             print("  policy % of the long reference")
             print(matrix(grid, grid, lambda a, b: f"{eff_long[(a, b)]:.0%}" if (a, b) in eff_long else "-"))
+            print(f"  policy % of attainable (min(long ref, {args.bw_gbs:.0f} GB/s x intensity))")
+            print(matrix(grid, grid, lambda a, b: f"{eff_att[(a, b)]:.0%}" if (a, b) in eff_att else "-"))
             names = sorted({n for c in cells.values() for n in c})
             ab = {n: "PABCDEFGHIJ"[i] for i, n in enumerate(["policy"] + [n for n in names if n != "policy"])}
             print("  fastest correct candidate (" + ", ".join(f"{v}={k}" for k, v in ab.items()) + ")")
