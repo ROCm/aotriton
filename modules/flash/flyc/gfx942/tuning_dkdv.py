@@ -183,7 +183,8 @@ def variants(meta: FmhaInputMetadata):
 # Kept where the scope gains >= 3% in geomean and no cell is > 3% slower; padded
 # scopes were swept at hd40 (64), 100 (128), 200 (224) and 240 (256). The wide
 # bodies' rungs (160-512) were re-swept with the grid order too (2026-12-07):
-# 160, 192 and padded 160 keep the policy's build.
+# 160, 192 and padded 160 keep the policy's build. 256 was refit after its
+# K/V moved to AGPRs (2026-12-08): causal no longer clears the bar.
 _SHORT_SEQ = {
     # hd32: geomean 1.056x, worst cell 1.000, within 3% of best 16% -> 28% (600 cells)
     (32, False, False): [
@@ -243,17 +244,9 @@ _SHORT_SEQ = {
         ({'kv_subs': 2}, (('max_seqlen_q', 'le', 1), ('max_seqlen_k', 'gt', 100))),
         ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 1), ('max_seqlen_k', 'le', 64))),
     ],
-    # hd256: geomean 1.128x, worst cell 1.005, within 3% of best 34% -> 91% (600 cells)
+    # hd256: geomean 1.058x, worst cell 1.000, within 3% of best 27% -> 43% (600 cells)
     (256, False, False): [
-        ({'kv_subs': 2}, (('max_seqlen_q', 'le', 100),)),
-        ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 100), ('max_seqlen_k', 'le', 64))),
-    ],
-    # hd256: geomean 1.124x, worst cell 1.030, within 3% of best 22% -> 92% (1600 cells)
-    (256, False, True): [
-        ({'kv_subs': 2}, (('max_seqlen_q', 'le', 128),)),
-        ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 128), ('max_seqlen_q', 'le', 256), ('max_seqlen_k', 'le', 4096))),
-        ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_q', 'le', 1024), ('max_seqlen_k', 'le', 1024))),
-        ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 1024), ('max_seqlen_k', 'le', 100))),
+        ({'kv_subs': 2}, (('max_seqlen_k', 'le', 64),)),
     ],
     # hd40: geomean 1.062x, worst cell 1.009, within 3% of best 26% -> 46% (600 cells)
     (64, True, False): [
@@ -281,17 +274,17 @@ _SHORT_SEQ = {
     (224, True, False): [
         ({'kv_subs': 2}, (('max_seqlen_k', 'le', 64),)),
     ],
-    # hd240: geomean 1.178x, worst cell 1.026, within 3% of best 39% -> 96% (600 cells)
+    # hd240: geomean 1.179x, worst cell 1.019, within 3% of best 24% -> 81% (600 cells)
     (256, True, False): [
         ({'kv_subs': 2}, (('max_seqlen_q', 'le', 100),)),
         ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 100), ('max_seqlen_k', 'le', 64))),
     ],
-    # hd240: geomean 1.094x, worst cell 1.026, within 3% of best 29% -> 86% (1600 cells)
+    # hd240: geomean 1.097x, worst cell 1.029, within 3% of best 5% -> 17% (1600 cells)
     (256, True, True): [
         ({'kv_subs': 2}, (('max_seqlen_q', 'le', 100),)),
         ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 100), ('max_seqlen_q', 'le', 128), ('max_seqlen_k', 'le', 4096))),
         ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 128), ('max_seqlen_q', 'le', 256), ('max_seqlen_k', 'le', 256))),
-        ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_k', 'le', 16))),
+        ({'kv_subs': 2}, (('max_seqlen_q', 'gt', 256), ('max_seqlen_k', 'le', 64))),
     ],
     # hd512: geomean 1.037x, worst cell 1.027, within 3% of best 36% -> 88% (600 cells)
     (512, False, False): [

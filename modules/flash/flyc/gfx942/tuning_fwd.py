@@ -212,9 +212,9 @@ def _seqlen_rules(meta: FmhaInputMetadata):
 # fastest candidate (policy -> rules), at the head dim swept (padded: hd40 on 64,
 # 100 on 128, 240 on 256). The wide/xwide rungs build no other wave count:
 # there the grid order and (xwide) waves per EU were swept (2026-12-07; padded
-# at hd136 on 160, 200 on 224). Only causal 160 and 192 cleared the bar; at 224,
-# 512, padded 160 and 224 and non-causal 160 and 192 the policy's build is
-# within 3% of the fastest on 75-99% of cells. 384 was not in these sweeps and
+# at hd136 on 160, 200 on 224, 240 on 256). Only causal 160 and 192 cleared the
+# bar; at 224, 256, 512, padded 160, 224 and 256 and non-causal 160 and 192 the
+# policy's builds are within 3% of the fastest on 75-99% of cells. 384 was not in these sweeps and
 # keeps #285's grid-order rule above.
 _SHORT_SEQ = {
     # hd32: geomean 1.853x, worst cell 1.024, within 3% of best 15% -> 87% (600 cells)
