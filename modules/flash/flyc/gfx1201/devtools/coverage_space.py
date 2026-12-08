@@ -1,0 +1,186 @@
+# Copyright © 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+"""The sweep space of the gfx1201 flyc coverage sweep, and the record format.
+
+Pure Python, no torch and no FlyDSL, so the driver and the summarizer can
+enumerate and read records without paying for either import.
+
+The shape of gfx950's sweep (`gfx950/devtools/coverage_space.py`), with
+gfx1201's kernels: the forward, dQ and dK/dV are three groups, each timed on
+its own (gfx950 times its backward as one split or fused call).
+
+A **group** is everything one worker process serves: `(kernel, head_dim,
+dtype, mask, feature)`. Every candidate build of the group, and every
+`(layout, seqlen_q, seqlen_k)` cell, run in that one process, so compile cost
+amortizes over the shapes and timing can interleave the candidates.
+
+A **record** is one `(group, layout, seqlen_q, seqlen_k, candidate, pass)`.
+`record_key` is its identity; the driver and the workers skip any key already
+present in the output directory, which is what makes a sweep resumable.
+"""
+
+import glob
+import json
+import os
+
+KERNELS = ("fwd", "dq", "dkdv")
+
+# The rungs of gfx1201's ladders. The forward and dQ share one; dK/dV's has
+# two more (320, 448), which the others serve padded to 384 and 512.
+LADDER_FWD_DQ = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 384, 512)
+LADDER_DKDV = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512)
+HEAD_DIMS = LADDER_DKDV
+
+
+def ladder(kernel):
+    return LADDER_DKDV if kernel == "dkdv" else LADDER_FWD_DQ
+
+
+DTYPES = ("bf16", "fp16")
+# The knob/metadata spelling of each dtype.
+DTYPE_STR = {"bf16": "bf16", "fp16": "f16"}
+
+# The grid every group sweeps, Sq x Sk.
+SEQLENS = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
+# Square long cells, timed only (an fp32 reference at these lengths costs more
+# than the timing): continuity with the long-sequence (S >= 8192) tuning.
+LONG_CELLS = ((16384, 16384), (32768, 32768))
+
+# mask -> (causal, window build, runtime window or None, principal diagonal)
+#
+# The causal and window builds are the ones AOT builds: CAUSAL_TYPE 3 (the
+# window build) fed the bottom-right sentinel for causal, a numeric window for
+# the sliding one. gfx1201's kernels only ever see 0 or 3 (`host.fwd_causal_types`).
+#
+#   causal_br      row i keeps j <= i + (sk - sq)
+#   win_br_128_0   flash-attention's local causal window: j in [i+d-128, i+d]
+#
+# with d = sk - sq of the sequence. The sentinel values are resolved by the
+# worker, which imports `fmha_utils`.
+MASKS = ("none", "causal_br", "win_br_128_0")
+MASK_SPEC = {
+    "none": dict(causal=False, window_build=False, window=None, principal_br=False),
+    "causal_br": dict(causal=True, window_build=True, window=("BR", "BR"), principal_br=False),
+    "win_br_128_0": dict(causal=True, window_build=True, window=(128, 0), principal_br=True),
+}
+
+# Dropout is not swept on gfx1201 yet: its cost is per element and does not
+# move with the sequence lengths this sweep is about.
+FEATURES = ("none", "bias")
+
+LAYOUTS_CHECK = ("dense", "varlen")
+LAYOUTS_TIME = ("dense",)
+
+PASSES = ("compile", "check", "time")
+
+STATUSES = ("OK", "WRONG", "FAULT", "BUILD_ERROR", "REFUSED", "NOT_BUILDABLE", "SKIPPED")
+
+# The baseline campaign's plan (stage 2): what `groups(plan="baseline")` yields.
+# Every rung, bf16, the three masks, no feature; plus bias at a few head dims
+# (non-causal: bias and causal are exclusive), plus an fp16 spot check.
+BASELINE_BIAS_HEAD_DIMS = (64, 128, 256)
+BASELINE_FP16_HEAD_DIMS = (64, 128)
+
+
+def combo_valid(mask, feature):
+    """Bias excludes causal and windows by construction (`make_traits`)."""
+    return not (feature == "bias" and mask != "none")
+
+
+def group(kernel, hd, dtype, mask, feature):
+    return dict(kernel=kernel, hd=int(hd), dtype=dtype, mask=mask, feature=feature)
+
+
+def groups(kernels=KERNELS, head_dims=HEAD_DIMS, dtypes=DTYPES, masks=MASKS, features=FEATURES):
+    """Every valid group of the cross product; a head dim off a kernel's ladder is skipped."""
+    out = []
+    for kernel in kernels:
+        for hd in head_dims:
+            if hd not in ladder(kernel):
+                continue
+            for dtype in dtypes:
+                for mask in masks:
+                    for feature in features:
+                        if combo_valid(mask, feature):
+                            out.append(group(kernel, hd, dtype, mask, feature))
+    return out
+
+
+def baseline_groups(kernels=KERNELS, head_dims=HEAD_DIMS):
+    """The stage-2 baseline: bf16 everywhere, bias and fp16 at a few head dims."""
+    out = groups(kernels, head_dims, ("bf16",), MASKS, ("none",))
+    out += groups(kernels, [h for h in head_dims if h in BASELINE_BIAS_HEAD_DIMS], ("bf16",), ("none",), ("bias",))
+    out += groups(kernels, [h for h in head_dims if h in BASELINE_FP16_HEAD_DIMS], ("fp16",), ("none", "causal_br"),
+                  ("none",))
+    return out
+
+
+def group_tag(g):
+    return f"{g['kernel']}-hd{g['hd']}-{g['dtype']}-{g['mask']}-{g['feature']}"
+
+
+def record_key(r):
+    """Identity of a record. `layout/sq/sk` are None for compile records."""
+    return (r["kernel"],
+            r["hd"],
+            r["dtype"],
+            r["mask"],
+            r["feature"],
+            r.get("layout"),
+            r.get("sq"),
+            r.get("sk"),
+            r["candidate"],
+            r["pass"])
+
+
+def load_records(out_dir):
+    """Every record in `out_dir/records*.jsonl`, skipping torn lines."""
+    recs = []
+    for path in sorted(glob.glob(os.path.join(out_dir, "records*.jsonl"))):
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    recs.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+    return recs
+
+
+def done_keys(out_dir):
+    return {record_key(r) for r in load_records(out_dir)}
+
+
+def append_record(path, rec):
+    """One line, one `write`, O_APPEND: safe against concurrent appenders."""
+    line = json.dumps(rec, sort_keys=True, default=str, separators=(",", ":")) + "\n"
+    # Owner-only: the records are this sweep's own scratch data.
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, line.encode())
+    finally:
+        os.close(fd)
+
+
+def live_pairs(sq, sk, mask):
+    """Live (row, col) pairs of one sequence under `mask`; the FLOP count's unit."""
+    d = sk - sq
+    if mask == "none":
+        return sq * sk
+    n = 0
+    for i in range(sq):
+        lo, hi = 0, sk - 1
+        if mask == "causal_br":
+            hi = min(hi, i + d)
+        elif mask == "win_br_128_0":
+            lo, hi = max(lo, i + d - 128), min(hi, i + d)
+        n += max(0, hi - lo + 1)
+    return n
+
+
+# GEMMs per live (query, key) pair and head-dim column, two flops each: fwd
+# QK, PV; dQ S, dP, dQ; dK/dV S, dP, dV, dK (`devtools/bench.py`).
+GEMMS = {"fwd": 2, "dq": 3, "dkdv": 4}
