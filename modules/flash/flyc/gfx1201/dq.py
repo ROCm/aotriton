@@ -27,8 +27,9 @@ forward's O layout: no lane exchange anywhere.
 Distance 0: each tile is loaded and stored under one guard. `kv_prefetch_dist=1`
 carries K(j+1), V(j+1) in VGPRs across the back edge instead, issued right
 after tile j is stored (the policy picks it at head dim 192 only).
-The knob arm `bias_prefetch_dist=1` carries a bias build's B(j+1) the same
-way, issued first thing in tile j (`softmax_dq.bias_prefetch`).
+`bias_prefetch_dist=1` carries a bias build's B(j+1) the same way, issued
+first thing in tile j (`softmax_dq.bias_prefetch`; the policy picks it at
+48-128 and 256-512).
 
 One body, not narrow + sharded. Head-dim shards (256-512: `shards` waves
 share a Q row sub-tile, each owning a slice of the head dim) change two things

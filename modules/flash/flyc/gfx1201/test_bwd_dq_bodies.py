@@ -388,11 +388,12 @@ KNOB_ARMS = (
     (384, 1, {"tile_fastest_kv_bytes": 1}),
     (96, 0, {"tile_fastest_kv_bytes": 1}),
     (256, 2, {"tile_fastest_kv_bytes": -1}),
-    # The bias prefetch (B(j+1) carried; its own knob arm, inert in "plain"),
-    # unsharded, at 16 waves, and sharded (one group per lane).
-    (64, 0, {"bias_prefetch_dist": 1}),
-    (256, 0, {"bias_prefetch_dist": 1}),
-    (384, 0, {"bias_prefetch_dist": 1}),
+    # The bias prefetch (B(j+1) carried; inert in "plain") off where the
+    # policy carries it, unsharded and sharded, and on at 192 (16 waves, the
+    # transposed K^T), where it does not.
+    (64, 0, {"bias_prefetch_dist": 0}),
+    (384, 0, {"bias_prefetch_dist": 0}),
+    (192, 0, {"bias_prefetch_dist": 1}),
     # dB's stores temporal where the policy streams them, and the reverse.
     (64, 0, {"db_nontemporal": False}),
     (256, 0, {"db_nontemporal": True}),

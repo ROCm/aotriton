@@ -297,7 +297,7 @@ pitch, and the C++ API states no pitch (`include/aotriton/flash.h`).
 | Kernel | bias read | dB store |
 |---|---|---|
 | forward (main, narrow, sharded) | one v8 per accumulator group (8 columns of a row), in every KV tile; in a masked one a group starting at or past seqlen_k reads column 0 instead and a column past it adds 0 (`softmax.load_bias`, `add_bias`) | - |
-| dQ | the same (`softmax_dq.load_bias`); the knob arm `bias_prefetch_dist=1` carries B(j+1) (bitwise with distance 0, `softmax_dq.p_carried_bias`) | one v8 per group (non-temporal up to head_dim 128, `db_nontemporal`); in a masked tile a group past seqlen_k is skipped and the one holding seqlen_k is stored element by element up to it (`softmax_dq.store_db`) |
+| dQ | the same (`softmax_dq.load_bias`); `bias_prefetch_dist=1` carries B(j+1) (at 48-128, 256-512; bitwise with distance 0, `softmax_dq.p_carried_bias`) | one v8 per group (non-temporal up to head_dim 128, `db_nontemporal`); in a masked tile a group past seqlen_k is skipped and the one holding seqlen_k is stored element by element up to it (`softmax_dq.store_db`) |
 | dK/dV (narrow, team) | one `global_load_tr_b128` per Q sub-tile: a lane's 8 values are 8 Q rows at its KV column, and 8 lanes hold 8 consecutive columns, so each lane addresses 8 columns of one row and the 8x8 transpose hands every lane its column (`softmax_bwd._bias_tr`) | - |
 
 **A power-of-two row pitch is slow.** When Sk is a large power of two, the rows a

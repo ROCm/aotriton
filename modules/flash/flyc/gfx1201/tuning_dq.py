@@ -359,24 +359,36 @@ _DEFAULT_KV_PREFETCH_DIST = 0
 # than the S and dP GEMMs alone. The bias is a (B, H, Sq, Sk) stream read once,
 # and with dB written once it is most of this kernel's traffic.
 #
-# **0 everywhere: the arm is not bitwise.** The loaded values are the same, but
-# moving the load changes where it sits in the IR, and under the softmax's
-# fast-math flags (`reassoc`, `contract`) that changes how s * scale + bias *
-# log2(e) - lse is associated and fused: 1-ulp differences in a few dB and dQ
-# elements per case (`ab.py`). Issuing B(j) early in its own tile, uncarried,
-# moves it just the same. It is the user's call whether that is acceptable.
+# Bitwise against distance 0 (`ab.py`, every bias case, 0.4.2 and 0.5.4):
+# the arm computes the exponent with explicit `fma`s in distance 0's order
+# (`softmax_dq.p_carried_bias`). Written as one reassociable expression it
+# was not: LLVM's Reassociate ranked the carried bias (a loop-header phi)
+# below s * scale, so -lse2 joined bias * log2(e) instead of s * scale, a
+# different rounding (the README, "Under `reassoc`").
 #
-# What it would buy, interleaved, 2 reps, B1 H32 S8192 bf16 bias, pitch Sk
-# (8192), FlyDSL 0.4.2, TFLOPS 0 -> 1:
+# Interleaved in one process, 5 rounds per run, medians, bf16 bias, pitch Sk,
+# FlyDSL 0.4.2, navi48-3, TFLOPS 0 -> 1 (the first of three runs at S8192 and
+# of two at S16384; the others agree within 0.6 TFLOPS, except 192 with the
+# prefetch, 26.8-29.8, and 384 at S16384, 19.1-20.7 without):
 #
-#   head_dim   16    32    48    64    80    96    128   160   192   256   384   512
-#             6.9   14.7  20.6  26.0  28.9  30.5  42.8  38.9  42.8  36.7  25.1  26.2
-#          -> 5.0   14.0  21.0  27.2  29.7  34.0  44.7  39.3  41.0  33.8  25.6  26.5
+#   head_dim        48    64    80    96    128   160   192   224   256   384   512
+#   B2 H32 S8192   24.7  30.9  30.3  17.6  61.7  39.2  30.5  31.2  52.9  28.6  12.2
+#               -> 25.8  31.8  31.5  35.4  62.4  38.9  26.8  30.8  56.5  32.1  18.6
+#   B1 H16 S16384  21.8  26.9  25.1  15.0  55.3  37.4    -   29.2  40.0  20.7   9.7
+#               -> 23.0  28.5  25.4  28.4  56.2  35.2    -   29.8  44.7  25.9  14.3
+#   B1 H4 S32768     -   24.3    -   19.6  43.6    -     -     -   42.3  21.8   5.1
+#               ->   -   24.4    -   26.4  43.5    -     -     -   44.1  26.3  16.3
 #
-# With the pitch padded by 64 elements (see the README's bias layout): 64 28.4
-# -> 32.1, 128 47.8 -> 52.2, 256 43.0 -> 41.9. It loses where the carry costs
-# occupancy or spills: the 16-wave builds (16, 192-256) and 32.
-_BIAS_PREFETCH_HEAD_DIMS: frozenset[int] = frozenset()
+# FlyDSL 0.5.4 (B2 H32 S8192): 64 30.9 -> 32.5, 96 18.1 -> 35.4, 256 52.9 ->
+# 57.7, 384 26.3 -> 31.8, but 512 21.9 -> 18.8: there distance 0 does not
+# collapse as it does on 0.4.2 (12.2). Revisit 512 when the pin moves.
+#
+# On where it gains at both lengths. 160 and 192 lose (the carry's registers:
+# 192 is the transposed-K^T build at 256 VGPRs), 224 is within noise either
+# way. 16 and 32 lost in the first measurement (16 waves, 32's spills) and stay
+# off. 96 at distance 0 is an outlier of its own (17.6 against 64's 30.9 at
+# S8192); the prefetch build does not have it.
+_BIAS_PREFETCH_HEAD_DIMS: frozenset[int] = frozenset({48, 64, 80, 96, 128, 256, 384, 512})
 
 
 def default_bias_prefetch_dist(head_dim: int, bias: bool) -> int:
