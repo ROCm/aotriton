@@ -549,7 +549,10 @@ def build_fwd_sharded_module_primary(meta, knobs):
                                                                  warp_size=WAVE,
                                                                  fastmath=fastmath,
                                                                  barrier_before=red_aliases_k,
-                                                                 barrier_after=not red_aliases_k)
+                                                                 barrier_after=not red_aliases_k,
+                                                                 # 2 shards: no `reassoc` on the pair,
+                                                                 # or the shards' S may round apart
+                                                                 in_order_pair=True)
 
         # ---- prologue: the first tile's K and V (chunk 0) -> VGPRs, if a tile is walked ----
         _live = fx.Index(fx.Int32(1) if _kv_tiles_i32 > fx.Int32(0) else fx.Int32(0))

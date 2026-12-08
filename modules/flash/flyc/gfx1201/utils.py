@@ -951,8 +951,10 @@ def reduce_s_across_shards(
     which rounds differently on the two shards. dQ hits it (its S and dP sums
     feed `dP - delta` and the scale): at 2 shards dQ's shards disagreed on dS
     in the last bit and dB came out non-deterministic
-    (`tests/test_head_dim_slices.py`). dQ passes True; the default keeps the
-    forward's 2-shard build as it is.
+    (`tests/test_head_dim_slices.py`). dQ and the forward pass True. (In the
+    forward the sum feeds the scale and the bias add, and its 2-shard builds
+    came out bitwise unchanged: the backend only commuted the pair there.
+    True keeps a later schedule from doing more.)
 
     Called only when `num_shards > 1`, which on the current ladder is
     BLOCK_DMODEL 384 (forward: 2 shards; dQ: 4) and 512 (4). Every other width
