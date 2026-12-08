@@ -51,8 +51,10 @@ and delta loads, global loads and the schedule.
 The dQ kernel's only body, hence its entry (`build_dq_module_primary`) and
 `knobs.FLYC_SOURCE`. It takes every knob of `BwdDqKnobs`: `num_waves`,
 `shards`, `block_n`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`,
-`lpt_tile_order`, `flat_work_group_size`, `kt_lds_layout`, `kv_prefetch_dist`
-and `tile_fastest_kv_bytes` (the grid order).
+`lpt_tile_order`, `flat_work_group_size`, `kt_lds_layout`, `kv_prefetch_dist`,
+`tile_fastest_kv_bytes` (the grid order), and a bias build's
+`bias_prefetch_dist` and `db_nontemporal`, and a padded build's
+`zero_dq_slack` (0 in dQ's slack columns under the transposed K^T).
 """
 
 import math
@@ -106,6 +108,7 @@ class DqTraits:
     kv_prefetch_dist: int    # 0, or 1 (knob arm): K/V(j+1) carried across the back edge
     bias_prefetch: bool      # a bias build's B(j+1) carried across the back edge
     db_nontemporal: bool     # dB's v8 stores non-temporal
+    zero_dq_slack: bool      # padded, transposed K^T: its rows past hdim zeroed (dQ's slack 0)
     kv_addr_hoist: bool
     lpt_tile_order: bool
     tile_fastest_kv_bytes: int  # renumber the grid tile-fastest past this much K/V (`utils.kv_over`)
@@ -208,6 +211,10 @@ def dq_traits(meta, knobs):
                   kv_prefetch_dist=knobs.kv_prefetch_dist,
                   bias_prefetch=bool(meta.bias) and knobs.bias_prefetch_dist == 1,
                   db_nontemporal=bool(meta.bias) and bool(knobs.db_nontemporal),
+                  # The derived K^T zeroes K's slack itself (`gemm_load`).
+                  zero_dq_slack=(bool(meta.padded_head)
+                                 and knobs.kt_lds_layout == "transposed"
+                                 and bool(knobs.zero_dq_slack)),
                   kv_addr_hoist=bool(knobs.kv_addr_hoist),
                   lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
                   tile_fastest_kv_bytes=knobs.tile_fastest_kv_bytes,
@@ -620,6 +627,9 @@ def build_dq_module_primary(meta, knobs):
                 gemm_load_stage(dpg, v_load_plan, vo_cols, lds_kv, fetch_v(kv_start))
             if const_expr(tr.kt_transposed):
                 kt_regs = gemm_load(dqg, kt_load_plan, qk_cols, fetch_kt(kv_start))
+                if const_expr(tr.zero_dq_slack):
+                    # K^T's rows past hdim (K's slack, as the caller left it) -> 0.
+                    kt_regs = flex_gemm.gemm_zero_rows(dqg, kt_load_plan, qk_cols, kt_regs)
                 gemm_stage(dqg, kt_load_plan, qk_cols, lds_kv, kt_regs)
             gpu.barrier()
             # S(j) and dP(j) over the wave's slice; then summed across shards.

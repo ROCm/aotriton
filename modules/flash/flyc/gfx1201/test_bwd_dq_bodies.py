@@ -396,6 +396,8 @@ KNOB_ARMS = (
     # dB's stores temporal where the policy streams them, and the reverse.
     (64, 0, {"db_nontemporal": False}),
     (256, 0, {"db_nontemporal": True}),
+    # dQ's slack zeroed under the transposed K^T (the policy leaves it).
+    (192, 0, {"zero_dq_slack": True}),
 )
 
 

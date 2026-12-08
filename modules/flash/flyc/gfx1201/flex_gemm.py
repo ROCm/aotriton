@@ -536,6 +536,22 @@ def gemm_load(t, plan, cols, fetch, col=0):
     return utils.read_batches(ap, fetch, plan[0], plan[1])
 
 
+def gemm_zero_rows(t, plan, cols, vecs):
+    """`TrLoadA`: `gemm_load`'s vectors with those of A^T rows (source columns)
+    at or past `cols`' extent zeroed. A lane's v8 runs along the tile at one
+    A^T row (`_store_coords`), so it is one compare per block and a whole-vector
+    select, its lane mask loop-invariant."""
+    if not cols.active:
+        return vecs
+    d_lane, _ = _store_coords(plan.copy)
+    zeros = Vec.filled(8, 0.0, plan.lanes.elem)
+    out = []
+    for step in range_constexpr(len(vecs)):
+        d0, _ = plan.tiling.origin(step)
+        out.append(fx.as_ir_value(cols.valid(d0 + d_lane).select(Vec(vecs[step]), zeros)))
+    return out
+
+
 def gemm_stage(t, plan, cols, lds, vecs):
     """VGPRs -> LDS, guarded where the tiling overshoots the tile. `TrLoadA`:
     each block's v8 is the lane's A operand, so the store is the A copy run

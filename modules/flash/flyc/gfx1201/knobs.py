@@ -95,6 +95,12 @@ class BwdDqKnobs(FlycQKnobs):
     bias_prefetch_dist: int | None = None
     # A bias build's dB stores non-temporal (streaming). Inert without a bias.
     db_nontemporal: bool | None = None
+    # A padded build writes 0 into dQ's head-dim slack, the columns
+    # [hdim, ceil8(hdim)) of the 8-column store that straddles hdim. Only the
+    # transposed K^T (`kt_lds_layout='transposed'`) needs code for it, a
+    # whole-vector select per loaded block; the derived K^T reads K's slack as
+    # 0 already. Inert unpadded.
+    zero_dq_slack: bool | None = None
 
     flat_work_group_size: int | None = None
     sched_strategy: str | None = None

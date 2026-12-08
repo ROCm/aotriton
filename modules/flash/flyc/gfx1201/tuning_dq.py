@@ -404,6 +404,37 @@ def default_db_nontemporal(head_dim: int) -> bool:
     return head_dim <= _DB_NONTEMPORAL_MAX_HEAD_DIM
 
 
+# Zeros in dQ's head-dim slack. Under the 8xD contract the caller owns
+# ceil8(hdim) columns, so dQ's columns [hdim, ceil8(hdim)) may hold anything;
+# the derived K^T zeroes K's slack on its masked loads and so writes 0 there,
+# the transposed K^T (192: `global_load_tr_b128`, whose lane holds 8 KV rows
+# of one head-dim column, so no per-element column mask) reads the caller's
+# K slack and writes dS.K^T of it. On, a padded transposed build zeroes the
+# K^T rows past hdim as they arrive: a lane's v8 is one row, so one compare
+# and a whole-vector select per block (`flex_gemm.gemm_zero_rows`).
+#
+# Off: it is not free at the one width that uses it. The padded 192 build
+# already spills (126 VGPRs spilled at hd 187 non-causal) and every extra live
+# value moves its allocation. Interleaved, 7 rounds, B2 H32 S8192 bf16, 0.4.2,
+# TFLOPS off -> on (unpadded builds emit no code: ISA identical):
+#
+#   where the 0 is made                 hd 187 non-causal   causal
+#   at the K^T load (this one)           64.6 -> 63.0 (-2.6%)  86.3 -> 86.3
+#   in the epilogue, f32 or bf16 select  64.1 -> 53.8 (-16%)   85.9 -> 80.2 (-7%)
+#   hd 192 unpadded                      89.8 -> 89.6          91.7 -> 91.7
+#
+# The epilogue form runs once per kernel, yet it costs more: it lengthens no
+# loop, but its selects change the whole kernel's register allocation
+# (spilled VGPRs 126 -> 149 with the bf16 select; 134 at the load). A caller
+# that wants zeros pins the knob on.
+_ZERO_DQ_SLACK = False
+
+
+def default_zero_dq_slack(head_dim: int) -> bool:
+    """Whether a padded build writes 0 into dQ's head-dim slack."""
+    return _ZERO_DQ_SLACK
+
+
 # LLVM's `amdgpu-sched-strategy` function attribute. Unset ("" -> the default
 # GCN scheduler) everywhere except head_dim 512.
 #
@@ -539,6 +570,8 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "BwdDqKnobs | None" = None
         s = replace(s, bias_prefetch_dist=default_bias_prefetch_dist(hd, meta.bias))
     if s.db_nontemporal is None:
         s = replace(s, db_nontemporal=default_db_nontemporal(hd))
+    if s.zero_dq_slack is None:
+        s = replace(s, zero_dq_slack=default_zero_dq_slack(hd))
     if s.flat_work_group_size is None:
         s = replace(s, flat_work_group_size=32 * s.num_waves)
     # `block_m`, `num_waves` and `shards` state one fact twice over, so they

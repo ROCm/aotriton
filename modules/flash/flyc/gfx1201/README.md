@@ -238,7 +238,10 @@ dense, Sq == Sk), `unsafe_no_kv_clamp` (precondition `seqlen_k % BLOCK_N ==
 0`; the prefetch past the last tile and loads that overshoot a tile stay in
 bounds without the per-lane clamp); dQ `kv_prefetch_dist=1` (K, V of tile
 j+1 carried in VGPRs) and `kt_lds_layout='transposed'` (K^T loaded transposed
-instead of derived) everywhere but hd 192, which takes both; dK/dV
+instead of derived) everywhere but hd 192, which takes both, and
+`zero_dq_slack` (a padded build's K^T rows past hdim zeroed at the transposed
+load, so dQ's slack columns hold 0 as under the derived K^T; off, -2.6% at hd
+187); dK/dV
 `q_prefetch_dist` and `waves_per_eu` where `tuning_dkdv._TEAM_SCHEDULE`
 leaves them off (the prefetch is the team body's only, and moves no result:
 the same loads, staged one iteration later). Forward combinations no body
