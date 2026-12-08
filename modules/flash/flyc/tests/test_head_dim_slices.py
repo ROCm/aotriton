@@ -88,7 +88,13 @@ def _build_fwd(head_dim, dtype_str):
                              head_dim=head_dim,
                              dtype_str=dtype_str,
                              causal_type=0)
-    return jit_arch.build(tuning_fwd, ARCH, meta)[0]
+    # The forward's per-call rules read the lengths (gfx950 has several
+    # builds per functional); this file's are fixed.
+    return jit_arch.build(tuning_fwd,
+                          ARCH,
+                          meta,
+                          max_seqlen_q=SEQLEN_Q,
+                          max_seqlen_k=SEQLEN_K)[0]
 
 
 @functools.cache

@@ -112,7 +112,9 @@ def _child_case(case):
                              dtype_str="bf16",
                              causal_type=0,
                              bias=True)
-    fn, _ = jit_arch.build(dispatcher, ARCH, meta)
+    # The forward's per-call rules read the lengths; the backward's take none.
+    runtime = dict(max_seqlen_q=SQ, max_seqlen_k=SK) if kernel == "fwd" else {}
+    fn, _ = jit_arch.build(dispatcher, ARCH, meta, **runtime)
     gen = torch.Generator(device="cuda").manual_seed(head_dim)
 
     def randn(*shape):

@@ -113,7 +113,12 @@ def _child_fwd(case):
                              head_dim=head_dim,
                              dtype_str=dtype_str,
                              causal_type=2 if causal else 0)
-    fn, knobs = jit_arch.build(tuning_fwd, ARCH, meta, FWD_VARIANTS[case["variant"]])
+    fn, knobs = jit_arch.build(tuning_fwd,
+                               ARCH,
+                               meta,
+                               FWD_VARIANTS[case["variant"]],
+                               max_seqlen_q=SEQLEN_Q,
+                               max_seqlen_k=sk)
     _require_precondition(case, knobs, sk)
     dtype = DTYPES[dtype_str]
     k, v, _hold = _guarded_kv(sk, head_dim, dtype, head_dim + sk)

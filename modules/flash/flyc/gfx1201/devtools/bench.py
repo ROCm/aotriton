@@ -67,7 +67,9 @@ def main():
                              dtype_str=a.dtype,
                              causal_type=2 if a.causal else 0,
                              bias=a.bias)
-    meta, knobs = dispatcher.plan(arch, meta)
+    # The forward's per-call rules read the lengths; the backward's take none.
+    runtime = dict(max_seqlen_q=a.seqlen, max_seqlen_k=sk) if a.kernel == 'fwd' else {}
+    meta, knobs = dispatcher.plan(arch, meta, **runtime)
     if a.builder:
         module, func = a.builder.split(':')
         fn = getattr(importlib.import_module(module), func)(meta, knobs)

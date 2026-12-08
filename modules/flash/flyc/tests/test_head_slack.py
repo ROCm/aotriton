@@ -75,13 +75,18 @@ def _nan_slack(shape, dtype, gen):
 
 @functools.cache
 def _build(dispatcher, head_dim, dtype_str, variant=None):
-    """`variant` names a `DQ_VARIANTS` entry (a dict is not a cache key)."""
+    """`variant` names a `DQ_VARIANTS` entry (a dict is not a cache key).
+
+    The forward is planned for this file's fixed lengths: its per-call rules
+    read them (gfx950 has several builds per functional).
+    """
     meta = FmhaInputMetadata(num_heads=NUM_HEADS,
                              block_dmodel=None,
                              head_dim=head_dim,
                              dtype_str=dtype_str,
                              causal_type=0)
-    fn, _ = jit_arch.build(dispatcher, ARCH, meta, DQ_VARIANTS[variant] if variant else None)
+    runtime = dict(max_seqlen_q=SEQLEN_Q, max_seqlen_k=SEQLEN_K) if dispatcher is tuning_fwd else {}
+    fn, _ = jit_arch.build(dispatcher, ARCH, meta, DQ_VARIANTS[variant] if variant else None, **runtime)
     return fn
 
 
