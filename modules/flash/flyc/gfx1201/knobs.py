@@ -4,8 +4,8 @@
 """Knob classes of the gfx1201 attention kernels (forward, dQ, dK/dV).
 
 Plain data and flydsl-free: the code generator imports them to record the
-resolved knobs. The policy that fills them is in the `fmha_tuning_*_gfx1201`
-modules.
+resolved knobs. The policy that fills them is in `tuning_fwd.py`,
+`tuning_dq.py` and `tuning_dkdv.py`, which also pick the body that builds them.
 """
 
 from dataclasses import dataclass
@@ -32,6 +32,15 @@ class FmhaKnobs(FlycQKnobs):
     d_offset: int | None = None
 
     block_n: int | None = None
+    # K's prefetch distance selects the body (`tuning_fwd.body`): 0 is the
+    # narrow body, 1 the main or sharded one. V is always prefetched one tile
+    # ahead, and staged row-major at K distance 0, transposed at 1: those are
+    # the only values of `v_prefetch_dist` (1) and `v_lds_layout` any body
+    # builds. `v_prefetch_dist=0` and a layout that does not match the
+    # distance were never shipped, and were dropped at the switch-over to the
+    # flex_gemm bodies; so were `row_subtiles=2` outside the main body (head
+    # dims 48-256, unsharded) and distance 0 together with `shards` > 1. The
+    # bodies assert against all four.
     k_prefetch_dist: int | None = None
     v_prefetch_dist: int | None = None
     v_lds_layout: str | None = None
@@ -55,13 +64,10 @@ class FmhaKnobs(FlycQKnobs):
 
     lpt_tile_order: bool | None = None
     unsafe_no_kv_clamp: bool | None = None
-    path_tag: str | None = None
 
-
-
-# Defaults for the knobs the policy has no opinion about -- they are the same
-# for every shape, so they are literals here rather than functions.
-
+    # Every body of the kernel (`fwd.py`, `fwd_narrow.py`, `fwd_sharded.py`)
+    # has this name and parameter list; AOT reads the launch arguments from
+    # FLYC_SOURCE alone.
     FLYC_SOURCE = "gfx1201/fwd.py"
     FLYC_KERNEL_NAME = "flash_attn_func_aiw_kernel"
     FLYC_GRID_AXIS_ORDER = GRID_AXIS_HEAD_FASTEST
@@ -107,16 +113,15 @@ class BwdDkDvKnobs(FlycKVKnobs):
     lpt_tile_order: bool | None = None
     split_head_dim: bool | None = None
 
-    # Read only by `fmha_bwd_dkdv512_gfx1201_kernel`, the wide-head_dim variant.
-    # They live here rather than in a parallel dataclass so that `plan()` and
-    # `resolve_knobs` serve both kernels; the primary kernel ignores them, and
-    # their defaults are what it would have done anyway.
+    # `split_head_dim` selects the body (`tuning_dkdv.body`): the team body
+    # under it, the narrow one otherwise.
     #
-    #   contraction_shards  ways the S / dP contraction is split across a team.
-    #                       1 is the primary kernel's role-only pair.
+    #   contraction_shards  ways the S / dP contraction is split across a team
+    #                       (team body only; the narrow body asserts 1). 1 is
+    #                       the role-only pair ("split"), more is "wide".
     #   transposed_source   "tile" stages Q^T/dO^T in LDS; "derived" reads the
     #                       same operands strided out of the row-major tiles and
-    #                       does not allocate them.
+    #                       does not allocate them. Both bodies build both.
     contraction_shards: int | None = None
     transposed_source: str | None = None
 
@@ -129,6 +134,8 @@ class BwdDkDvKnobs(FlycKVKnobs):
     # `kv_off` in `utils.make_addr_pair`.
     addr_hoist: bool | None = None
 
+    # Both bodies of the kernel (`dkdv.py`, `dkdv_team.py`) have this name and
+    # parameter list; AOT reads the launch arguments from FLYC_SOURCE alone.
     FLYC_SOURCE = "gfx1201/dkdv.py"
     FLYC_KERNEL_NAME = "bwd_dkdv_kernel"
     FLYC_GRID_AXIS_ORDER = GRID_AXIS_TILE_FASTEST

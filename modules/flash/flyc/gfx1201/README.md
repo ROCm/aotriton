@@ -1,0 +1,306 @@
+# gfx1201 flyc attention: the flex_gemm model on FlyDSL's layout API
+
+How the gfx1201 forward, dQ and dK/dV kernels are built. The model, its
+conventions and the process are gfx942's (`../gfx942/README.md`; read it
+first): one GEMM template with hooks, GEMM phases rather than a GEMM loop, a
+short schedule per body, traits plus a `Ctx`. This file records how gfx1201
+applies it and what is different here.
+
+Two rewrites got the kernels here, each switched over only after every body
+was bitwise identical to what it replaced. The first replaced three
+hand-written kernels with six `flex_gemm` bodies (same ISA, same TFLOPS). The
+second (phase 4) moved those bodies' WMMA lane maps from lane arithmetic onto
+FlyDSL's layout API: the same schedules and hooks, bit for bit the same
+results through the dispatchers, per-build TFLOPS within about +-2.5% except
+where noted below (`The layout API`).
+
+| Module | Holds |
+|---|---|
+| `flex_gemm.py` | the GEMM template on the layout API: A sources, `GemmTraits`, `trait_ab`/`trait_tb`, the lane (`Lane`: the gfx120x WMMA atom, one per wave) and its coordinates (`acc_coords`, `b_coords`), the `gemm_*` phases, `store_acc`, `store_kv_grads`, `Ctx`, the tile runners (`run_tiles`, `run_q_blocks`), `cache_tag` |
+| `softmax.py` | forward hooks: `scores` (scale, bias, `mask`), `head`, `tail`, `rescale`, `dropout`, `packs`, the `reduce` slot, `epilogue`; a score's column is `ctx.s_cols` |
+| `softmax_dq.py` | dQ hooks: the `reduce` slot, `scores`, `p_from_lse`, `dropout` on dP, `ds`, `store_db`, `packs` |
+| `softmax_bwd.py` | dK/dV hooks in the transposed layout: `stage_rows` (LSE, Delta into LDS), `p_ds`, `packs` |
+| `tensor_io.py` | flat-pointer loads and stores; the LSE store |
+| `utils.py` | device helpers: LDS staging, apertures and the clamped address pair, transposed loads, bf16 packing, the shard reduction |
+| `host.py` | the `_launch` callables, one per kernel, shared by its bodies |
+| `fwd*.py`, `dq.py`, `dkdv*.py` | the bodies: traits, kernel signature, prelude, tile loop, epilogue |
+| `knobs.py`, `tuning_*.py` | knob classes; policy, body selection and the dispatcher entries (flydsl-free) |
+
+## Bodies per kernel
+
+A kernel's bodies share its `@flyc.kernel` name and parameter list, and `host.py`'s
+call interface. Its entry file (`FLYC_SOURCE` in `knobs.py`) holds the first body
+and the builder that picks one; AOT reads the launch arguments from that file
+alone, so a body with a different signature would break the library build.
+
+| Kernel | Entry | Bodies | Selected by |
+|---|---|---|---|
+| forward `flash_attn_func_aiw_kernel` | `fwd.py` `build_fwd_module_primary` | `fwd.py` main (hd 48-256), `fwd_narrow.py` (16, 32), `fwd_sharded.py` (384, 512) | `tuning_fwd.body`: K prefetch distance 0 is narrow; more than one shard or V/O chunk is sharded; else main |
+| dQ `bwd_dq_kernel` | `dq.py` `build_dq_module_primary` | `dq.py` (all, 16-512) | one body |
+| dK/dV `bwd_dkdv_kernel` | `dkdv.py` `build_dkdv_module_primary` | `dkdv.py` narrow (16-160, or hd != hd_v), `dkdv_team.py` (192-512) | `tuning_dkdv.body`: the team under `split_head_dim` |
+
+The selection reads resolved knobs, not the head dim, so a pinned knob moves a
+build to the body that builds it (`k_prefetch_dist=0` at hd 128 is the narrow
+body). Each body asserts against the knobs it does not build.
+
+- **Forward main**: Q resident; K row-major, V^T by transposed loads; tile j+1's
+  K and V global loads issued after the barrier that publishes tile j's, riding
+  the back edge in VGPRs (a binding prefetch: gfx1201 has no global->LDS copy).
+  `row_subtiles=2` (hd 80) feeds one A read to two WMMAs.
+- **Forward narrow**: K at distance 0 (loaded and stored under one guard), V
+  row-major and read through `DerivedA`; wide KV tiles (BLOCK_N 64/128)
+  non-causal to spread the per-tile softmax cost.
+- **Forward sharded**: `shards` waves share a Q tile, each contracting its
+  slice of the head dim; S is summed through LDS in the `reduce` slot. V^T is
+  staged in column chunks where it would not fit LDS beside K (hd 512).
+- **dQ**: S^T, dP^T over the head dim, dQ^T over the tile; distance 0. Head-dim
+  shards (384, 512) only add a column offset and the S + dP reduction in the
+  `reduce` slot, so one body serves all head dims (gfx942 split its dQ because
+  the wide schedule differs; here it does not).
+- **dK/dV narrow**: one wave per 16 KV rows, K and V resident, Q/dO blocks
+  streamed through LDS; Q^T and dO^T loaded transposed (`transposed_source`
+  'tile') or derived from the row-major tiles ('derived').
+- **dK/dV team**: 2C waves share 16 KV rows; wave r holds K (computes S) or V
+  (dP) over contraction shard c, exchanges partials through private LDS slots
+  (C = 1 "split": the partner's slot; C > 1 "wide": every slot, reduced), then
+  accumulates its own slice of dK^T/dV^T. Split and wide differ only in the
+  exchange read and the first k-step, so they are one body.
+
+## The model on gfx1201
+
+**WMMA, wave32.** Every GEMM is 16x16x16, v8 operands, v8f32 accumulators. An
+operand lane holds A[m = lane % 16][k = 8 * (lane // 16) + j]; accumulator
+element i is D[m = 8 * (lane // 16) + i][n = lane % 16]. The bodies compute the
+transposes (S^T = K.Q^T, O^T += V^T.P^T, and so on) so that an accumulator is
+bit for bit the next GEMM's B operand: no lane exchange between GEMMs.
+gfx942's presets carry over: `trait_ab` (forward QK; dQ S, dP; dK/dV S, dP)
+and `trait_tb` (forward PV; dQ dQ; dK/dV dV, dK). The code no longer spells
+this map: it comes from the WMMA atom (next section).
+
+**Three A sources** (`flex_gemm`):
+
+- `RowA`: row-major in LDS, padded by 4, staged global -> VGPRs -> LDS by the
+  whole block. `gemm_load` and `gemm_stage` are separate phases so a schedule
+  can carry a loaded tile across the back edge; `gemm_load_stage` does both
+  under one guard (distance 0).
+- `TrLoadA`: A^T in LDS filled by `global_load_tr_b128`, whose 8x8 transposes
+  give each wave-load a 16x16 block in operand order. The blocks are spread over
+  the waves; the tail is guarded at the store.
+- `DerivedA`: A^T read out of a `RowA` tile, 8 strided `ds_read_u16` per
+  operand, no LDS of its own (gfx1201 has no `ds_load_tr16`).
+
+**Flat pointers, clamped.** No buffer resources: every global address is a
+64-bit uniform base plus a divergent offset (`utils.split_ptr`, so the base
+stays in SGPRs), and KV rows are clamped in bounds (`utils.make_addr_pair`)
+rather than predicated. `unsafe_no_kv_clamp` drops the clamp.
+
+**The tile runner** (`flex_gemm.run_tiles`). Without a band: full tiles, then
+the masked tail. With a band: full tiles first, then one masked loop over the
+left run and the right run through a piecewise index: two emitted bodies, not
+three (a third spills the wide builds). The order is load-bearing: full first
+makes an unbounded-left window bit-identical to plain causal, which is what
+lets causal types 1/2 be served as windows. Each iteration is handed its
+successor through the same piecewise map, so a prefetch fetches the tile the
+next iteration walks. dK/dV walks Q blocks instead (`run_q_blocks`).
+
+**Hook slots.** Besides gfx942's hooks, a slot between a GEMM and the softmax
+takes a cross-wave LDS reduction: `softmax.reduce` (forward shards: S),
+`softmax_dq.reduce` (dQ shards: S + dP). Identity unless the body sets
+`ctx.reduce_s` / `ctx.reduce_sdp`. The dK/dV team exchange stays in its body,
+since it depends on the team's lane layout.
+
+## The layout API
+
+Every body takes its WMMA lane map from FlyDSL's gfx120x WMMA atom
+(`fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 16, elem, fx.Float32))`, one atom per
+wave: `flex_gemm.Lane`):
+
+- **GEMMs**: `fx.gemm` on one atom's fragments.
+- **A operand reads**: a tiled copy matched to A (`make_tiled_copy_A`) on a
+  view of A's padded LDS tile, through an 8-byte copy atom (`DerivedA`: the
+  same copy on the tile's transposed view, a 16-bit atom: 8 strided
+  `ds_load_u16` per operand). The view is the wave's slice of the tile, its
+  origin the slice's first element.
+- **Lane coordinates**: `partition_C` / `partition_B` of coordinate views
+  (`make_view(0, layout)`) give each accumulator value's row and column
+  (`acc_coords`) and the resident B operand's (`b_coords`). The mask, bias,
+  dropout, O/dQ/dK/dV stores, LSE and the dK/dV rows of P and dS read them
+  (`ctx.s_cols`, `ctx.q_rows`, `ctx.l_rows`).
+- **`TrLoadA`'s LDS store**: the hardware transpose of `global_load_tr_b128`
+  leaves each lane holding its A operand, so the store is the A copy run
+  backwards into the 16x16 block's view. Its load addresses (which row and
+  8-column half each lane supplies) are layouts too (`TR_LOAD_KV`, `TR_LOAD_D`).
+
+What stays hand-written, and why:
+
+| Piece | Why |
+|---|---|
+| global loads (`utils.make_addr_pair`, `Aperture`) | flat pointers with a uniform 64-bit base, KV rows clamped in bounds, columns past the head dim zeroed per element: no copy atom clamps an address or zeroes part of a vector |
+| `global_load_tr_b128` | FlyDSL has no gfx120x copy atom for it |
+| `RowA` staging (`gemm_load`, `gemm_stage`, `gemm_load_stage`) | its block geometry (ceil batches, threads past the last full row, the row guard; `utils.load_geom`) has no tiled-copy form |
+| the schedule (`Ctx`, `run_tiles`, `run_q_blocks`, the binding prefetch) | phases take and return SSA values; a fragment lives inside one phase |
+| the shard reductions (`utils.reduce_s_across_shards`; the dK/dV team exchange) | each lane moves its own values through a private LDS slot and back (value e of lane l at e * WAVE + l): no lane map enters them, and a layout would only restate `lane * 8 + i`. The fixed summation order keeps dB and the shards' S bitwise deterministic |
+| LSE and Delta loads and dK/dV's LDS staging of them | one f32 per thread, not a WMMA map |
+| the sharded forward's V^T LDS store (`gemm_load_plan(..., store_by_copy=False)`) | a v8 store at the A copy's destination coordinates instead of the copy: the copy's per-block views cost 54 more spilled VGPRs at hd 512 (38 -> 92, -20%) |
+
+**Performance against the `flex_gemm` lane-arithmetic bodies** (B2 H32 S8192
+bf16, interleaved medians): within about +-2.5% per build (mean about 0),
+except:
+
+- the wide dK/dV team (hd 320-512) is 55-86% faster (hd 384: 26.8 -> 41.6
+  TFLOPS; hd 512: 31.9 -> 59.4). The old team's 8-byte reads of
+  8-byte-aligned padded rows were fused by LLVM into misaligned
+  `ds_load_b128`; the layout copies keep `ds_load_2addr_b64`, and the spills
+  at hd 512 drop.
+  On a navi48-2 device whose warm runs of the old wide team miscomputed
+  (83/1500 launches), the layout build gave 0/1500 in the same session.
+- forward hd 512 causal is 6% slower (22.7 -> 21.3 TFLOPS): both builds sit
+  at 256 VGPRs with about 45 spills, so it is register-allocation luck. Reading
+  K with hand-written addresses and `fx.gemm` would give +12%; the plain
+  layout form was kept because it reads better (left to tuning).
+- dQ hd 512 causal is about 12% faster (37.6 -> 42.3 TFLOPS).
+
+### Pitfalls of the layout API
+
+- **`retile` before `fx.copy`.** A copy whose source and destination value
+  modes differ silently emits a v8 LDS store with no alignment attribute: a
+  16-byte store on an 8-byte-aligned padded row. FlyDSL does not check it.
+  `retile` the register fragment into the copy's layout (it needs a rank of 3
+  or more: `flex_gemm._store_block` passes `(8, 1, 1)`).
+- **Coordinates are 64-bit.** Coordinate-view arithmetic is `index`; cast back
+  to `Int32` where a mask compares, or the compare is 64-bit.
+- **View origins are tile origins.** Give a coordinate view the tile's origin
+  as its start. An origin folded in afterwards lets LLVM hoist per-sub-tile
+  values out of the loop (+17 VGPRs at hd 128 causal). Run-time operands (a
+  team role's A tile, a shard's first column) are view origins too, so the
+  layouts and traits stay static and the GEMM branch-free.
+- **Views are the wave's slice.** A's view spans what the wave reads, not the
+  whole tile: a head-dim shard's fragment of the whole tile is a 512-value
+  vector at hd 512, of which it reads 128.
+- **`store_by_copy` costs registers.** The A copy run backwards (one block
+  view per step) is the default for `TrLoadA`; where registers are tight, the
+  v8 store at the copy's coordinates is cheaper (see the table above).
+- **Guarded stores call jitted free functions.** Under a run-time `if`, a
+  method call on a local makes it branch state and the trace fails;
+  `store_acc`, `store_kv_grads` and `softmax_dq.store_db` put the guarded part
+  in a `@flyc.jit` free function.
+- `fx.copy`'s LDS accesses cannot carry alias-scope metadata. gfx1201 uses
+  none; do not introduce a dependency on it.
+- FlyDSL 0.5.4 names its dumps `17_final_isa.s` / `16_llvm_ir.ll` (0.4.2:
+  22/21); `devtools/isa.py` finds them by suffix.
+
+## Numerics
+
+Where the bodies compute the same thing differently, it is what the
+hand-written kernels did; the switch-over changed no result.
+
+| What | Forward | dQ | dK/dV |
+|---|---|---|---|
+| mask point | score -> -inf before exp2 | score -> -inf | P -> 0 after exp2 |
+| bf16 packing of the B operand | P rounds to nearest, ties away (`bf16_round_nonan_pack_v8`) | dS truncates (`bf16_trunc_pack_v8`) | P rounds, dS truncates |
+| dropout's 1/(1-p) | with 1/l at the O store | on dP | on P and dP per element |
+| `fp_mode` (softmax arithmetic) | `noninf` by default; `fast` (adds `ninf`) and `safe` | same | same |
+
+The head-dim shards (forward 384/512, dQ 384/512) sum their partial S (and dP)
+in one pairwise tree over XOR-ordered peers (`utils.reduce_s_across_shards`),
+the same on every shard, so all shards of a row hold bitwise-equal S; the
+hand-written kernels' rotated order left them a last bit apart at 4 shards
+(`../tests/test_head_dim_slices.py`).
+
+`noninf` is load-bearing: the kernels write -inf into masked scores and read a
++inf LSE for rows that see no key, and `ninf` once deleted the forward's KV tail
+mask. f16 converts with a plain `cvt` everywhere.
+
+Knobs kept though the policy does not pick them, all held to the fp64 tests:
+forward `d_offset` (a V/O column window), `strides_constexpr` (folded strides;
+dense, Sq == Sk), `unsafe_no_kv_clamp` (precondition `seqlen_k % BLOCK_N ==
+0`; the prefetch past the last tile and loads that overshoot a tile stay in
+bounds without the per-lane clamp); dQ `kv_prefetch_dist=1` (K, V of tile
+j+1 carried in VGPRs) and `kt_lds_layout='transposed'` (K^T loaded transposed
+instead of derived). Forward combinations no body builds were dropped at the
+switch-over: `v_prefetch_dist=0`, a `v_lds_layout` that does not match the
+prefetch distance, `row_subtiles=2` outside the main body, and K distance 0
+with shards.
+
+A bias, under varlen too, follows the BHSS contract (`include/aotriton/flash.h`,
+at `attn_fwd_params::B`; Triton's and gfx950's kernels): bias and dB are
+`(Z, Hq, Max_seqlen_q, Max_seqlen_k)`, Z the grid's sequence count (the batch
+of a dense call), and sequence z reads `B[z, h, i, j]` with `i` and `j` local to
+it. The forward, dQ (bias and dB) and dK/dV base the bias at slot z, the grid's
+sequence index rather than either side's batch decode, and add no Q or K token
+offset. A broadcast (1HSS, B1SS, 11SS) is a zero stride on axis 0 or 1, which
+the kernels honour as is. The JIT launch glue checks the shape, dtype and
+contiguous last axis, and refuses a dB whose zero stride on axis 0 or 1 is
+shared by more than one sequence or head (`fmha_utils.check_score_tensor`,
+shared with gfx950); a dB with all three leading strides zero is the null dB
+and is never stored. `../tests/test_varlen_bias.py` holds the contract.
+
+**The bias's memory layout.** Like Q, K and V, a bias or dB needs only its
+logical shape (above) and a contiguous last axis; the batch and head strides
+are free, 0 included. Unlike Q/K/V's head-dim pitch (`fmha_utils.strides_of`,
+the "8xD protocol": at least `ceil8(D)`, because every access on that axis is
+8 columns wide and the chunk holding the last column runs to `ceil8(D)`), a
+bias row pitch of exactly seqlen_k is enough, because no kernel touches a
+column at or past seqlen_k:
+
+| Kernel | bias read | dB store |
+|---|---|---|
+| forward (main, narrow, sharded) | 8 columns at a time in full KV tiles, whose columns all lie below seqlen_k; one element at a time, column clamped, in a masked tile (the ragged tail, a band edge) (`softmax._bias`) | - |
+| dQ | the same (`softmax_dq._bias`) | one element at a time, each column guarded (`softmax_dq.store_db`) |
+| dK/dV (narrow, team) | one element at a time: a lane's 8 values are 8 Q rows, a row pitch apart (`softmax_bwd._bias`) | - |
+
+So the pitch rule applies to none of them, and the host checks no pitch.
+`../tests/test_bias_pitch.py` holds it: a tight bias (and dB) ending at an
+unmapped guard page, and a padded one with NaN slack, both correct on every
+body. (The full-tile 8-wide reads of a tight, odd pitch are not 16-byte
+aligned; the global loads tolerate it, as they do for a Q/K/V pitch that is
+not a multiple of 8.)
+
+## Lessons from the gfx1201 rewrite
+
+gfx942's lessons hold (emit ops in the caller's order; never hoist into the
+prelude; rebuild the baseline 3x before calling an ISA diff real; NaN-fill
+outputs). Added here:
+
+- A ternary in a kernel or `@flyc.jit` body becomes `scf.if`, not `select`.
+  Helpers that hold one are `@flyc.jit` and inline while tracing, so the
+  branch structure (and the ISA) matches hand-written code.
+- Under a run-time `if`, a method call on a local or parameter turns that name
+  into branch state and the trace fails. Guarded regions call free functions
+  that receive what they need (`tensor_io`, `softmax_bwd`).
+- `run_tiles` must re-wrap a single carried value as a list on the way out, or
+  a one-value carry (dQ at distance 0) loses its structure.
+- Run-time role operands (dK/dV team): select the A tile, B pointer, strides
+  and column bound per role at run time and keep the GEMM branch-free.
+- Identical IR with a different ISA is a register-allocation flip or a debug
+  location (source lines reach the backend), not a code change: compare
+  debug-stripped IR (`devtools/isa.py diff` reports both).
+- A barrier the policy never needs can still be missing: the hand-written
+  dK/dV team at block_m 32 raced between a partner's slot read and the next
+  sub-tile's write. The team body adds the barrier; a test pins it.
+- An honest `align 8` in the source does not survive LLVM: the `flex_gemm`
+  team's two 8-byte LDS reads per operand were fused into one misaligned
+  `ds_load_b128`. Count the LDS instructions in the ISA (`devtools/isa.py`)
+  after any change to how padded rows are read.
+
+## Testing and tools
+
+- `test_fwd_bodies.py`, `test_bwd_dq_bodies.py`, `test_bwd_dkdv_bodies.py`:
+  every body over the feature cross product and every value of every kept
+  knob, against fp64, outputs NaN-filled first; key-less rows with both +inf
+  and finite LSE. Cases an inherited issue makes wrong are strict `xfail`
+  with the reason; `test_team_race` pins the team's exchange barrier. `test_bwd_dq_launcher.py`: VarlenBits bit 18 reaches the dQ kernel
+  argument (no GPU).
+- `../tests/`: the arch-neutral suites, built through the dispatchers.
+- `../tests/test_bias_pitch.py`: the bias and dB layout rule above (gfx1201).
+- `devtools/isa.py`: dump the final ISA and IR of the whole matrix through the
+  dispatchers, for this tree or another (`--flyc`), and diff two dumps.
+- `devtools/ab.py`: run the matrix (plus causal types, windows and varlen)
+  through the dispatchers of this tree or another, and compare the outputs bit
+  for bit. The switch-over to the layout API was 0 mismatches against the
+  `flex_gemm` bodies; use it for any change claimed not to move numerics.
+- `devtools/bench.py`: TFLOPS through the dispatcher, or one body
+  (`--builder`); interleave old and new runs and take medians.
+
+Run from `modules/flash/flyc` with `AOTRITON_FLYDSL_KERNEL_ROOT` set; `conftest.py`
+turns FlyDSL's JIT cache off.

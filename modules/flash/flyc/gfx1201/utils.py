@@ -47,13 +47,6 @@ own warning.
 """
 
 from kernels.common import buffer_ops
-# Import rewrite: `wmma_ops`, and every symbol this file takes from
-# `kernels.common.utils` -- ssel, smin, smax, sdiv_rd_pow2 -- are branch-local
-# and absent from the released tag the build clones, so both names alias the
-# polyfill wholesale and no call site below changes. `buffer_ops` is NOT
-# rewritten: its symbols are in the released tree.
-import flyc_polyfill as wmma_ops
-import flyc_polyfill as common_utils
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -68,11 +61,8 @@ __all__ = [
     "wave_lanes",
     "llvm_value",
     "split_ptr",
-    "wmma_acc",
     "pointer_to_llvm_ptr",
     "load_geom",
-    "acc_elem_column",
-    "lds_load_v8",
     "lds_store_vx",
     "global_load_tr_v8",
     "pack_bf16_pair",
@@ -116,17 +106,6 @@ def wave_lanes(warp_size):
     wave_id = tid // warp_size
     lane = tid % warp_size
     return tid, wave_id, lane, lane % 16, lane // 16
-
-
-def wmma_acc(a_v8, b_v8, c_v8):
-    """One 16x16x16 WMMA into an f32 accumulator.
-
-    Dispatch is on the operand element type, inside `wmma_ops`, rather than on
-    a `dtype_str` here -- see that module for why. Was a closure over
-    `v8f32_type` in all four kernels; the type is a context lookup, so making
-    it here costs nothing and removes the closure.
-    """
-    return wmma_ops.wmma_f32_16x16x16(a_v8, b_v8, c_v8, Vec.make_type(8, fx.Float32))
 
 
 def llvm_value(value):
@@ -183,31 +162,6 @@ def pointer_to_llvm_ptr(ptr) -> ir.Value:
     return fx.to_llvm_ptr(ptr)
 
 
-def acc_elem_column(i):
-    """Which column of the WMMA tile flattened accumulator element `i` holds.
-
-    A plain Python int in, a plain Python int out -- no IR, no operands. The
-    lane's own contribution (`klane * 8`) and the tile origin are the caller's
-    to add, because they are traced values and this is not.
-
-        column(i) = (i // 16) * 32 + ((i // 8) % 2) * 16 + i % 8   [+ klane * 8]
-
-    The three terms are the three nestings of the GEMM unroll read backwards.
-    `i // 16` picks the column sub-tile, 32 columns wide. `(i // 8) % 2` picks
-    which half of that sub-tile -- the unroll walks (sub-tile, half) pairs, so
-    the halves alternate every 8 elements. `i % 8` is the position inside a
-    lane's eight, and within a 16-row WMMA block a lane holds rows
-    `klane * 8 + si`, which is where the caller's `klane * 8` comes from.
-
-    The consequence worth naming: **within each group of eight only `i % 8`
-    varies**, so those eight are eight *contiguous* columns and a masked read
-    of them is one v8 load rather than a gather. Three call sites in the
-    forward -- the KV tail mask, bias, and dropout -- and one in `bwd_dq` had
-    each open-coded the expression with a paragraph of this comment attached.
-    """
-    return (i // 16) * 32 + ((i // 8) % 2) * 16 + i % 8
-
-
 def load_geom(width, vec_width, block_size, rows):
     """Cooperative-load geometry: `(threads_per_row, rows_per_batch, batches, needs_guard)`.
 
@@ -260,30 +214,23 @@ def load_geom(width, vec_width, block_size, rows):
 # LDS access, split for honest alignment
 # --------------------------------------------------------------------------
 #
-# The two functions below exist only to avoid over-promising alignment, which
-# is a property of RDNA's LDS instruction selection rather than of attention,
-# and is why they live in the arch module.
-
-
-def lds_load_v8(lds_ptr, lds_idx, v4_type):
-    """Load 8 half-precision elements from LDS as two honest 8-byte accesses.
-
-    **Not one v8 load.** K/V rows are `K_STRIDE * 2` bytes apart, so these
-    addresses are only guaranteed 8-byte aligned. `fly.ptr_load` emits no
-    alignment attribute, so LLVM falls back to the vector type's ABI
-    alignment -- 16 B for v8f16, 32 B for v16f16 -- and that over-promise makes
-    the backend select `ds_load_b128` on addresses that are not 16-byte
-    aligned. Measured 2.2x slower (92 -> 39 TFLOPS), and undefined behaviour
-    besides. Two v4f16 accesses carry a truthful `align 8` and fold back into
-    `ds_load2_b64`.
-    """
-    lo = fx.ptr_load(lds_ptr + fx.Int32(lds_idx), result_type=v4_type)
-    hi = fx.ptr_load(lds_ptr + fx.Int32(lds_idx + 4), result_type=v4_type)
-    return Vec(lo).shuffle(Vec(hi), [0, 1, 2, 3, 4, 5, 6, 7]).ir_value()
+# The function below exists only to avoid over-promising alignment, which is
+# a property of RDNA's LDS instruction selection rather than of attention, and
+# is why it lives in the arch module.
 
 
 def lds_store_vx(lds_ptr, vec, lds_idx, vec_width):
-    """Store `vec_width` half elements to LDS in 8-byte pieces. See `lds_load_v8`."""
+    """Store `vec_width` half elements to LDS in 8-byte pieces.
+
+    **Not one wide store.** Padded LDS rows are `(width + 4) * 2` bytes apart,
+    so these addresses are only guaranteed 8-byte aligned. `fly.ptr_store`
+    emits no alignment attribute, so LLVM falls back to the vector type's ABI
+    alignment -- 16 B for v8f16 -- and that over-promise makes the backend
+    select a 16-byte LDS access on addresses that are not 16-byte aligned:
+    undefined behaviour, and 2.2x slower when it happened to a read. v4f16
+    pieces carry a truthful `align 8`. (The layout-API copies keep the same
+    promise: `flex_gemm` reads A through an 8-byte copy atom, and `fx.copy`
+    needs `retile`, see `flex_gemm._store_block`.)"""
     v = Vec(vec)
     for _i in range_constexpr(vec_width // 4):
         part = v.shuffle(v, [_i * 4, _i * 4 + 1, _i * 4 + 2, _i * 4 + 3])
@@ -420,16 +367,19 @@ class FastMath:
     ("state variable 'fastmath' is FastMath, not an MLIR Value").
     """
 
-    __slots__ = ("flags",)
+    __slots__ = ("flags", "in_order")
 
     def __init__(self, fp_mode: str):
         _F = arith.FastMathFlags
         if fp_mode == "fast":
             self.flags = _F.fast
+            self.in_order = _F.nnan | _F.ninf | _F.nsz | _F.arcp | _F.contract | _F.afn
         elif fp_mode == "noninf":
             self.flags = _F.reassoc | _F.nnan | _F.nsz | _F.arcp | _F.contract | _F.afn
+            self.in_order = _F.nnan | _F.nsz | _F.arcp | _F.contract | _F.afn
         elif fp_mode == "safe":  # as "noninf", also dropping nnan
             self.flags = _F.reassoc | _F.nsz | _F.arcp | _F.contract | _F.afn
+            self.in_order = _F.nsz | _F.arcp | _F.contract | _F.afn
         else:
             raise ValueError(f"unknown fp_mode {fp_mode!r}; expected fast/noninf/safe")
 
@@ -450,6 +400,12 @@ class FastMath:
 
     def add(self, a, b):
         with arith.fastmath(self.flags):
+            return a + b
+
+    def add_in_order(self, a, b):
+        """`add` without `reassoc`: a sum whose association is the point (the
+        shard reduction's tree) must not be re-associated by the compiler."""
+        with arith.fastmath(self.in_order):
             return a + b
 
     def sub(self, a, b):
@@ -549,11 +505,6 @@ class Aperture:
         one, and those two are equal today only by coincidence.
         """
         lds_store_vx(lds_ptr, vec, self.lds_index(row, col), width)
-
-    def from_lds(self, lds_ptr, row, col):
-        """The 8 contiguous elements at (row, col) -- one WMMA operand."""
-        v4 = Vec.make_type(4, self.cols.elem_dtype)
-        return lds_load_v8(lds_ptr, self.lds_index(row, col), v4)
 
     def read_v8(self, fetch, row, col, row_ok):
         """One WMMA operand from VRAM at (row, col), fully masked.
@@ -923,10 +874,26 @@ def reduce_s_across_shards(
     its own partials to a private slot, and then every wave reads the others'
     and adds them locally: two barriers and no contention.
 
+    **One summation tree, the same on every shard.** All shards of a row must
+    hold bitwise-equal S: each runs the softmax on its own copy, and their
+    slices of the output (O, dQ) and the elements several of them store (dB)
+    are only consistent if the copies agree. A shard reads its peers in XOR
+    order, `shard_id ^ k`, and adds pairwise: offsets (0, 1), (2, 3), ..., then
+    the pairs, and so on. Under the XOR map every level adds the same two
+    aligned groups of shards on every shard, only with the operands swapped,
+    and IEEE addition commutes, so all shards get the same bits. (The kernels
+    this replaced added the peers in a rotated order, `shard_id + k`, which at
+    4 shards gave one row's shards S a last bit apart.) A shard count that is
+    not a power of two (the forward's `shards=3` arm, never shipped) reads
+    every slot, its own too, and adds them in slot order: one load more. Both
+    use adds the compiler may not re-associate
+    (`FastMath.add_in_order`). At 2 shards the tree is the one add it always
+    was, and the peer is spelled `(shard_id + 1) % 2`, as it was.
+
     Called only when `num_shards > 1`, which on the current ladder is
-    BLOCK_DMODEL 384 (2 shards) and 512 (4). Every other width reduces nothing
-    and never reaches here -- worth knowing when gating a change to it, since
-    the usual 128 build does not execute a line of this.
+    BLOCK_DMODEL 384 (forward: 2 shards; dQ: 4) and 512 (4). Every other width
+    reduces nothing and never reaches here -- worth knowing when gating a change
+    to it, since the usual 128 build does not execute a line of this.
     """
     s_flat = [fx.as_ir_value(Vec(a)[r]) for a in s_accs for r in range_constexpr(8)]
 
@@ -936,15 +903,31 @@ def reduce_s_across_shards(
     gpu.barrier()
 
     base_group = q_tile_in_block * fx.Index(num_shards * f32_per_wave)
+
+    # Without `reassoc`, or the compiler may re-associate the tree, and differently
+    # on each shard's operand order. One add (2 shards) has nothing to re-associate.
+    add = fastmath.add if num_shards == 2 else fastmath.add_in_order
+
+    def peer(k):
+        if num_shards == 2:
+            return base_group + ((shard_id + fx.Index(1)) % fx.Index(2)) * fx.Index(f32_per_wave)
+        return base_group + (shard_id ^ fx.Index(k)) * fx.Index(f32_per_wave)
+
+    pow2 = num_shards & (num_shards - 1) == 0
     for e in range_constexpr(len(s_flat)):
-        acc = s_flat[e]
-        for k in range_constexpr(num_shards - 1):
-            peer = base_group + ((shard_id + fx.Index(k + 1)) % fx.Index(num_shards)) * fx.Index(f32_per_wave)
-            acc = fastmath.add(
-                acc,
-                lds_f32_load(lds_byte_base, byte0, peer + fx.Index(e * warp_size) + lane),
-            )
-        s_flat[e] = acc
+        if pow2:
+            parts = [s_flat[e]] + [lds_f32_load(lds_byte_base, byte0, peer(k) + fx.Index(e * warp_size) + lane)
+                                   for k in range(1, num_shards)]
+            while len(parts) > 1:
+                parts = [add(parts[i], parts[i + 1]) for i in range(0, len(parts), 2)]
+            s_flat[e] = parts[0]
+        else:
+            # No XOR tree: every slot, the wave's own included, in slot order.
+            acc = lds_f32_load(lds_byte_base, byte0, base_group + fx.Index(e * warp_size) + lane)
+            for k in range(1, num_shards):
+                slot = base_group + fx.Index(k * f32_per_wave + e * warp_size) + lane
+                acc = add(acc, lds_f32_load(lds_byte_base, byte0, slot))
+            s_flat[e] = acc
     gpu.barrier()
 
     return [
@@ -953,7 +936,7 @@ def reduce_s_across_shards(
     ]
 
 
-def make_addr_pair(strides, head, batch_index, row_off, *, seqlen_k, seq_last, hoist, clamp):
+def make_addr_pair(strides, head, batch_index, row_off, *, seqlen_k, seq_last, hoist, clamp, tile_rows=None):
     """Address builders for one tensor: `(tbase, toff, kv_addr)`.
 
     Q, K, V and O each get their own. They genuinely differ: K and V are
@@ -963,7 +946,8 @@ def make_addr_pair(strides, head, batch_index, row_off, *, seqlen_k, seq_last, h
     wrong.
 
     `hoist` and `clamp` are `const_expr` -- they select which code is emitted,
-    not which branch runs.
+    not which branch runs. `tile_rows` (BLOCK_N, a power of two) is read only
+    without the clamp.
     """
     # `row_off` is the varlen row offset, and it belongs in the
     # **64-bit base** rather than the 32-bit per-lane offset: on a
@@ -1062,9 +1046,26 @@ def make_addr_pair(strides, head, batch_index, row_off, *, seqlen_k, seq_last, h
         With both prefetch distances 0 and no load guard there is no over-read
         -- BLOCK_N divides BLOCK_M and the tail is masked -- so `clamp` is
         false and this is pure VALU saved.
+
+        `clamp` false is also the forward's `unsafe_no_kv_clamp`, whose
+        precondition is `seqlen_k % BLOCK_N == 0`, and nothing more: every
+        tile the loop walks is then whole, so no row of it needs the clamp.
+        Two reads still leave the tile, and each gets a fix that costs no VALU
+        in the loop:
+        - the prefetch past the last tile: a tile starting at or past seqlen_k
+          is sent to the first one (a uniform select);
+        - a cooperative load whose batches overshoot BLOCK_N rows (widths such
+          as 80 and 384, or 16 with more threads than the tile has elements),
+          and a transposed load's tail wave: the row wraps into the tile,
+          `row_in_tile % BLOCK_N`, which depends on the lane alone and is
+          hoisted out of the loop.
+        Both read rows nobody consumes; they only keep the address inside the
+        sequence, and so inside the allocation.
         """
         if not clamp:
-            return tbase(start_k), toff(row_in_tile, col)
+            assert tile_rows and tile_rows & (tile_rows - 1) == 0, tile_rows
+            ts = fx.Index((start_k < seqlen_k).select(start_k, fx.Index(0)))
+            return tbase(ts), toff(row_in_tile % fx.Index(tile_rows), col)
         ts = fx.Index((start_k < seqlen_k).select(start_k, seq_last))
         return tbase(ts), kv_off(ts, row_in_tile, col)
 
