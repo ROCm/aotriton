@@ -939,6 +939,8 @@ def core_test_head_dim_slices(D_HEAD, dtype):
       identical. dB = dS is stored once per element only if one wave owns it;
       waves that store the same element with different bits make it depend on
       which store lands last.
+
+    SKIP_BWD=1 runs the forward only and checks O: finite, periodic, bitwise.
     """
     BATCH, N_HEADS, seqlen_q, seqlen_k = 2, 4, 1000, 517
     g = torch.Generator(device='cuda').manual_seed(D_HEAD)
@@ -965,19 +967,21 @@ def core_test_head_dim_slices(D_HEAD, dtype):
         tiles = t.unflatten(-1, (t.shape[-1] // 32, 32))
         return int((tiles != tiles[..., :1, :]).flatten(-2).any(dim=-1).sum())
 
+    # SKIP_BWD=1: the forward only; the checks below then see O alone.
     runs = []
     for _ in range(3):
         leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v, b)]
         out, _, _ = attention(*leaves, False, sm_scale, 0.0, ext)
-        grads = torch.autograd.grad(out, leaves, dout)
+        grads = () if SKIP_BWD else torch.autograd.grad(out, leaves, dout)
         runs.append((out.detach(),) + tuple(grads))
-    names = ('O', 'dQ', 'dK', 'dV', 'dB')
+    names = ('O',) if SKIP_BWD else ('O', 'dQ', 'dK', 'dV', 'dB')
     for name, t in zip(names, runs[0]):
         assert bool(torch.isfinite(t).all()), f'{name} has non-finite elements'
     assert ragged_rows(runs[0][0]) == 0, \
         f'{ragged_rows(runs[0][0])} rows of O differ along the head dim although V\'s columns are equal'
-    assert ragged_rows(runs[0][1]) == 0, \
-        f'{ragged_rows(runs[0][1])} rows of dQ differ along the head dim although K\'s columns are equal'
+    if not SKIP_BWD:
+        assert ragged_rows(runs[0][1]) == 0, \
+            f'{ragged_rows(runs[0][1])} rows of dQ differ along the head dim although K\'s columns are equal'
     for i, run in enumerate(runs[1:], start=1):
         for name, a, c in zip(names, runs[0], run):
             ndiff = int((a.view(torch.int16) != c.view(torch.int16)).sum())
