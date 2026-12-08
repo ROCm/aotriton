@@ -81,6 +81,10 @@ DQ_REL_TOL = 2e-2
 
 EXIT_UNSUPPORTED = 77
 EXIT_WRONG = 3
+# A GPU memory fault: the HIP runtime prints FAULT_MESSAGE and aborts (SIGABRT,
+# or 134 through a shell).
+FAULT_EXITS = (-6, 134)
+FAULT_MESSAGE = "Memory access fault by GPU"
 
 
 def _mask(sq, sk, causal, device):
@@ -240,24 +244,36 @@ def test_guard_faults():
     Without this, a host whose HIP maps the guard anyway would pass every case
     above for the wrong reason.
     """
+    # This fault is expected: no GPU core dump (about 160 MB, in the cwd).
     proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), json.dumps({"kernel": "poke"})],
                           capture_output=True,
                           text=True,
-                          timeout=600)
+                          timeout=600,
+                          env=dict(os.environ, HSA_DISABLE_COREDUMP_ON_EXCEPTION="1"))
     if proc.returncode == EXIT_UNSUPPORTED:
         pytest.skip(proc.stderr.strip())
-    assert proc.returncode != 0, "reading past a guarded tensor did not fault"
+    # The fault the cases above guard against: the HIP runtime reports it and
+    # aborts. Any other exit (an import error, a Python exception, a clean
+    # run) means the guard was not shown to work.
+    tail = "\n".join((proc.stdout + proc.stderr).strip().splitlines()[-12:])
+    assert proc.returncode in FAULT_EXITS and FAULT_MESSAGE in proc.stderr, \
+        f"reading past a guarded tensor did not fault: child exited {proc.returncode}:\n{tail}"
 
 
 def _child_poke(_case):
-    """Read 1 KiB past a guarded tensor; must fault."""
+    """Read a guarded tensor and 1 KiB past its end; must fault.
+
+    The view starts inside the mapping: torch asks HIP which device a
+    `__cuda_array_interface__` pointer is on, and an address in the guard
+    is on none ("-2 is not a valid device"), which raises before any read.
+    """
     import guard_page
     try:
         t, _buf = guard_page.guarded_copy(torch.zeros(4096, device="cuda", dtype=torch.float16))
     except guard_page.Unsupported as e:
         print(f"no guard pages here: {e}", file=sys.stderr)
         sys.exit(EXIT_UNSUPPORTED)
-    past = torch.as_tensor(guard_page._ArrayInterface(t.data_ptr() + t.numel() * 2 + 1024, 8), device="cuda")
+    past = torch.as_tensor(guard_page._ArrayInterface(t.data_ptr(), t.numel() + 512), device="cuda")
     print(int(past.sum()))
     torch.cuda.synchronize()
     sys.exit(0)
