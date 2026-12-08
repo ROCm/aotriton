@@ -80,6 +80,11 @@ class Interface(ABC):
     def partially_tuned_functionals(self) -> dict:
         return {}
 
+    @property
+    def tuned_as(self) -> dict:
+        """dtype variable -> the dtype variable whose tuning rows it reads."""
+        return {}
+
     # --- functional enumeration (classical: the Interface yields its functionals) -
 
     def _axes_overrides(self):

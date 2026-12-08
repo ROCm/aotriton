@@ -392,12 +392,47 @@ test_principal_diagonal() {
   // The current version is not translated; versions beyond it are not
   // described, which the dispatcher reports as kTooOld (the shims refuse
   // params_version > kVersion before ever calling it).
-  check(attn_fwd_params::kVersion == 5 && attn_bwd_params::kVersion == 8,
-        "kVersion is 5 (fwd) / 8 (bwd)");
-  check(translate_fwd_params(f4_as_current, 6, &fout) != TranslateStatus::kOk,
-        "fwd: version 6 is not translated");
-  check(translate_bwd_params(b7_as_current, 9, &bout) != TranslateStatus::kOk,
-        "bwd: version 9 is not translated");
+  check(attn_fwd_params::kVersion == 6 && attn_bwd_params::kVersion == 9,
+        "kVersion is 6 (fwd) / 9 (bwd)");
+  check(translate_fwd_params(f4_as_current, 7, &fout) != TranslateStatus::kOk,
+        "fwd: version 7 is not translated");
+  check(translate_bwd_params(b7_as_current, 10, &bout) != TranslateStatus::kOk,
+        "bwd: version 10 is not translated");
+}
+
+// kVersion 6 (fwd) / 9 (bwd): same layout as 5 / 8, Out may be fp32. A v5/v8
+// caller is translated field for field.
+void
+test_fp32_out_bump() {
+  static_assert(sizeof(versioned_attn_fwd_params<5>) == sizeof(attn_fwd_params),
+                "fwd v5 is the current layout");
+  static_assert(sizeof(versioned_attn_bwd_params<8>) == sizeof(attn_bwd_params),
+                "bwd v8 is the current layout");
+  versioned_attn_fwd_params<5> f5{};
+  f5.varlen_bits = kCompact;
+  f5.varlen_bits.principal_diagonal_choice = VarlenPrincipalDiagonal::BOTTOM_RIGHT;
+  f5.window_left = -3;
+  f5.Max_seqlen_k = 23;
+  f5.causal_type = 3;
+  attn_fwd_params fout;
+  const auto& f5_as_current = *reinterpret_cast<const attn_fwd_params*>(&f5);
+  check(translate_fwd_params(f5_as_current, 5, &fout) == TranslateStatus::kOk,
+        "fwd: version 5 translates");
+  check(varlen_to_wire(fout.varlen_bits) == varlen_to_wire(f5.varlen_bits)
+        && fout.window_left == -3 && fout.Max_seqlen_k == 23 && fout.causal_type == 3,
+        "fwd v5: every field survives, bit 18 included");
+
+  versioned_attn_bwd_params<8> b8{};
+  b8.varlen_bits = kCompact;
+  b8.window_right = 4;
+  b8.Max_seqlen_q = 31;
+  attn_bwd_params bout;
+  const auto& b8_as_current = *reinterpret_cast<const attn_bwd_params*>(&b8);
+  check(translate_bwd_params(b8_as_current, 8, &bout) == TranslateStatus::kOk,
+        "bwd: version 8 translates");
+  check(varlen_to_wire(bout.varlen_bits) == varlen_to_wire(b8.varlen_bits)
+        && bout.window_right == 4 && bout.Max_seqlen_q == 31,
+        "bwd v8: every field survives");
 }
 
 // PR #222 review: the shim keyed Max_seqlen off tensor presence, so a THD side
@@ -734,6 +769,7 @@ main() {
   test_legacy_quirks();
   test_version_translation();
   test_principal_diagonal();
+  test_fp32_out_bump();
   test_max_seqlen_source();
   test_bits_validation();
   test_extent_validation();

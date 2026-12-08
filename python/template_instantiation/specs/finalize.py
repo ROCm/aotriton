@@ -34,7 +34,7 @@ def _build_tune_spec(tune_records):
     """Fold the collected tune spec-records into one TuneSpec, or None if there
     are no tuning decorators on this kernel."""
     from .tune import (
-        TuneSpec, PerfSchema, ConfigsSpec, BinningSpec, FallbackSpec,
+        TuneSpec, PerfSchema, ConfigsSpec, BinningSpec, FallbackSpec, TunedAsSpec,
     )
     if not tune_records:
         return None
@@ -50,6 +50,8 @@ def _build_tune_spec(tune_records):
             ts.binning.update(r.keys)
         elif isinstance(r, FallbackSpec):
             ts.fallback.update(r.values)
+        elif isinstance(r, TunedAsSpec):
+            ts.tuned_as.update(r.aliases)
         else:
             raise AssertionError(f'unrecognized tune spec {r!r}')
     return ts

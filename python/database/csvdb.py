@@ -277,10 +277,18 @@ class Database(object):
         A tensor axis is named after its ATI type variable (T_io), other
         axes after their argument.
         '''
-        axes = {ax.signature_name: ax for ax in functional.meta_object.axes_multi}
+        meta = functional.meta_object
+        axes = {ax.signature_name: ax for ax in meta.axes_multi}
+        # A tuned_as variable reads its target's rows, so it has no column of its own.
+        aliased = meta.tuned_as
+        tensor_vars = {ax.var_name for ax in axes.values() if ax.kind == 'tensor'}
+        for var, target in aliased.items():
+            assert target in tensor_vars, f'{meta.NAME}: tuned_as {var}={target!r} names no tensor axis'
         out = {}
         for name, choice in choices.items():
             ax = axes[name]
+            if ax.kind == 'tensor' and ax.var_name in aliased:
+                continue
             out[ax.var_name if ax.kind == 'tensor' else name] = _db_value(choice)
         return out
 

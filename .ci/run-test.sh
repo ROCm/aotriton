@@ -6,7 +6,7 @@ if [ -z "$BASH_VERSION" ]; then
 fi
 
 if [ "$#" -lt 3 ]; then
-  echo 'Missing arguments. Usage: run-test.sh <pass#> <test_level> <split/fused/aiter/flyc/v3> [-k EXPR]' >&2
+  echo 'Missing arguments. Usage: run-test.sh <pass#> <test_level> <split/fused/aiter/flyc/v3/split_fp32out/flyc_fp32out/v3_fp32out> [-k EXPR]' >&2
   exit 1
 fi
 
@@ -164,6 +164,20 @@ fi
   fi
   if [[ "$backend" == "v3" ]]; then
     fnprefix="oput_pass"
+  fi
+  # An fp32 O for fp16/bf16 inputs (attn_fwd_params kVersion 6). Only Triton's
+  # forward writes an fp32 O, so flyc_fp32out pins the backward only.
+  if [[ "$backend" == "split_fp32out" ]]; then
+    export BWD_IMPL=triton_split FWD_FP32_OUT=1
+    fnprefix="ut_fp32out_pass"
+  fi
+  if [[ "$backend" == "flyc_fp32out" ]]; then
+    export BWD_IMPL=flyc FWD_FP32_OUT=1
+    fnprefix="flyc_fp32out_pass"
+  fi
+  if [[ "$backend" == "v3_fp32out" ]]; then
+    export FWD_FP32_OUT=1
+    fnprefix="oput_fp32out_pass"
   fi
   set -v
   export PYTHONPATH="${AOTRITON_TEST_LIBDIR:-${bdir}/install_dir/lib}"

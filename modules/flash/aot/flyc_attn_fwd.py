@@ -113,8 +113,10 @@ def _flyc_fwd_disabled(f):
         return True
     if flash_disabled(f):
         return True
-    # f16/bf16 WMMA only.
+    # f16/bf16 WMMA only, and O is stored in Q's dtype.
     if '*fp32' in check_value(f, ['Q']):
+        return True
+    if check_value(f, ['Out']) != check_value(f, ['Q']):
         return True
     # Flyc kernels are not specialized for hdim that cannot be addressed by MFMA/WMMA directly.
     if check_value(f, ['BLOCK_DMODEL']) not in FLYC_HEAD_DIMS_BY_ARCH[f.arch]:

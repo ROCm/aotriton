@@ -41,6 +41,14 @@ from _core_test_common_mistakes import (
     COMMON_MISTAKES_CASES,
     COMMON_MISTAKES_DTYPES,
 )
+from _core_test_fp32_out import (
+    core_test_fp32_out_witness,
+    core_test_fp32_out_accuracy,
+    core_test_fp32_out_forward_rounds_alike,
+    core_test_fp32_out_refused,
+    FP32_OUT_CASES,
+    FP32_OUT_IDS,
+)
 from _common_test import (
     ALL_LAYOUTS,
     BIAS_BROADCAST_SPELLINGS,
@@ -495,6 +503,32 @@ if FOR_RELEASE >= 0:
 def test_common_mistakes(gpu_id, case, dtype):
     with torch.cuda.device(gpu_id):
         core_test_common_mistakes(case, dtype, f'cuda:{gpu_id}')
+
+# fp32 Out (attn_fwd_params kVersion 6, ROCm/aotriton#253). Ungated: a handful of
+# small calls, guarding an exact invariant and the dtype contract.
+@pytest.mark.parametrize('dtype', COMMON_MISTAKES_DTYPES)
+@pytest.mark.parametrize('backend,fp32_out', FP32_OUT_CASES, ids=FP32_OUT_IDS)
+def test_fp32_out_witness(gpu_id, backend, fp32_out, dtype):
+    with torch.cuda.device(gpu_id):
+        core_test_fp32_out_witness(backend, fp32_out, dtype, f'cuda:{gpu_id}')
+
+@pytest.mark.parametrize('dtype', COMMON_MISTAKES_DTYPES)
+@pytest.mark.parametrize('backend,fp32_out', FP32_OUT_CASES, ids=FP32_OUT_IDS)
+def test_fp32_out_accuracy(gpu_id, backend, fp32_out, dtype):
+    with torch.cuda.device(gpu_id):
+        core_test_fp32_out_accuracy(backend, fp32_out, dtype, f'cuda:{gpu_id}')
+
+@pytest.mark.parametrize('dtype', COMMON_MISTAKES_DTYPES)
+@pytest.mark.parametrize('dropout_p', [0.0, 0.3])
+@pytest.mark.parametrize('causal', [False, True])
+def test_fp32_out_forward_rounds_alike(gpu_id, causal, dropout_p, dtype):
+    with torch.cuda.device(gpu_id):
+        core_test_fp32_out_forward_rounds_alike(causal, dropout_p, dtype, f'cuda:{gpu_id}')
+
+@pytest.mark.parametrize('dtype', COMMON_MISTAKES_DTYPES)
+def test_fp32_out_refused(gpu_id, dtype):
+    with torch.cuda.device(gpu_id):
+        core_test_fp32_out_refused(dtype, f'cuda:{gpu_id}')
 
 def main2():
     # Memo: False-0.0-dtype0-0.0-False-4-256-8-4-1

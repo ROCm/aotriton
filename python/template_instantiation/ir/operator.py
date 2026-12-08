@@ -28,7 +28,7 @@ class Operator(Interface):
 
     def __init__(self, name, *, family, default_kdesc, backends, optune_keys,
                  call_options_name, struct_cfields=None,
-                 partially_tuned_functionals=None, backend_names=None):
+                 partially_tuned_functionals=None, tuned_as=None, backend_names=None):
         self.NAME = name
         self.FAMILY = family
         # default_kdesc owns the FUNCTIONAL axes (godel/gen_functionals/axis lookups).
@@ -55,6 +55,8 @@ class Operator(Interface):
         # the operator's backend-selection tuning. Default {} (the legacy operators'
         # effective value).
         self._partially_tuned = dict(partially_tuned_functionals or {})
+        # Explicit for the same reason: the operator's tuning table has its own columns.
+        self._tuned_as = dict(tuned_as or {})
 
     # --- identity ---
 
@@ -121,6 +123,10 @@ class Operator(Interface):
         # default_kdesc's @ati.tune.fallback here would wrongly fold a kernel-level
         # perf downgrade into the operator's backend-selection LUT.
         return dict(self._partially_tuned)
+
+    @property
+    def tuned_as(self):
+        return dict(self._tuned_as)
 
     def axis_of_arg(self, aname):
         return self._default.axis_of_arg(aname)

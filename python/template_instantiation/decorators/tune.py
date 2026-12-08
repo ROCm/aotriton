@@ -14,7 +14,7 @@ stacked-@ decorator. The binning algorithm selectors (.le/.gt/.eq) hang off the
 """
 
 from ..specs.tune import (
-    BinningSelector, ConfigsSpec, BinningSpec, FallbackSpec, build_schema,
+    BinningSelector, ConfigsSpec, BinningSpec, FallbackSpec, TunedAsSpec, build_schema,
 )
 
 
@@ -48,3 +48,8 @@ binning = _BinningDecorator()
 def fallback(**values):
     """ati.tune.fallback(KEY=value, ...) -> PARTIALLY_TUNED_FUNCTIONALS."""
     return FallbackSpec(values)
+
+
+def tuned_as(**aliases):
+    """ati.tune.tuned_as(T_out='T_io'): T_out takes T_io's tuning rows."""
+    return TunedAsSpec(aliases)

@@ -125,7 +125,7 @@ bash .ci/run-test <Pass Number> <Test level> <Backend>
 * Pass number is a number added to output files to avoid overwritting existing
   result when run the script manually
 * Test level is a number in 0/1/2, each level adds more tests to the suite.
-* Backend is a string value within split/fused/aiter/v3, to test different backends.
+* Backend is a string value within split/fused/aiter/flyc/v3, to test different backends; `split_fp32out`, `flyc_fp32out` and `v3_fp32out` run the same passes with an fp32 O for fp16/bf16 inputs (`FWD_FP32_OUT=1`), except that `flyc_fp32out` pins only the backward: only Triton's forward writes an fp32 O.
 
 ## Test With PyTorch
 

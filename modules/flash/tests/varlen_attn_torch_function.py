@@ -17,6 +17,7 @@ from attn_torch_function import (
     PROBE_UNSUPPORTED,
     FWD_IMPL,
     BWD_IMPL,
+    out_dtype_of,
 )
 
 VERBOSE=False
@@ -130,7 +131,9 @@ class _attention_varlen(torch.autograd.Function):
                                       dtype=torch.int32, device=q.device)
         else:
             assert False
-        o = torch.empty((q.shape[0], q.shape[1], q.shape[2], v.shape[3]), device=q.device, dtype=q.dtype)
+        o = torch.empty((q.shape[0], q.shape[1], q.shape[2], v.shape[3]),
+                        device=q.device,
+                        dtype=out_dtype_of(q.dtype, attn_extra_args))
         if bias is None:
             b = torch.empty((0,0,0,0), device=q.device, dtype=q.dtype)
         else:
@@ -238,7 +241,8 @@ class _attention_varlen(torch.autograd.Function):
         # (attn_torch_function.py). Without it a test cannot see L at all, and L
         # is the only place the lse_layout is directly observable.
         ret3 = M if attn_extra_args.return_logsumexp else None
-        return o, encoded_softmax, ret3
+        # An fp32 O is kept for the backward; the caller gets it rounded.
+        return o.to(q.dtype), encoded_softmax, ret3
 
     @staticmethod
     def backward(ctx, do, _, __):

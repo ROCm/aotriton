@@ -45,13 +45,17 @@ def make_db(root):
     return root
 
 
-def make_functional(name, choices, fallback=None, gpus=('gfx942_mod0',)):
+def make_functional(name, choices, fallback=None, gpus=('gfx942_mod0',), out=None, tuned_as=None):
+    """`out`, when given, adds an Out tensor axis on its own dtype variable T_out."""
     axes = [SimpleNamespace(signature_name='Q', var_name='T_io', kind='tensor'),
             SimpleNamespace(signature_name='HDIM', var_name='HDIM', kind='scalar'),
             SimpleNamespace(signature_name='PAD', var_name='PAD', kind='scalar')]
-    meta = SimpleNamespace(NAME=name, axes_multi=axes)
     compact = {'Q': Choice(f'*{choices[0]}:16', is_tensor=True), 'HDIM': Choice(choices[1]),
                'PAD': Choice(choices[2])}
+    if out is not None:
+        axes.append(SimpleNamespace(signature_name='Out', var_name='T_out', kind='tensor'))
+        compact['Out'] = Choice(f'*{out}:16', is_tensor=True)
+    meta = SimpleNamespace(NAME=name, axes_multi=axes, tuned_as=dict(tuned_as or {}))
     fb = dict(compact)
     fb.update(fallback or {})
     return SimpleNamespace(meta_object=meta, compact_choices=compact, fallback_choices=fb,
@@ -97,6 +101,32 @@ def test_fallback(db):
     # PAD=1 has a row (ordinal 3) but no tuned cells -> fall back to PAD=0
     view = db.lookup(make_functional('k', ('fp16', 64, True), fallback={'PAD': False}))
     assert view.ordinal == 1 and view.fallback and not view.empty
+
+
+def test_tuned_as_reads_the_target_row(db):
+    # fp32 Out with fp16 Q reads the fp16 row; there is no T_out column
+    plain = db.lookup(make_functional('k', ('fp16', 64, False)))
+    f = make_functional('k', ('fp16', 64, False), out='fp32', tuned_as={'T_out': 'T_io'})
+    view = db.lookup(f)
+    assert view.ordinal == plain.ordinal == 1 and not view.fallback
+    assert view.slabs[0].cells.tolist() == plain.slabs[0].cells.tolist()
+    f = make_functional('k',
+                        ('fp16', 64, True),
+                        out='fp32',
+                        tuned_as={'T_out': 'T_io'},
+                        fallback={'PAD': False})
+    view = db.lookup(f)
+    assert view.ordinal == 1 and view.fallback and not view.empty
+
+
+def test_tuned_as_absent_still_needs_a_column(db):
+    with pytest.raises(AssertionError, match='no column'):
+        db.lookup(make_functional('k', ('fp16', 64, False), out='fp32'))
+
+
+def test_tuned_as_target_must_be_a_tensor_axis(db):
+    with pytest.raises(AssertionError, match='names no tensor axis'):
+        db.lookup(make_functional('k', ('fp16', 64, False), out='fp32', tuned_as={'T_out': 'T_typo'}))
 
 
 def test_no_row_and_no_fallback_is_empty(db):

@@ -224,6 +224,8 @@ struct AOTRITON_API attn_fwd_params {
   T2       A;
   float    Sm_scale;
   T2       L;                   // Can be T2::get_null_tensor()
+  // Out has Q's dtype, or (kVersion 6) fp32 for fp16/bf16 Q on gfx942/gfx950,
+  // so a backward can read an unrounded O. Anything else: hipErrorInvalidValue.
   T4       Out;
   // int32_t  Num_head_q;       // Inferred from Q.size()
   // int32_t  Num_head_k;       // Inferred from Q.size()
@@ -249,7 +251,7 @@ struct AOTRITON_API attn_fwd_params {
   int32_t  window_right;
   VarlenBits varlen_bits = {};
 
-  static constexpr int32_t kVersion = 5;
+  static constexpr int32_t kVersion = 6;
   attn_fwd_params();
 };
 
@@ -265,8 +267,8 @@ struct AOTRITON_API attn_bwd_params {
   T4        V;
   T4        B;
   float     Sm_scale;
-  T4        Out;
-  T4        DO;
+  T4        Out;                    // attn_fwd_params::Out's dtype rule (kVersion 9)
+  T4        DO;                     // Q's dtype
   T4        DK;
   T4        DV;
   T4        DQ;
@@ -299,7 +301,7 @@ struct AOTRITON_API attn_bwd_params {
   mutable LT4       DQ_ACC;         // fp32 accumulator of dq
   VarlenBits varlen_bits = {};
 
-  static constexpr int32_t kVersion = 8;
+  static constexpr int32_t kVersion = 9;
   attn_bwd_params();
 };
 
