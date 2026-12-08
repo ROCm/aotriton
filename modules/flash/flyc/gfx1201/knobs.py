@@ -110,6 +110,11 @@ class BwdDqKnobs(FlycQKnobs):
     # transposed K^T (`kt_lds_layout='transposed'`) needs code for it, a
     # whole-vector select per loaded block; the derived K^T reads K's slack as
     # 0 already. Inert unpadded.
+    #
+    # Off by default: the slack is the caller's under the 8xD contract
+    # (docs/attention-kernel-numerical-error-lessons/README.md), so finite
+    # values there are allowed, and zeroing costs -2.6% at hd 187 non-causal.
+    # Measurements and the reason it is not free: `tuning_dq._ZERO_DQ_SLACK`.
     zero_dq_slack: bool | None = None
 
     flat_work_group_size: int | None = None
