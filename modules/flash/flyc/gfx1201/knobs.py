@@ -69,6 +69,11 @@ class FmhaKnobs(FlycQKnobs):
     # V, a run-time test) exceed this many bytes; 0 always, negative never.
     tile_fastest_kv_bytes: int | None = None
     unsafe_no_kv_clamp: bool | None = None
+    # A bias build reads its bias in tile pairs: an even KV tile reads its
+    # own and the next tile's (a whole line of each row), and carries the
+    # next's (`softmax.bias_pair_read`). The main body only; inert without a
+    # bias. The same values: only when they are read moves.
+    bias_pair_read: bool | None = None
 
     # Every body of the kernel (`fwd.py`, `fwd_narrow.py`, `fwd_sharded.py`)
     # has this name and parameter list; AOT reads the launch arguments from

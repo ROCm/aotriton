@@ -64,9 +64,11 @@ def peer(x, lane_xor):
 
 
 @flyc.jit
-def scores(ctx, s_accs, kv_start, masked, qt):
+def scores(ctx, s_accs, kv_start, masked, qt, bias=None):
     """Row sub-tile `qt`'s scores of the KV tile at `kv_start`, flattened: scaled
-    to base 2, bias added (as bias * log2(e)), masked to -inf where `masked`."""
+    to base 2, bias added (as bias * log2(e)), masked to -inf where `masked`.
+    `bias` is the tile's `load_bias`, if the body read it already
+    (`bias_pair_read`); else it is loaded here."""
     fm = ctx.fastmath
     s = []
     for o in range_constexpr(len(s_accs)):
@@ -74,7 +76,9 @@ def scores(ctx, s_accs, kv_start, masked, qt):
             s.append(Vec(s_accs[o])[r])
     s = [fm.mul(v, ctx.c_scale) for v in s]
     if const_expr(ctx.traits.bias):
-        s = add_bias(ctx, s, load_bias(ctx, kv_start, qt, len(s_accs), masked), kv_start, masked, qt)
+        if const_expr(bias is None):
+            bias = load_bias(ctx, kv_start, qt, len(s_accs), masked)
+        s = add_bias(ctx, s, bias, kv_start, masked, qt)
     if const_expr(masked):
         s = mask(ctx, s, kv_start, qt)
     return s
@@ -90,6 +94,35 @@ def load_bias(ctx, kv_start, qt, groups, clamp):
     bq = ctx.q_rows[qt] if (ctx.q_row_i32s[qt] < ctx.seqlen_q) else fx.Index(0)
     b_row = ctx.b_base + bq * fx.Index(ctx.stride_b_seq_q)
     return bias_groups(ctx, b_row, kv_start, qt, groups, clamp)
+
+
+@flyc.jit
+def bias_pair_read(ctx, kv_start, qt, groups, carry):
+    """Row sub-tile `qt`'s bias of the KV tile at `kv_start` read in tile pairs:
+    an even tile (in BLOCK_N steps from column 0) reads its own groups and the
+    next tile's, a whole 128-byte line of each row at BLOCK_N 32, and carries
+    the next tile's; an odd tile takes the carry and reads nothing. Returns
+    the tile's `groups` v8s, then the new carry's.
+
+    Why: a tile uses half of each bias row's line, and when the row pitch is
+    a multiple of 4 KiB (Sk a power of two) the block's rows all fall in one
+    cache set and one memory channel, so the line is gone before the next
+    tile wants its other half and is fetched twice (README, "The bias's
+    memory layout"). Reading both halves at once needs no reuse.
+
+    The values added are `load_bias`'s for each tile, bit for bit; only when
+    they are read moves. Both reads clamp (`bias_groups`): the tile past the
+    last lies past seqlen_k. The walk must step by BLOCK_N from column 0, as
+    the non-causal walk does (a bias build is never banded)."""
+    bn = ctx.traits.block_n
+    odd = (fx.Int32(kv_start) // fx.Int32(bn)) % fx.Int32(2)
+    loaded = flex_gemm.first_tile(lambda: list(load_bias(ctx, kv_start, qt, groups, True))
+                                  + list(load_bias(ctx, kv_start + fx.Index(bn), qt, groups, True)),
+                                  fx.Index(fx.Int32(1) - odd),
+                                  list(carry) + list(carry))
+    even = odd == fx.Int32(0)
+    bias = [even.select(Vec(loaded[g]), Vec(carry[g])).ir_value() for g in range_constexpr(groups)]
+    return bias + list(loaded[groups:])
 
 
 @flyc.jit

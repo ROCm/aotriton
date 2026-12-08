@@ -210,6 +210,38 @@ _DIST0_BLOCK_N_BY_HEAD_DIM_NONCAUSAL = {16: 128, 32: 64}
 _TILE_FASTEST_KV_BYTES = 64 << 20
 
 
+# A bias build's bias read in tile pairs (`bias_pair_read`, `softmax.bias_pair_read`):
+# an even tile reads its bias and the next tile's, a whole 128-byte line of each
+# row, so the second half is not fetched again. It is for a row pitch that is a
+# multiple of 4 KiB (Sk a power of two, the 8xD minimum `ceil8(Sk)`), where a
+# block's bias rows all land in one cache set and one memory channel and the
+# line is evicted before the next tile wants its other half; the README's bias
+# section has the measurements. Interleaved medians, B2 H32 S8192 bf16, 0.4.2,
+# TFLOPS at pitch 8192 / 8256, off -> on:
+#
+#   hd   pitch 8192     pitch 8256  |  hd   pitch 8192     pitch 8256
+#   48   28.3 -> 30.3   39.7 -> 36.8 |  160  45.0 -> 28.0   83.7 -> 59.8
+#   64   35.0 -> 37.8   55.0 -> 53.1 |  192  44.9 -> 27.4   55.6 -> 44.2
+#   80   41.1 -> 26.6   80.6 -> 62.8 |  224  56.1 -> 37.6   75.7 -> 74.9
+#   96   52.0 -> 54.8   83.6 -> 81.0 |  256  54.2 -> 27.0   87.2 -> 62.4
+#   128  42.0 -> 63.9   79.6 -> 84.8 |
+#
+# Only 128 wins, at both pitches, and at longer sequences too (B1 H16 S16384:
+# 41.2 -> 64.8, 79.8 -> 85.1; B1 H4 S32768: 34.6 -> 51.2, 80.7 -> 83.9). The
+# carried tile costs 8 VGPRs per row sub-tile (hd 128: 222 -> 234), which the
+# builds from 160 up, and hd 80 (two row sub-tiles), cannot spare: they slow
+# down at either pitch. Carrying it in LDS instead (a private slot per thread)
+# measured the same at 128 and no better elsewhere (hd 80: 41.9 / 74.7; 160:
+# 25.2 / 67.3), so the VGPR carry is the one kept. hd 48-96 look bound by the
+# channel, not the refetch, by that measure: pairing barely moves them.
+_BIAS_PAIR_READ_HEAD_DIMS = frozenset({128})
+
+
+def default_bias_pair_read(head_dim, bias):
+    """Whether a bias build reads its bias in tile pairs at this head_dim."""
+    return bool(bias) and head_dim in _BIAS_PAIR_READ_HEAD_DIMS
+
+
 def default_prefetch_dist(head_dim):
     """K/V prefetch distance for this head_dim."""
     return 1 if head_dim >= _PREFETCH_MIN_HEAD_DIM else 0
@@ -493,6 +525,8 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "FmhaKnobs | None" = None)
         # BLOCK_M is invariant to row_subtiles by construction; see the
         # Q_TILES_PER_BLOCK comment in the kernel.
         s = replace(s, block_m=default_block_m(hd, s.k_prefetch_dist))
+    if s.bias_pair_read is None:
+        s = replace(s, bias_pair_read=default_bias_pair_read(hd, meta.bias))
     return s.with_flyc_fields()
 
 

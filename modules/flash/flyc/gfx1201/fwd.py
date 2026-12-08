@@ -33,7 +33,8 @@ read feeds 2 WMMAs; hd 80), `block_n` (32; non-causal may take a larger power
 of two), `block_m`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`,
 `lpt_tile_order`, `tile_fastest_kv_bytes` (the grid order),
 `flat_work_group_size`, `d_offset` (a V/O column window), `strides_constexpr`
-(folded strides) and `unsafe_no_kv_clamp`.
+(folded strides), `unsafe_no_kv_clamp` and `bias_pair_read` (a bias build
+reads two tiles' bias at once, `softmax.bias_pair_read`).
 
 This file is also the forward kernel's entry: `build_fwd_module_primary` builds
 the body `tuning_fwd.body` selects, this one, `fwd_narrow.py` (distance 0: 16
@@ -98,6 +99,7 @@ class FwdTraits:
     sched_strategy: str
     philox_width: int
     sm_scale: float
+    bias_pair_read: bool     # a bias build reads its bias in tile pairs (`softmax.bias_pair_read`)
 
     @property
     def rows_per_wave(self):
@@ -171,6 +173,9 @@ def fwd_traits(meta, knobs):
     block_size = knobs.flat_work_group_size or num_waves * WAVE
     sched = "max-memory-clause" if knobs.sched_strategy is None else knobs.sched_strategy
     sm_scale = 1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale
+    # Inert without a bias: False, so a bias-free build's traits do not move.
+    # The pairs count tiles from column 0, the non-causal walk (bias excludes a band).
+    bias_pair_read = bool(meta.bias) and bool(knobs.bias_pair_read)
     return FwdTraits(head_dim=hd,
                      vo_width=vo_width,
                      d_offset=knobs.d_offset,
@@ -192,7 +197,8 @@ def fwd_traits(meta, knobs):
                      fp_mode=knobs.fp_mode,
                      sched_strategy=sched,
                      philox_width=knobs.philox_width,
-                     sm_scale=sm_scale)
+                     sm_scale=sm_scale,
+                     bias_pair_read=bias_pair_read)
 
 
 
@@ -268,8 +274,10 @@ def build_fwd_main_module_primary(meta, knobs):
         _ = tag                     # puts every traits field in the JIT cache key
         # ctx: the frozen traits plus the run-time state. `carried` crosses the
         # tile loop's back edge: per-row (m, l) interleaved, O, then the
-        # prefetched K(j+1) and V(j+1) vectors.
-        ctx = flex_gemm.Ctx(tr, carried=(('m', 'l'), 'o', 'k_regs', 'v_regs'))
+        # prefetched K(j+1) and V(j+1) vectors; with `bias_pair_read`, the
+        # next tile's bias, read with this one's.
+        carried = (('m', 'l'), 'o', 'k_regs', 'v_regs') + (('b_next',) if tr.bias_pair_read else ())
+        ctx = flex_gemm.Ctx(tr, carried=carried)
         ctx.fastmath = fastmath
         ctx.elem = elem
 
@@ -486,6 +494,9 @@ def build_fwd_main_module_primary(meta, knobs):
         ctx.m = [fx.as_ir_value(fx.Float32(softmax.M_INIT)) for _ in range(rs)]
         ctx.l = [fx.as_ir_value(fx.Float32(0.0)) for _ in range(rs)]
         ctx.o = [[fx.as_ir_value(Vec.filled(8, 0.0, fx.Float32)) for _ in range(pv.out_tiles)] for _ in range(rs)]
+        if const_expr(tr.bias_pair_read):
+            # Tile 0 is even: it reads its own bias, so nothing is carried in.
+            ctx.b_next = [[Vec.filled(8, 0.0, elem).ir_value() for _ in range(qk.out_tiles)] for _ in range(rs)]
 
         k_read_plan = gemm_read_plan(qk, lanes)
         vt_read_plan = gemm_read_plan(pv, lanes)
@@ -505,7 +516,11 @@ def build_fwd_main_module_primary(meta, knobs):
             # Online softmax per row sub-tile: each keeps its own m, l and O.
             p_vals = []
             for qt in range_constexpr(rs):
-                s = softmax.scores(ctx, s_accs[qt], kv_start, masked, qt)
+                bias = None
+                if const_expr(tr.bias_pair_read):
+                    _b = softmax.bias_pair_read(ctx, kv_start, qt, qk.out_tiles, ctx.b_next[qt])
+                    bias, ctx.b_next[qt] = _b[:qk.out_tiles], _b[qk.out_tiles:]
+                s = softmax.scores(ctx, s_accs[qt], kv_start, masked, qt, bias)
                 m_new, corr = softmax.head(ctx, s, ctx.m[qt])
                 p, ctx.l[qt] = softmax.tail(ctx, s, m_new, corr, ctx.l[qt])
                 ctx.m[qt] = m_new

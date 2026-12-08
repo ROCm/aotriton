@@ -100,8 +100,9 @@ def _run(tag, key, body, args, out, lse, owned_o=None, **kwargs):
         assert_written(tag, LSE=lse)
 
 
-def _dense(body, d, dtype, causal_type, win, bias, dropout, padded, shape):
-    """B2 H4 Hk2 (GQA) on `shape`, real head dim `d`, against fp64."""
+def _dense(body, d, dtype, causal_type, win, bias, dropout, padded, shape, overrides=()):
+    """B2 H4 Hk2 (GQA) on `shape`, real head dim `d`, against fp64, with knob
+    `overrides` pinned."""
     dt = dtype_of(dtype)
     b, h, hk = 2, 4, 2
     sq, sk = shape
@@ -122,7 +123,7 @@ def _dense(body, d, dtype, causal_type, win, bias, dropout, padded, shape):
         keep = dense_keep(b, h, sq, sk)
     if win is not None:
         kw["window"] = win
-    key = (d, dtype, causal_type, bias, dropout, h)
+    key = (d, dtype, causal_type, bias, dropout, h, overrides)
     tag = f"{body} {key} w={win} {shape}"
     _run(tag, key, body, (q, k, v, b, sq), out, lse, **kw)
     ref, ref_lse = fwd_reference(q,
@@ -169,6 +170,18 @@ def test_off_ladder(d, feature):
     head_dim = next(hd for hd, ds in OFF_LADDER.items() if d in ds)
     assert _build(d, "bf16", causal_type, bias, dropout, 4)[2] == head_dim
     _dense(BODY_OF[head_dim], d, "bf16", causal_type, None, bias, dropout, True, SHAPES[causal_type == 2])
+
+
+# The bias read in tile pairs (`bias_pair_read`) off the policy: on where it is
+# off (each kind of build: hd 64 one row sub-tile, 80 two, 256 the widest), off
+# where it is on (128). Sk 517: an even tail tile, whose pair lies past
+# seqlen_k; 512: whole tiles, an even count; 37: the tail is the odd tile, its
+# bias the carry read in tile 0.
+@pytest.mark.parametrize("shape", ((333, 517), (200, 512), (150, 37)))
+@pytest.mark.parametrize("arm", ((64, True), (80, True), (256, True), (128, False)))
+def test_bias_pair_read(arm, shape):
+    head_dim, on = arm
+    _dense("main", head_dim, "bf16", 0, None, True, False, False, shape, overrides=(("bias_pair_read", on),))
 
 
 def _check_varlen(tag, q, k, v, out, lse, cu_q, cu_k, scale, bias=None, mask_of=None, keep_of=None):
