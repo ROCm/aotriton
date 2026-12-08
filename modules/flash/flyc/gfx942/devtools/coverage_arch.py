@@ -53,6 +53,16 @@ def fwd_variants(meta, floor, cross_exact):
                 if body == 'wide' and w == 2 and tile > _WIDE_W2_MAX_D:
                     continue
                 out.append((f'{body}_w{w}_n{bn}', dict(floor, body=body, num_waves=w, block_n=bn)))
+    # The wide and xwide bodies build one geometry: sweep the grid order (and
+    # xwide's waves per EU) instead.
+    body = tuning_fwd.body(tile)
+    if body != 'narrow':
+        geom = dict(floor, body=body, num_waves=_WAVES[body][-1], block_n=_BLOCK_N[body][0])
+        name = f'{body}_w{geom["num_waves"]}_n{geom["block_n"]}'
+        order = tuning_fwd.policy(tile, meta.causal, body)['GRID_AXIS_ORDER']
+        out.append((f'{name}_g{1 - order}', dict(geom, GRID_AXIS_ORDER=1 - order)))
+        if body == 'xwide':
+            out.append((f'{name}_wpe1', dict(geom, waves_per_eu=1)))
     return out
 
 
@@ -68,10 +78,20 @@ def split_variants(meta):
             for kvb in (1, 2):
                 out.append(dict(label=f'dkdv_w{w}_kvb{kvb}', dkdv=dict(num_waves=w, kv_blocks=kvb)))
     else:
-        # The wide bodies build only 2 key columns per owner or the rung's default.
+        # The wide bodies build only 2 key columns per owner or the rung's default;
+        # sweep the grid order too.
         out.append(dict(label='dkdv_subs2', dkdv=dict(kv_subs=2)))
-    # The wide dQ body runs 4 waves only.
+        order = tuning_dkdv.policy(tile, meta.causal, meta.bias, dkdv_body)['GRID_AXIS_ORDER']
+        out.append(dict(label=f'dkdv_g{1 - order}', dkdv=dict(GRID_AXIS_ORDER=1 - order)))
     if tuning_dq.body(tile) == 'narrow':
         for w in (2, 4, 8):
             out.append(dict(label=f'dq_w{w}', dq=dict(num_waves=w)))
+    else:
+        # The wide dQ body runs 4 waves: sweep rows per wave (block_m) and grid order.
+        policy = tuning_dq.policy(tile, meta.causal, 'wide')
+        for wm in (16, 32):
+            if wm != policy['wave_m']:
+                out.append(dict(label=f'dq_wm{wm}', dq=dict(wave_m=wm)))
+        out.append(dict(label=f'dq_g{1 - policy["GRID_AXIS_ORDER"]}',
+                        dq=dict(GRID_AXIS_ORDER=1 - policy['GRID_AXIS_ORDER'])))
     return out
