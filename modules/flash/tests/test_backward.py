@@ -544,9 +544,9 @@ if FOR_RELEASE >= 0 and BWD_IMPL != 'aiter':  # AITER ASM does not support bias
     # The wide heads, where the forward and dQ split the head dim over waves;
     # see core_test_head_dim_slices. Level 0: a wrong last bit here is
     # invisible to every tolerance-based test, and six small cases cost
-    # seconds.
+    # seconds. triton_fuse stops at 256 (see attn_torch_function.py): 128 only.
     @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
-    @pytest.mark.parametrize('D_HEAD', [128, 384, 512], ids=fmt_hdim)
+    @pytest.mark.parametrize('D_HEAD', [128] if BWD_IMPL == 'triton_fuse' else [128, 384, 512], ids=fmt_hdim)
     def test_head_dim_slices(gpu_id, D_HEAD, dtype):
         with torch.cuda.device(gpu_id):
             core_test_head_dim_slices(D_HEAD, dtype)
