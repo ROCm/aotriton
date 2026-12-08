@@ -376,6 +376,10 @@ class Problem:
             self.ref_dv = torch.zeros(B, H, self.Tk, hd, device="cuda")
             if self.bias is not None:
                 self.ref_db = torch.zeros(len(self.segments), H, self.sq, self.sk, device="cuda")
+                # dB is written in each slot's top-left seqlen_q[z] x
+                # seqlen_k[z] corner only; the rest of a varlen slot is not the
+                # kernel's to write.
+                self.db_live = torch.zeros(len(self.segments), 1, self.sq, self.sk, dtype=torch.bool, device="cuda")
         self.ref_live = torch.zeros(B, H, self.Tq, dtype=torch.bool, device="cuda")
         for b, q0, sq, k0, sk, z in self.segments:
             qs, ks = slice(q0, q0 + sq), slice(k0, k0 + sk)
@@ -397,6 +401,7 @@ class Problem:
                 self.ref_dv[b, :, ks] = dv
                 if ds is not None:
                     self.ref_db[z, :, 0:sq, 0:sk] = ds
+                    self.db_live[z, :, 0:sq, 0:sk] = True
 
     def lse_shape(self):
         return (self.B * self.H, self.Tq)
@@ -628,12 +633,14 @@ def judge_bwd(pb, outs):
     """`outs`: `{name: tensor}` of this kernel's gradients. The floor reads every
     gradient's reference, judged here or not."""
     refs = dict(dQ=pb.ref_dq, dK=pb.ref_dk, dV=pb.ref_dv)
+    where = {}
     if getattr(pb, "ref_db", None) is not None:
         refs["dB"] = pb.ref_db
+        where["dB"] = pb.db_live
     refm_all = {k: v.abs().max().item() for k, v in refs.items() if k != "dB"}
     errs, refm, nan, fails = {}, {}, {}, []
     for name, got in outs.items():
-        e, m, n = err_stats(got, refs[name])
+        e, m, n = err_stats(got, refs[name], where.get(name))
         errs[name], refm[name], nan[name] = e, m, n
         floor = dict(refm_all, **{name: m})
         tol = bwd_tolerance(name, floor)
