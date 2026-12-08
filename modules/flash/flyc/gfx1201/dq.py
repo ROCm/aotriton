@@ -639,10 +639,11 @@ def build_dq_module_primary(meta, knobs):
             # dS = P * (dP - delta), P from the LSE; dropout masks dP.
             s, dp = softmax_dq.flatten(s_accs, dp_accs)
             if const_expr(tr.bias_prefetch):
-                s = softmax_dq.scores(ctx, s, kv_start, masked, b_regs)
+                # The carried bias, with the other arm's rounding spelled out.
+                p = softmax_dq.p_carried_bias(ctx, s, kv_start, masked, b_regs)
             else:
                 s = softmax_dq.scores(ctx, s, kv_start, masked)
-            p = softmax_dq.p_from_lse(ctx, s)
+                p = softmax_dq.p_from_lse(ctx, s)
             if const_expr(tr.dropout):
                 dp = softmax_dq.dropout(ctx, dp, kv_start)
             ds = softmax_dq.ds(ctx, p, dp)

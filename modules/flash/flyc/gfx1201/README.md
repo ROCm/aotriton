@@ -232,6 +232,16 @@ disagreed on dS.
 +inf LSE for rows that see no key, and `ninf` once deleted the forward's KV tail
 mask. f16 converts with a plain `cvt` everywhere.
 
+Under `reassoc`, *where a value is defined* can change a result. LLVM's
+Reassociate ranks the operands of an add chain by their definition's place in
+the function (a loop-header phi below a load in the body) and pairs the
+lowest-ranked first. dQ's exponent `s * c + b * log2(e) - lse2` with the bias
+loaded in its tile becomes `(s * c - lse2) + b * log2(e)`, fused as
+`fma(b, log2e, fma(s, c, -lse2))`; with the bias carried in from the loop header
+(`bias_prefetch_dist=1`) it became `fma(s, c, fma(b, log2e, -lse2))`: the same
+instructions, another rounding. The prefetch arm spells the first order out in
+explicit `fma`s, which nothing reassociates (`softmax_dq.p_carried_bias`).
+
 Knobs kept though the policy does not pick them, all held to the fp64 tests:
 forward `d_offset` (a V/O column window), `strides_constexpr` (folded strides;
 dense, Sq == Sk), `unsafe_no_kv_clamp` (precondition `seqlen_k % BLOCK_N ==
@@ -287,7 +297,7 @@ pitch, and the C++ API states no pitch (`include/aotriton/flash.h`).
 | Kernel | bias read | dB store |
 |---|---|---|
 | forward (main, narrow, sharded) | one v8 per accumulator group (8 columns of a row), in every KV tile; in a masked one a group starting at or past seqlen_k reads column 0 instead and a column past it adds 0 (`softmax.load_bias`, `add_bias`) | - |
-| dQ | the same (`softmax_dq.load_bias`); the knob arm `bias_prefetch_dist=1` carries B(j+1) (off: not bitwise, see `tuning_dq`) | one v8 per group (non-temporal up to head_dim 128, `db_nontemporal`); in a masked tile a group past seqlen_k is skipped and the one holding seqlen_k is stored element by element up to it (`softmax_dq.store_db`) |
+| dQ | the same (`softmax_dq.load_bias`); the knob arm `bias_prefetch_dist=1` carries B(j+1) (bitwise with distance 0, `softmax_dq.p_carried_bias`) | one v8 per group (non-temporal up to head_dim 128, `db_nontemporal`); in a masked tile a group past seqlen_k is skipped and the one holding seqlen_k is stored element by element up to it (`softmax_dq.store_db`) |
 | dK/dV (narrow, team) | one `global_load_tr_b128` per Q sub-tile: a lane's 8 values are 8 Q rows at its KV column, and 8 lanes hold 8 consecutive columns, so each lane addresses 8 columns of one row and the 8x8 transpose hands every lane its column (`softmax_bwd._bias_tr`) | - |
 
 **A power-of-two row pitch is slow.** When Sk is a large power of two, the rows a

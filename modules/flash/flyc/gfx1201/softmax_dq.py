@@ -32,6 +32,7 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import math as fmath
 from flydsl.expr.typing import Vector as Vec
 from kernels.common import buffer_ops
 
@@ -101,6 +102,47 @@ def bias_first(ctx, kv_start, live, t, elem):
     """The first tile's `bias_prefetch` if `live` (an Index 0 or 1), else zeros."""
     zeros = [Vec.filled(8, 0.0, elem).ir_value() for _ in range(t.out_tiles)]
     return ctx.first_tile(lambda: bias_prefetch(ctx, kv_start, t), live, zeros)
+
+
+@flyc.jit
+def p_carried_bias(ctx, s, kv_start, masked, bias):
+    """`scores` then `p_from_lse` for the bias prefetch arm (`bias`: the tile's
+    carried `load_bias`), with the fused multiply-adds spelled out in the order
+    the compiler gives the bias loaded in its tile:
+
+        full tile:    fma(b, log2(e), fma(s, c, -lse2))
+        masked tile:  fma(b, log2(e), s * c), masked, - lse2
+
+    Written as `scores` does, s * c + b * log2(e) - lse2 under `reassoc` and
+    `contract` is the compiler's to associate and fuse. LLVM's Reassociate
+    ranks each operand by where it is defined: a bias loaded in the tile comes
+    after the S GEMM and outranks s * c, so -lse2 joins s * c; a bias carried
+    in from the loop header ranks below it, and -lse2 joined b * log2(e)
+    instead, a different rounding (1 ulp in some exponents, hence in P, dB and
+    dQ). Explicit `fma`s are not reassociated, so the prefetch arm computes
+    the other arm's values bit for bit."""
+    fm = ctx.fastmath
+    c = ctx.sm_log2e
+    log2e = fx.Float32(LOG2E)
+    if const_expr(masked):
+        cols = ctx.s_cols(0, fx.Int32(kv_start))
+    else:
+        neg_lse2 = fm.sub(fx.Float32(0.0), ctx.lse2)
+    out = list(s)
+    for o in range_constexpr(len(s) // 8):
+        for r in range_constexpr(8):
+            i = o * 8 + r
+            b = fx.Float32(Vec(bias[o])[r].to(fx.Float32))
+            if const_expr(masked):
+                # A column at or past seqlen_k adds 0, as in `softmax.add_bias`.
+                b = fx.Float32(b if cols[i] < ctx.seqlen_k else fx.Float32(0.0))
+                out[i] = fx.Float32(fmath.fma(b, log2e, fm.mul(fx.Float32(s[i]), c)))
+            else:
+                out[i] = fx.Float32(fmath.fma(b, log2e, fmath.fma(fx.Float32(s[i]), c, neg_lse2)))
+    if const_expr(masked):
+        return p_from_lse(ctx, softmax.mask(ctx, out, kv_start, 0))
+    f32 = ir.F32Type.get()
+    return [rocdl.exp2(f32, fx.as_ir_value(v)) for v in out]
 
 
 def p_from_lse(ctx, s):
