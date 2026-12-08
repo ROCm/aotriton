@@ -242,6 +242,33 @@ def default_bias_pair_read(head_dim, bias):
     return bool(bias) and head_dim in _BIAS_PAIR_READ_HEAD_DIMS
 
 
+# A bias build at a row pitch that is a multiple of 4 KiB keeps the grid
+# head-fastest where `tile_fastest_kv_bytes` would renumber it
+# (`bias_pitch_head_fastest`, `utils.unless_bias_pitch_aliases`; a run-time
+# test of the pitch, so a padded bias keeps the renumbered grid). Renumbered,
+# the resident blocks are consecutive Q tiles of one head, and their bias
+# rows in one KV tile share a memory channel; head-fastest, they are rows of
+# different heads. Whether that beats the K/V reuse the renumbering buys
+# depends on the build. Interleaved medians, B2 H32 S8192 bf16 bias at pitch
+# 8192, 0.4.2, renumbered (forced at 16-64) -> head-fastest:
+#
+#   hd   TFLOPS         |  hd   TFLOPS         |  hd   TFLOPS
+#   16   17.4 -> 16.7   |  80   41.1 -> 40.5   |  192  44.5 -> 40.3
+#   32   26.4 -> 23.5   |  96   52.2 -> 47.1   |  224  56.2 -> 59.3
+#   48   33.2 -> 28.3   |  128  64.0 -> 49.0   |  256  54.4 -> 66.6
+#   64   36.6 -> 34.9   |  160  44.7 -> 56.1   |  384  53.9 -> 36.8
+#                       |                      |  512  33.0 -> 19.5
+#
+# (hd 128 with `bias_pair_read`.) At pitch 8256 the knob does nothing (hd
+# 256: 87.3 -> 87.5).
+_BIAS_PITCH_HEAD_FASTEST_HEAD_DIMS = frozenset({160, 224, 256})
+
+
+def default_bias_pitch_head_fastest(head_dim, bias):
+    """Whether a bias build at an aliasing pitch keeps the grid head-fastest."""
+    return bool(bias) and head_dim in _BIAS_PITCH_HEAD_FASTEST_HEAD_DIMS
+
+
 def default_prefetch_dist(head_dim):
     """K/V prefetch distance for this head_dim."""
     return 1 if head_dim >= _PREFETCH_MIN_HEAD_DIM else 0
@@ -527,6 +554,8 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "FmhaKnobs | None" = None)
         s = replace(s, block_m=default_block_m(hd, s.k_prefetch_dist))
     if s.bias_pair_read is None:
         s = replace(s, bias_pair_read=default_bias_pair_read(hd, meta.bias))
+    if s.bias_pitch_head_fastest is None:
+        s = replace(s, bias_pitch_head_fastest=default_bias_pitch_head_fastest(hd, meta.bias))
     return s.with_flyc_fields()
 
 

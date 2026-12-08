@@ -83,6 +83,7 @@ __all__ = [
     "lds_f32_load",
     "reduce_s_across_shards",
     "make_addr_pair",
+    "unless_bias_pitch_aliases",
 ]
 
 
@@ -157,6 +158,32 @@ def kv_over(threshold, num_head_k, max_seqlen_k, row_bytes):
     if const_expr(threshold == 0):
         return True
     return fx.Index(num_head_k) * fx.Index(max_seqlen_k) * row_bytes > fx.Index(threshold)
+
+
+# A score row pitch that is a multiple of this many bytes puts the rows a block
+# reads in one KV tile in one memory channel (the README's bias section).
+SCORE_PITCH_ALIAS_BYTES = 4096
+
+
+def unless_bias_pitch_aliases(renumber, stride_b_seq_q, elem_bytes=2):
+    """`grid_q_tile`'s `renumber` (False, True or a run-time bool), turned off at
+    run time when the bias row pitch `stride_b_seq_q` (elements) is a multiple
+    of 4 KiB.
+
+    Renumbered, the blocks resident at once are consecutive Q tiles of one
+    head, so in a KV tile they read bias rows that are all a multiple of the
+    pitch apart, and at such a pitch those rows sit in one memory channel;
+    head-fastest, they are rows of different heads. Forward hd 256 bias, B2
+    H32 S8192 bf16, 0.4.2, pitch 8192: 54.0 TFLOPS renumbered, 70.5
+    head-fastest; at pitch 8256 renumbering wins (87.5 against 81.5). Which
+    builds gain is the forward's policy (`bias_pitch_head_fastest`). Only
+    which block takes which tile moves."""
+    if const_expr(renumber is False):
+        return False
+    spread = (fx.Int64(stride_b_seq_q) * fx.Int64(elem_bytes)) % fx.Int64(SCORE_PITCH_ALIAS_BYTES) != fx.Int64(0)
+    if const_expr(renumber is True):
+        return spread
+    return renumber & spread
 
 
 def llvm_value(value):

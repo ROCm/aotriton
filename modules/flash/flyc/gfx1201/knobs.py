@@ -74,6 +74,11 @@ class FmhaKnobs(FlycQKnobs):
     # next's (`softmax.bias_pair_read`). The main body only; inert without a
     # bias. The same values: only when they are read moves.
     bias_pair_read: bool | None = None
+    # A bias build whose bias row pitch is a multiple of 4 KiB (a run-time
+    # test) keeps the grid head-fastest even where `tile_fastest_kv_bytes`
+    # would renumber it (`utils.unless_bias_pitch_aliases`). Inert without a
+    # bias.
+    bias_pitch_head_fastest: bool | None = None
 
     # Every body of the kernel (`fwd.py`, `fwd_narrow.py`, `fwd_sharded.py`)
     # has this name and parameter list; AOT reads the launch arguments from

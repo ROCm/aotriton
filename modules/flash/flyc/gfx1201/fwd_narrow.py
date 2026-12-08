@@ -33,9 +33,9 @@ This body is the forward at K prefetch distance 0, row-major V (the policy's
 head dims 16 and 32), with the kernel name, launch ABI and call interface of
 `fwd.py`. Its knobs: `block_m`, `block_n`, `kv_addr_hoist`, `sched_strategy`
 (the stock scheduler non-causal), `fp_mode`, `lpt_tile_order`,
-`tile_fastest_kv_bytes` (the grid order), `flat_work_group_size`, `d_offset`
-(a V/O column window), `strides_constexpr` (folded strides) and
-`unsafe_no_kv_clamp`.
+`tile_fastest_kv_bytes` and `bias_pitch_head_fastest` (the grid order),
+`flat_work_group_size`, `d_offset` (a V/O column window), `strides_constexpr`
+(folded strides) and `unsafe_no_kv_clamp`.
 """
 
 import math
@@ -89,6 +89,7 @@ class NarrowTraits:
     stride_token: int        # num_heads * head_dim, read only by strides_constexpr
     lpt_tile_order: bool
     tile_fastest_kv_bytes: int
+    bias_pitch_head_fastest: bool  # a bias build at a 4 KiB-multiple pitch keeps the grid head-fastest
     fp_mode: str
     sched_strategy: str
     philox_width: int
@@ -179,6 +180,7 @@ def narrow_traits(meta, knobs):
                         stride_token=meta.num_heads * hd if knobs.strides_constexpr else 0,
                         lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
                         tile_fastest_kv_bytes=knobs.tile_fastest_kv_bytes,
+                        bias_pitch_head_fastest=bool(meta.bias) and bool(knobs.bias_pitch_head_fastest),
                         fp_mode=knobs.fp_mode,
                         sched_strategy=sched,
                         philox_width=knobs.philox_width,
@@ -302,6 +304,9 @@ def build_fwd_narrow_module_primary(meta, knobs):
                                   num_head_k,
                                   max_seqlen_k,
                                   (tr.head_dim + tr.vo_width) * 2)
+        if const_expr(tr.bias_pitch_head_fastest):
+            # Not at a bias pitch that aliases (`utils.unless_bias_pitch_aliases`).
+            _renumber = utils.unless_bias_pitch_aliases(_renumber, stride_b_seq_q)
         head_q, q_tile_idx = utils.grid_q_tile(num_head_q,
                                                max_seqlen_q,
                                                block_m,

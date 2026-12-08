@@ -184,6 +184,47 @@ def test_bias_pair_read(arm, shape):
     _dense("main", head_dim, "bf16", 0, None, True, False, False, shape, overrides=(("bias_pair_read", on),))
 
 
+# `bias_pitch_head_fastest`: at a bias pitch that is a multiple of 4 KiB (Sk
+# 2048, the contract's minimum pitch) the renumbered grid (forced here) turns
+# head-fastest at run time; at 2056 it stays renumbered. Either way only which
+# block takes which tile moves: O and LSE match the knob off bit for bit, and
+# fp64.
+@pytest.mark.parametrize("sk", (2048, 2056))
+@pytest.mark.parametrize("head_dim", (32, 64, 256, 384))
+def test_bias_pitch_head_fastest(head_dim, sk):
+    b, h, hk, sq = 1, 4, 2, 200
+    torch.manual_seed(head_dim + sk)
+    q = operand(b, h, sq, head_dim)
+    k = operand(b, hk, sk, head_dim)
+    v = operand(b, hk, sk, head_dim)
+    bias = operand(b, h, sq, sk, nan_slack=True)
+    outs = []
+    for gate in (False, True):
+        overrides = (("bias_pitch_head_fastest", gate), ("tile_fastest_kv_bytes", 0))
+        key = (head_dim, "bf16", 0, True, False, h, overrides)
+        out = torch.empty_like(q)
+        lse = torch.empty(b * h, sq, device="cuda")
+        _run(f"{key} sk={sk}",
+             key,
+             BODY_OF[head_dim],
+             (q, k, v, b, sq),
+             out,
+             lse,
+             seqlen_k=sk,
+             scale=head_dim ** -0.5,
+             bias=bias)
+        outs.append((out, lse))
+    (o0, l0), (o1, l1) = outs
+    assert torch.equal(o0.view(torch.int16), o1.view(torch.int16)), "O moved with the grid order"
+    assert torch.equal(l0.view(torch.int32), l1.view(torch.int32)), "LSE moved with the grid order"
+    ref, ref_lse = fwd_reference(q,
+                                 k.repeat_interleave(h // hk, 1),
+                                 v.repeat_interleave(h // hk, 1),
+                                 head_dim ** -0.5,
+                                 bias=bias)
+    check_fwd(f"hd{head_dim} sk={sk}", o1, l1.view(b, h, sq), ref, ref_lse)
+
+
 def _check_varlen(tag, q, k, v, out, lse, cu_q, cu_k, scale, bias=None, mask_of=None, keep_of=None):
     """Each sequence of a compact batch (HT LSE) against its own fp64 reference;
     `bias` is BHSS, sequence z's slot at local rows and columns."""
