@@ -322,33 +322,43 @@ def dump(flyc, kernels, out, which, jobs, gpus, only=None):
 
 
 def diff(a, b, show):
-    names = sorted(f[:-2] for f in os.listdir(a) if f.endswith('.s'))
+    """Compare the dumps in `a` and `b`; true when both hold the same builds
+    and every build's ISA is identical. A build present on one side only is
+    a failure: a dump that lost builds must not pass as identical."""
+    def builds(d):
+        return {f[:-2] for f in os.listdir(d) if f.endswith('.s')}
+    in_a, in_b = builds(a), builds(b)
+    only_a = sorted(in_a - in_b)
+    only_b = sorted(in_b - in_a)
+    names = sorted(in_a & in_b)
     same = 0
     ir_same = 0
     differ = []
     for n in names:
-        pb = os.path.join(b, n + '.s')
-        if not os.path.exists(pb):
-            print(f'MISSING {n}')
-            continue
         ia, ib = os.path.join(a, n + '.ll'), os.path.join(b, n + '.ll')
         ir = os.path.exists(ia) and os.path.exists(ib) and filecmp.cmp(ia, ib, False)
         ir_same += ir
         la = open(os.path.join(a, n + '.s')).read().splitlines()
-        lb = open(pb).read().splitlines()
+        lb = open(os.path.join(b, n + '.s')).read().splitlines()
         if la == lb:
             same += 1
             continue
         d = list(difflib.unified_diff(la, lb, lineterm='', n=0))
         nd = sum(1 for x in d if x[:1] in '+-' and x[:3] not in ('+++', '---'))
         differ.append((n, nd, ir, d))
-    print(f'ISA identical {same}/{len(names)}, IR identical {ir_same}/{len(names)}')
+    total = len(in_a | in_b)
+    print(f'ISA identical {same}/{total}, IR identical {ir_same}/{total}, '
+          f'missing in b {len(only_a)}, missing in a {len(only_b)}')
+    for n in only_a:
+        print(f'MISSING in b {n}')
+    for n in only_b:
+        print(f'MISSING in a {n}')
     for n, nd, ir, d in differ:
         print(f'DIFFERENT {n}: {nd} lines, IR {"identical" if ir else "different"}')
         if show:
             for x in d[:show]:
                 print('    ' + x)
-    return not differ
+    return not differ and not only_a and not only_b
 
 
 def main():
