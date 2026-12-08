@@ -275,11 +275,11 @@ and is never stored. `../tests/test_varlen_bias.py` holds the contract.
 
 **The bias's memory layout: the 8xD contract, Sk as D.** A bias or dB has its
 logical shape (above), a contiguous last axis, and free batch and head strides
-(0 included). Its row pitch, `stride(2)`, must be at least `ceil8(Sk)`
-(`ceil8(max_seqlen_k)` under varlen), the rule Q, K and V follow for their
-head-dim pitch (`fmha_utils.strides_of`), with the bias's last axis as "D",
-even though a BHSS bias's last axis is a sequence. Allocate the last dimension
-padded to `ceil8(Sk)` and slice.
+(0 included). Its row pitch follows the 8xD input contract
+(`../../../../docs/attention-kernel-numerical-error-lessons/README.md`, "The
+8xD input contract", under "11. Padding") with the bias's last axis as "D",
+even though a BHSS bias's last axis is a sequence: the kernels touch
+`ceil8(Sk)` columns of every row (`ceil8(max_seqlen_k)` under varlen).
 
 Why: a lane's bias values are 8 consecutive KV columns of one Q row (forward
 and dQ), and dQ's dB values likewise, so the natural access is one 8-wide load
@@ -296,21 +296,73 @@ pitch, and the C++ API states no pitch (`include/aotriton/flash.h`).
 
 | Kernel | bias read | dB store |
 |---|---|---|
-| forward (main, narrow, sharded) | one v8 per accumulator group (8 columns of a row), in every KV tile; in a masked one a group starting at or past seqlen_k reads column 0 instead and a column past it adds 0 (`softmax.load_bias`, `add_bias`) | - |
+| forward (main, narrow, sharded) | one v8 per accumulator group (8 columns of a row), in every KV tile; in a masked one a group starting at or past seqlen_k reads column 0 instead and a column past it adds 0 (`softmax.load_bias`, `add_bias`). Main body at hd 128 (`bias_pair_read`): an even tile reads its groups and the next tile's, the odd tile uses the carry (`softmax.bias_pair_read`) | - |
 | dQ | the same (`softmax_dq.load_bias`); `bias_prefetch_dist=1` carries B(j+1) (at 48-128, 256-512; bitwise with distance 0, `softmax_dq.p_carried_bias`) | one v8 per group (non-temporal up to head_dim 128, `db_nontemporal`); in a masked tile a group past seqlen_k is skipped and the one holding seqlen_k is stored element by element up to it (`softmax_dq.store_db`) |
 | dK/dV (narrow, team) | one `global_load_tr_b128` per Q sub-tile: a lane's 8 values are 8 Q rows at its KV column, and 8 lanes hold 8 consecutive columns, so each lane addresses 8 columns of one row and the 8x8 transpose hands every lane its column (`softmax_bwd._bias_tr`) | - |
 
-**A power-of-two row pitch is slow.** When Sk is a large power of two, the rows a
-workgroup reads (dQ: and writes) at one KV tile sit a power of two apart, and
-each tile touches only 64 bytes of a row's 128-byte line; the measurements
-below fit the rows aliasing in the caches (the other half of a line is gone
-before the next tile wants it), though the mechanism is inferred, not
-profiled. Pitch 8192 -> 8256 (64 elements of slack), B2 H32 S8192 bf16, FlyDSL
-0.4.2, TFLOPS: forward hd64 35.0 -> 55.0, hd128 41.5 -> 59.6, hd256 70.0 ->
-81.7; dQ before its v8 dB stores (B1) hd64 14.9 -> 33.3. dK/dV is unaffected:
-its tiles walk Q rows, so concurrent workgroups read different columns. The
-rule's minimum, `ceil8(Sk)`, is the slow layout when Sk is a large power of
-two; a caller who can should pad the row by 64 elements more.
+**A row pitch that is a multiple of 4 KiB is slow.** At the contract's
+minimum pitch, `ceil8(Sk)`, that is Sk a multiple of 2048: every power of two
+from 2048 up, and 12288 too. In
+one KV tile, every block of the forward and dQ reads (dQ: and writes) the
+same 64 bytes of each of its rows, BLOCK_N 32 bf16 columns, and all blocks
+walk the KV tiles nearly in step. At such a pitch all those rows share their
+low 12+ address bits, and two things go wrong, both measured:
+
+- **One memory channel.** A plain strided read of 64 bytes per row (bf16,
+  every row of a `(rows, pitch)` tensor) runs at 15 GB/s at pitch 8192 and
+  87 GB/s at 8200; 7 and 76 GB/s at 16384 and 16392. Giving groups of 128
+  rows (a block's) different 64-byte windows restores the rate only once
+  the windows span more than 256 bytes: 2, 3 or 4 windows change nothing,
+  8 double it, all-distinct restore it. The channel is picked from address
+  bits above the 256-byte boundary, and the rows agree on those.
+- **The second half of each line is fetched again.** A tile reads half a
+  128-byte line per row and the next tile reads the other half, which at a
+  padded pitch is still cached: non-temporal bias loads, which keep no line,
+  drop the padded hd 128 forward from 79.7 to 47.1 TFLOPS. At a pitch that
+  is a multiple of 4 KiB the block's rows also share a cache set, and the
+  half is gone before the next tile asks.
+
+Q, K, V and O have no such problem (their D pitch padded by 8 or 64
+elements: no gain): a tile of them is one contiguous run. dK/dV neither: its
+tiles walk Q rows, so the blocks beside it read different bias columns.
+
+What the kernel does about it, all numerics-neutral (the same values added
+in the same order; only when they are read, or which block takes which tile,
+moves):
+
+- **Tile pairs** (`bias_pair_read`, forward hd 128): an even tile reads both
+  halves of each line and carries the odd tile's (the second bullet). It
+  costs 8 VGPRs per row sub-tile, which the other head dims cannot spare.
+- **Head-fastest at an aliasing pitch** (`bias_pitch_head_fastest`, forward
+  hd 160, 224, 256): where the grid would be renumbered tile-fastest, a run-
+  time test of the pitch keeps it head-fastest, so the resident blocks read
+  rows of different heads rather than consecutive rows of one (the first
+  bullet). Elsewhere the K/V reuse the renumbering buys is worth more.
+
+Within a block the first bullet has no numerics-neutral fix: the rows it
+reads at once are fixed by its rows and the tile, and spreading them over
+channels would take buffering 4+ tiles of bias per wave. Starting
+each block's KV walk at a different tile would fix it (hd 128, rotated by 8
+tiles per block, with the pair read: 78.3 against 83.8 padded) but changes
+the online softmax's order, so it is not done. The policy tables are in
+`tuning_fwd`. TFLOPS, pitch Sk / Sk + 64, FlyDSL 0.4.2, bf16 (forward B2 H32,
+dQ B1 H16; S8192):
+
+| Kernel | before | now |
+|---|---|---|
+| forward hd 64 | 35.0 / 55.4 | unchanged |
+| forward hd 128 | 42.2 / 79.8 | 63.9 / 85.4 |
+| forward hd 160 | 44.9 / 84.1 | 56.1 / 84.1 |
+| forward hd 224 | 56.1 / 76.0 | 59.5 / 76.0 |
+| forward hd 256 | 54.1 / 87.8 | 66.6 / 87.9 |
+| dQ hd 64 | 32.6 / 33.1 | unchanged |
+| dQ hd 128 | 51.0 / 61.5 | unchanged |
+
+At S16384 and S32768 the forward's gains hold (hd 128: 41.1 -> 64.8 and
+35.1 -> 51.5 at pitch Sk; hd 256: 55.9 -> 67.3 and 42.8 -> 49.7).
+
+So a pitch padded past the multiple of 4 KiB (64 elements more) is still
+faster, by the margins above.
 
 `../tests/test_bias_pitch.py` holds the rule: a tight bias, or dB, is refused
 on every kernel; a padded one (pitch `ceil8(Sk)`, NaN slack) ending at an
