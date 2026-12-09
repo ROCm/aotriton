@@ -476,35 +476,6 @@ def build_fwd_sharded_module_primary(meta, knobs):
         # spill 54 more VGPRs at hd 512 (`flex_gemm.TrLoadPlan`).
         v_load_plan = gemm_load_plan(pv, lanes=lanes, wave=wave_id, store_by_copy=False)
 
-        # ---- Q: resident B packs of this wave's head-dim slice ----
-        # The lane's Q row and its columns per k-step, within the slice.
-        q_n, q_k = flex_gemm.b_coords(qk, lanes)
-        ctx.q_rows = [start_q + wave_q_offset + q_n[0]]
-        ctx.q_row_i32s = [fx.Int32(r) for r in ctx.q_rows]
-        # Rows within the tile: the 64-bit offset stays small.
-        q_rows_in_tile = [wave_q_offset + q_n[0]]
-        q_ap = utils.Aperture(qk_cols, rows=fmha.MaskedAxis(fx.Index(seqlen_q_i32)))
-        q_tile_base = q_tbase(_q_start_addr)
-
-        def fetch_q(row, col):
-            return tensor_io.load_vec(q_ptr, q_tile_base, q_toff(row, col), 8, elem)
-
-        q_packs, ctx.q_in_bounds = flex_gemm.resident_packs(qk,
-                                                      q_ap,
-                                                      fetch_q,
-                                                      ctx.q_rows,
-                                                      q_rows_in_tile,
-                                                      q_k,
-                                                      col0=shard_qk_off)
-
-        # Softmax constants; the hooks read the rest from ctx.
-        ctx.c_neg_inf = fx.Float32(float("-inf"))
-        # The KV column of each S value in the tile at `kv` (S^T's A rows),
-        # flattened, in kv's type; emitted where the hooks ask.
-        ctx.s_cols = lambda qt, kv: [c for o in flex_gemm.acc_coords(qk, lanes, qt, kv) for c in o]
-        ctx.seqlen_q = seqlen_q_i32
-        ctx.seqlen_k = seqlen_k_i32
-
         # The band, resolved per sequence (causal sentinels, VarlenBits bit 18
         # `principal_diagonal_choice`); i32 throughout, bounds go negative.
         if const_expr(tr.causal):
@@ -517,6 +488,8 @@ def build_fwd_sharded_module_primary(meta, knobs):
         # ---- KV regions: masks only in the masked loop ----
         # Banded: [left-masked][full][right-masked], cut from one visited range.
         # Otherwise: full tiles, then the ragged tail. A dead block walks none.
+        # They come before Q: a block that sees no key (a causal or windowed
+        # block above the band when Sq > Sk, an empty sequence) loads no Q.
         if const_expr(tr.causal):
             _r = fmha.decompose_causal_regions(start_q,
                                                seqlen_q_i32,
@@ -539,6 +512,37 @@ def build_fwd_sharded_module_primary(meta, knobs):
             regions = flex_gemm.KvRegions.tail(_full_end, _kv_upper)
             _kv_tiles_i32 = fx.Int32(_kv_upper)
             _first_col = fx.Index(0)
+        _sees_kv = _kv_tiles_i32 > fx.Int32(0)
+
+        # ---- Q: resident B packs of this wave's head-dim slice ----
+        # The lane's Q row and its columns per k-step, within the slice.
+        q_n, q_k = flex_gemm.b_coords(qk, lanes)
+        ctx.q_rows = [start_q + wave_q_offset + q_n[0]]
+        ctx.q_row_i32s = [fx.Int32(r) for r in ctx.q_rows]
+        # Rows within the tile: the 64-bit offset stays small.
+        q_rows_in_tile = [wave_q_offset + q_n[0]]
+        q_ap = utils.Aperture(qk_cols, rows=fmha.MaskedAxis(fx.Index(seqlen_q_i32)))
+        q_tile_base = q_tbase(_q_start_addr)
+
+        def fetch_q(row, col):
+            return tensor_io.load_vec(q_ptr, q_tile_base, q_toff(row, col), 8, elem)
+
+        q_packs, ctx.q_in_bounds = flex_gemm.resident_packs(qk,
+                                                      q_ap,
+                                                      fetch_q,
+                                                      ctx.q_rows,
+                                                      q_rows_in_tile,
+                                                      q_k,
+                                                      col0=shard_qk_off,
+                                                      live=_sees_kv)
+
+        # Softmax constants; the hooks read the rest from ctx.
+        ctx.c_neg_inf = fx.Float32(float("-inf"))
+        # The KV column of each S value in the tile at `kv` (S^T's A rows),
+        # flattened, in kv's type; emitted where the hooks ask.
+        ctx.s_cols = lambda qt, kv: [c for o in flex_gemm.acc_coords(qk, lanes, qt, kv) for c in o]
+        ctx.seqlen_q = seqlen_q_i32
+        ctx.seqlen_k = seqlen_k_i32
 
         # The cross-wave S reduction, run by `softmax.reduce` between QK and the
         # softmax: every shard of a Q tile ends up with the summed S.
@@ -560,7 +564,7 @@ def build_fwd_sharded_module_primary(meta, knobs):
                                                                  in_order_pair=True)
 
         # ---- prologue: the first tile's K and V (chunk 0) -> VGPRs, if a tile is walked ----
-        _live = fx.Index(fx.Int32(1) if _kv_tiles_i32 > fx.Int32(0) else fx.Int32(0))
+        _live = fx.Index(fx.Int32(1) if _sees_kv else fx.Int32(0))
         _nk = flex_gemm.n_load(qk)
         _zeros = [Vec.filled(flex_gemm.VEC, 0.0, elem).ir_value() for _ in range(_nk + flex_gemm.n_load(pv))]
 

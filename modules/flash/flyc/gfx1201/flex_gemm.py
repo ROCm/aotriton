@@ -305,13 +305,26 @@ def b_coords(t, lanes):
 
 # ---------------------------------------------------------------- B resident
 
-def resident_packs(t, ap, fetch, rows, rows_in_tile, k_cols, *, col0, gates=None):
+def gate_live(gate, live):
+    """A row gate `(ok, safe)` (`ap.rows.gate`) narrowed to a block that is
+    `live`, a uniform run-time flag: where it is false (a block that sees no
+    key, or no query) every row reads as out of bounds, zeroed, and its address
+    falls to the tile's first row. Loads that nothing will use then fetch one
+    row per tile instead of all of them; the outputs the block owes are written
+    under the plain gate."""
+    ok, safe = gate
+    return ok & live, fx.Index(live.select(safe, fx.Index(0)))
+
+
+def resident_packs(t, ap, fetch, rows, rows_in_tile, k_cols, *, col0, gates=None, live=None):
     """B packs from global for a `RowA` GEMM, the lane's columns from
     `b_coords` (`k_cols[ks]`): per B block b (row `rows[b]`, at
     `rows_in_tile[b]` of the tile `fetch` reads), one v8 per k-step, columns
     past the head dim zeroed, a row past the end zeroed. Returns (packs[b][ks], in-bounds
     flag per block). `gates`: per block, an `ap.rows.gate` result the caller
-    already holds (two tensors on one row: dQ's Q and dO); None gates here."""
+    already holds (two tensors on one row: dQ's Q and dO); None gates here.
+    `live`: None, or a uniform run-time flag that gates the loads off
+    (`gate_live`); the in-bounds flags returned are the plain gate's."""
     in_bounds = []
     packs = []
     for b in range_constexpr(t.b_tiles):
@@ -319,9 +332,12 @@ def resident_packs(t, ap, fetch, rows, rows_in_tile, k_cols, *, col0, gates=None
             ok, safe = gates[b]
         else:
             ok, safe = ap.rows.gate(rows[b], rows_in_tile[b])
+        load_ok, load_safe = ok, safe
+        if const_expr(live is not None):
+            load_ok, load_safe = gate_live((ok, safe), live)
         row = []
         for ks in range_constexpr(t.k_steps):
-            row.append(ap.read_v8(fetch, safe, col0 + k_cols[ks], ok))
+            row.append(ap.read_v8(fetch, load_safe, col0 + k_cols[ks], load_ok))
         in_bounds.append(ok)
         packs.append(row)
     return packs, in_bounds

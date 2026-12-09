@@ -432,6 +432,41 @@ def build_dq_module_primary(meta, knobs):
         fetch_v = utils.reader(v_addr, lambda b, o: tensor_io.load_vec(v_ptr, b, o, flex_gemm.VEC, elem))
         fetch_kt = utils.reader(k_addr, lambda b, o: utils.global_load_tr_v8(k_ptr_i64, b, o, v8_type))
 
+        # The band, resolved per sequence (causal sentinels, VarlenBits bit 18
+        # `principal_diagonal_choice`); i32 throughout, bounds go negative.
+        if const_expr(tr.causal):
+            ctx.window_left, ctx.window_right = fmha.resolve_window(window_left,
+                                                                    window_right,
+                                                                    seqlen_q_i32,
+                                                                    seqlen_k_i32,
+                                                                    varlen_bits)
+
+        # ---- KV regions: masks only in the masked loop ----
+        # Banded: [left-masked][full][right-masked], cut from one visited range.
+        # Otherwise: full tiles, then the ragged tail. A dead block walks none.
+        # They come before Q: a block that sees no key (a causal or windowed
+        # block above the band when Sq > Sk, an empty sequence) loads no Q,
+        # dO, LSE or Delta, and stores its dQ = 0.
+        if const_expr(tr.causal):
+            _r = fmha.decompose_causal_regions(start_q,
+                                               seqlen_q_i32,
+                                               seqlen_k_i32,
+                                               ctx.window_left,
+                                               ctx.window_right,
+                                               block_m,
+                                               block_n,
+                                               _alive)
+            regions = flex_gemm.KvRegions.band(_r, fx.Index(_r.n_left + _r.n_right))
+            _kv_tiles_i32 = _r.n_full + _r.n_left + _r.n_right
+        else:
+            _full_end = (seqlen_k_v // fx.Index(block_n)) * fx.Index(block_n)
+            _kv_upper = fx.Index(((seqlen_k_v + fx.Index(block_n - 1)) // fx.Index(block_n)) * fx.Index(block_n))
+            _full_end = fx.Index(_full_end if _alive else fx.Index(0))
+            _kv_upper = fx.Index(_kv_upper if _alive else fx.Index(0))
+            regions = flex_gemm.KvRegions.tail(_full_end, _kv_upper)
+            _kv_tiles_i32 = fx.Int32(_kv_upper)
+        _sees_kv = _kv_tiles_i32 > fx.Int32(0)
+
         # ---- Q and dO: resident B packs of the wave's slice, one Q row a lane ----
         # The lane's Q row and its columns per k-step (dO's are the same).
         q_n, q_k = flex_gemm.b_coords(sg, lanes)
@@ -454,6 +489,8 @@ def build_dq_module_primary(meta, knobs):
         # The row gate, once per row: Q and dO share it, and the bias rows need it.
         _q_gate = q_ap.rows.gate(q_row, q_row_in_tile)
         _q_in = _q_gate[0]
+        # The loads' gate: none in a block that sees no key.
+        _q_load_gate = flex_gemm.gate_live(_q_gate, _sees_kv)
 
         # Bias and dB (Z, Hq, Max_seqlen_q, Max_seqlen_k), the BHSS contract:
         # slot z is the grid's sequence index, and the row (clamped: a dead row
@@ -480,7 +517,7 @@ def build_dq_module_primary(meta, knobs):
                                         None,
                                         q_k,
                                         col0=shard_off,
-                                        gates=[_q_gate])
+                                        gates=[_q_load_gate])
         do_packs, _ = flex_gemm.resident_packs(dpg,
                                          do_ap,
                                          fetch_do,
@@ -488,7 +525,7 @@ def build_dq_module_primary(meta, knobs):
                                          None,
                                          q_k,
                                          col0=shard_off,
-                                         gates=[_q_gate])
+                                         gates=[_q_load_gate])
 
         # ---- LSE and delta, one scalar per Q row (the LSE layout) ----
         # The token is clamped in bounds (a trailing empty sequence puts row_off
@@ -496,7 +533,7 @@ def build_dq_module_primary(meta, knobs):
         _lse_tok = common_utils.smin(q_row_off + q_row_i32, lse_tokens - fx.Int32(1))
         _tok_row = fx.Index(common_utils.smax(_lse_tok, fx.Int32(0)))
         _lse_off, _ = fmha.lse_row_addressing(varlen_bits, _q_batch_v, head_q, num_head_q, lse_tokens, _tok_row)
-        ctx.lse2, ctx.delta = softmax_dq.lse_delta(fastmath, LSE, Delta, _lse_off, _q_in)
+        ctx.lse2, ctx.delta = softmax_dq.lse_delta(fastmath, LSE, Delta, _lse_off, _q_load_gate[0])
 
         # Dropout: the Triton kernels' stream; this block's plane (philox.py).
         if const_expr(tr.dropout):
@@ -519,45 +556,12 @@ def build_dq_module_primary(meta, knobs):
         ctx.q_row_i32s = [q_row_i32]
         ctx.q_in = _q_in
 
-        # The band, resolved per sequence (causal sentinels, VarlenBits bit 18
-        # `principal_diagonal_choice`); i32 throughout, bounds go negative.
-        if const_expr(tr.causal):
-            ctx.window_left, ctx.window_right = fmha.resolve_window(window_left,
-                                                                    window_right,
-                                                                    seqlen_q_i32,
-                                                                    seqlen_k_i32,
-                                                                    varlen_bits)
-
-        # ---- KV regions: masks only in the masked loop ----
-        # Banded: [left-masked][full][right-masked], cut from one visited range.
-        # Otherwise: full tiles, then the ragged tail. A dead block walks none.
-        if const_expr(tr.causal):
-            _r = fmha.decompose_causal_regions(start_q,
-                                               seqlen_q_i32,
-                                               seqlen_k_i32,
-                                               ctx.window_left,
-                                               ctx.window_right,
-                                               block_m,
-                                               block_n,
-                                               _alive)
-            regions = flex_gemm.KvRegions.band(_r, fx.Index(_r.n_left + _r.n_right))
-        else:
-            _full_end = (seqlen_k_v // fx.Index(block_n)) * fx.Index(block_n)
-            _kv_upper = fx.Index(((seqlen_k_v + fx.Index(block_n - 1)) // fx.Index(block_n)) * fx.Index(block_n))
-            _full_end = fx.Index(_full_end if _alive else fx.Index(0))
-            _kv_upper = fx.Index(_kv_upper if _alive else fx.Index(0))
-            regions = flex_gemm.KvRegions.tail(_full_end, _kv_upper)
-
         ctx.dq = [fx.as_ir_value(Vec.filled(8, 0.0, fx.Float32)) for _ in range(dqg.out_tiles)]
 
         # ---- prologue (prefetch arm, bias): the first walked tile's K and V,
         # and B, -> VGPRs ----
         if const_expr(tr.kv_prefetch_dist or tr.bias_prefetch):
-            if const_expr(tr.causal):
-                _kv_tiles_i32 = _r.n_full + _r.n_left + _r.n_right
-            else:
-                _kv_tiles_i32 = fx.Int32(_kv_upper)
-            _live = fx.Index(fx.Int32(1) if _kv_tiles_i32 > fx.Int32(0) else fx.Int32(0))
+            _live = fx.Index(fx.Int32(1) if _sees_kv else fx.Int32(0))
             # The first tile walked: with no full tiles the masked run goes first.
             if const_expr(tr.causal):
                 _first_col = fx.Index(_r.full_col0 if _r.n_full > fx.Int32(0) else _r.masked_col0)
