@@ -227,3 +227,49 @@ def test_pin_helpers(sh, tmp_path):
     empty.write_text('# nothing\n')
     out = sh(f'{pins} pin_requirement_field {empty} sha')
     assert out.returncode != 0 and 'empty' in out.stderr
+
+
+# --- the git pins: parse_git_pin and the real third_party/*.txt ---
+
+def _pin(sh, text, tmp_path):
+    f = tmp_path / 'pin.txt'
+    f.write_text(text)
+    return sh(f'. {CI}/common-pin.sh; parse_llvm_pin {f}')
+
+
+@pytest.mark.parametrize('text, lines', [
+    (f'llvm @ git+{GH}@aotriton/0.16b/dev#{SHA}\n', [f'git+{GH}', SHA]),
+    (f'flydsl @ git+{GH}@{SHA}\n', [f'git+{GH}', SHA]),
+    (f'# c\nflydsl @ git+{GH}@v0.4.2\n', [f'git+{GH}', 'v0.4.2']),
+    ('git+ssh://git@h/o/r@main\n'.replace('git+', 'x @ git+', 1), ['git+ssh://git@h/o/r', 'main']),
+])
+def test_parse_git_pin(sh, tmp_path, text, lines):
+    out = _pin(sh, text, tmp_path)
+    assert (out.returncode, out.stdout.split('\n')[:-1]) == (0, lines), out.stderr
+
+
+@pytest.mark.parametrize('text, message', [
+    (f'git+{GH}@main#{SHA}\n', 'cannot use the pin'),                  # no name
+    ('x @ git+git@github.com:o/r@main\n', 'scp-style'),
+    (f'x @ git+{GH}@main#abc\n', '40-digit'),
+    (f'x @ git+{GH}\n', 'no ref'),
+])
+def test_parse_git_pin_errors(sh, tmp_path, text, message):
+    out = _pin(sh, text, tmp_path)
+    assert out.returncode != 0 and message in out.stderr
+
+
+def test_empty_llvm_pin_is_not_an_error(sh, tmp_path):
+    out = _pin(sh, '# nothing\n', tmp_path)
+    assert (out.returncode, out.stdout) == (0, '')
+
+
+@pytest.mark.parametrize('name', ['triton', 'flydsl-compiler', 'flydsl-kernel', 'flydsl-llvm', 'aiter'])
+def test_real_pins_are_git_requirements(name):
+    pin = [x.strip() for x in (ROOT / 'third_party' / f'{name}.txt').read_text().splitlines()
+           if x.strip() and not x.strip().startswith('#')]
+    assert len(pin) == 1
+    req = altwheel.parse_git_requirement(pin[0])
+    assert req.ref
+    if name in ('triton', 'flydsl-compiler', 'flydsl-llvm'):
+        assert req.sha

@@ -131,18 +131,15 @@ if(NOT AOTRITON_NOIMAGE_MODE)
   find_package(Git REQUIRED)
   ## Handle aiter.txt
   # CAVEAT: MUST USE GIT TAG OTHERWISE GIT_SHALLOW WILL NOT WORK
-  execute_process(
-    COMMAND ${CMAKE_COMMAND} -E cat "${CMAKE_CURRENT_SOURCE_PARENT_DIR}/third_party/aiter.txt"
-    OUTPUT_VARIABLE AITER_GIT_TAG
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-  )
+  aotriton_pin_field("${CMAKE_CURRENT_SOURCE_PARENT_DIR}/third_party/aiter.txt" ref AITER_GIT_TAG)
+  aotriton_pin_field("${CMAKE_CURRENT_SOURCE_PARENT_DIR}/third_party/aiter.txt" origin AITER_GIT_ORIGIN)
   # CAVEAT: FetchContent_Declare is buggy and unsuitable for our needs
   #         See https://stackoverflow.com/questions/78237952
   set(AITER_DIR "${AOTRITON_V2_BUILD_DIR}/aiter")
   if(NOT EXISTS "${AITER_DIR}/.git")
     execute_process(
       COMMAND ${GIT_EXECUTABLE} clone --depth 1 --branch ${AITER_GIT_TAG}
-      https://github.com/ROCm/aiter.git
+      ${AITER_GIT_ORIGIN}
       WORKING_DIRECTORY "${AOTRITON_V2_BUILD_DIR}"
       COMMAND_ERROR_IS_FATAL ANY
     )

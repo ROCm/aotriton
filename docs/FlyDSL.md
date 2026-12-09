@@ -42,9 +42,12 @@ three channels that version separately.
 
 | file | pins | used for |
 |---|---|---|
-| `third_party/flydsl-compiler.txt` | a pip requirement | the wheel: the compiler itself |
-| `third_party/flydsl-kernel.txt` | a git tag | a source tree supplying FlyDSL's shared kernel libraries |
-| `third_party/flydsl-llvm.txt` | a `git+<url>@<ref>` line, or nothing | the LLVM that wheel must be built against |
+| `third_party/flydsl-compiler.txt` | a PEP 508 requirement, `flydsl @ git+<url>@<ref>#<sha>` | the wheel: the compiler itself |
+| `third_party/flydsl-kernel.txt` | a PEP 508 requirement at a git tag, `flydsl @ git+<url>@<tag>` | a source tree supplying FlyDSL's shared kernel libraries (not pip-installed) |
+| `third_party/flydsl-llvm.txt` | `llvm @ git+<url>@<ref>#<sha>`, or nothing | the LLVM that wheel must be built against (`llvm` is a label, not an installable distribution) |
+
+Every pin under `third_party/` (these, `triton.txt`, `aiter.txt`) uses the same
+PEP 508 direct-reference syntax, parsed by `python/altwheel.py`.
 
 **The compiler is a wheel, not a source tree,** because FlyDSL bundles its own
 LLVM/MLIR: its `setup.py` wants a prebuilt bundled MLIR, so

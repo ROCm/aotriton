@@ -395,6 +395,34 @@ function(aotriton_altwheel_entry NAME OUT_MODE OUT_VALUE)
   set(${OUT_VALUE} "${_value}" PARENT_SCOPE)
 endfunction()
 
+# FIELD (origin, ref or sha) of the PEP 508 git requirement a third_party/*.txt
+# pin holds, read by python/altwheel.py like every other reader of these pins.
+# Needs the venv with the aotriton package installed, i.e. any use after the
+# pip install above.
+function(aotriton_pin_field PIN_FILE FIELD OUT)
+  file(STRINGS "${PIN_FILE}" _pin_lines ENCODING UTF-8)
+  set(_pin "")
+  foreach(_line IN LISTS _pin_lines)
+    string(STRIP "${_line}" _line)
+    if(_line AND NOT _line MATCHES "^#")
+      set(_pin "${_line}")
+      break()
+    endif()
+  endforeach()
+  if(NOT _pin)
+    message(FATAL_ERROR "[AOTriton] ${PIN_FILE} holds no requirement.")
+  endif()
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}"
+    -m aotriton.altwheel --requirement "${_pin}" --field ${FIELD}
+    OUTPUT_VARIABLE _out
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+  # Editing the pin reconfigures.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PIN_FILE}")
+  set(${OUT} "${_out}" PARENT_SCOPE)
+endfunction()
+
 # pip install a PEP 508 REQUIREMENT into VENV, producing OUTPUT.
 function(aotriton_pip_install_pep508)
   # PARSE_ARGV keeps a ";" of an environment marker inside REQUIREMENT.
@@ -616,8 +644,8 @@ if(NOT AOTRITON_NOIMAGE_MODE)
   ## flydsl-kernel.txt, same shape as third_party/aiter.txt. Supplies kernels/common
   ## and kernels/attention, which modules/flash/flyc/ imports and the wheel omits.
   find_package(Git REQUIRED)
-  file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/third_party/flydsl-kernel.txt" FLYDSL_GIT_TAG
-       LIMIT_COUNT 1 ENCODING UTF-8)
+  aotriton_pin_field("${CMAKE_CURRENT_LIST_DIR}/third_party/flydsl-kernel.txt" ref FLYDSL_GIT_TAG)
+  aotriton_pin_field("${CMAKE_CURRENT_LIST_DIR}/third_party/flydsl-kernel.txt" origin FLYDSL_GIT_ORIGIN)
   set(AOTRITON_FLYDSL_KERNEL_ROOT "${CMAKE_CURRENT_BINARY_DIR}/flydsl" CACHE PATH
       "Root of a FlyDSL source tree supplying kernels/common and kernels/attention. OPTIONAL: defaults to a shallow clone at the third_party/flydsl-kernel.txt tag, so no build has to set it. Point it at an existing checkout to build against local kernel changes.")
   if(AOTRITON_FLYDSL_KERNEL_ROOT STREQUAL "${CMAKE_CURRENT_BINARY_DIR}/flydsl")
@@ -625,7 +653,7 @@ if(NOT AOTRITON_NOIMAGE_MODE)
     if(NOT EXISTS "${AOTRITON_FLYDSL_KERNEL_ROOT}/.git")
       execute_process(
         COMMAND ${GIT_EXECUTABLE} clone --depth 1 --branch ${FLYDSL_GIT_TAG}
-        https://github.com/ROCm/FlyDSL.git flydsl
+        ${FLYDSL_GIT_ORIGIN} flydsl
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
         COMMAND_ERROR_IS_FATAL ANY)
     else()

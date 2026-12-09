@@ -1,1 +1,5 @@
-v0.4.2
+# The FlyDSL SOURCE TREE supplying kernels/common and kernels/attention (the compiler
+# wheel, flydsl-compiler.txt, ships none). Cloned shallow at this ref, which must be a
+# TAG (the update path fetches it with `git fetch tag`); not pip-installed. It is its own
+# pin: kernel source and compiler can diverge.
+flydsl @ git+https://github.com/ROCm/FlyDSL@v0.4.2

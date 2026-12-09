@@ -1,1 +1,2 @@
-v0.1.22
+# The aiter SOURCE TREE, cloned shallow at this ref, which must be a TAG; not pip-installed.
+aiter @ git+https://github.com/ROCm/aiter@v0.1.22

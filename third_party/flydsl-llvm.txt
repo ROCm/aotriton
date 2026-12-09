@@ -1,2 +1,4 @@
 # should be empty, fill it when upstream llvm is buggy
-git+https://github.com/ROCm/llvm-project@aotriton/0.16b/dev#c2051bb3139389de5f6f9559b0fc3ca2fc2b201b
+# Format: llvm @ git+<origin>@<branch or tag>#<40-digit sha1>. "llvm" is a label, not a
+# distribution pip can install: this file is a pin for .ci/build_llvm_tarball.sh.
+llvm @ git+https://github.com/ROCm/llvm-project@aotriton/0.16b/dev#c2051bb3139389de5f6f9559b0fc3ca2fc2b201b
