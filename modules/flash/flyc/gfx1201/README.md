@@ -133,6 +133,22 @@ lets causal types 1/2 be served as windows. Each iteration is handed its
 successor through the same piecewise map, so a prefetch fetches the tile the
 next iteration walks. dK/dV walks Q blocks instead (`run_q_blocks`).
 
+**Blocks that see nothing.** A block whose visited range is empty walks no
+tile and loads no resident operand: a forward or dQ Q block above the band
+(bottom-right causal or a window with Sq > Sk), a dK/dV KV block no query row
+sees (Sk > Sq top-left, left of a window), an empty sequence. The bodies cut
+the KV regions (dK/dV: the Q-block range) before the resident loads, and gate
+those loads on it (`flex_gemm.gate_live`): every lane's row falls to the
+tile's first one and reads as zeros, so a block fetches one row instead of
+BLOCK_M (dQ also skips LSE and Delta). The outputs keep the plain row gate:
+O = 0 and LSE = +inf, dQ = 0, dK = dV = 0. A gate rather than a branch keeps
+the prelude one scheduling region; the tile loops' ISA moves by a wait or a
+dual-issue pairing at most. Same results bit for bit; the dead Sq > Sk cells
+of the forward went from about 53% to 72-80% of attainable, dQ's from about
+42% to 66-78% (hd 224: 28 -> 46%). The dK/dV mirror measured flat, most likely
+because at the sweep's sizes the K and V rows it skips were served from the
+cache.
+
 **Hook slots.** Besides gfx942's hooks, a slot between a GEMM and the softmax
 takes a cross-wave LDS reduction: `softmax.reduce` (forward shards: S),
 `softmax_dq.reduce` (dQ shards: S + dP). Identity unless the body sets
