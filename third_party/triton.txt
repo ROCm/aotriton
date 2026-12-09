@@ -11,4 +11,4 @@
 #
 # CMake does not build Triton from source: give it a wheel
 # (-DAOTRITON_TRITON_WHEEL_PEP508=<wheel>), or have this file name a published one.
-triton @ git+https://github.com/ROCm/triton@aa3cf1a1601f19ac254946bf891a7c002803b30a
+triton @ git+https://github.com/ROCm/triton@aotriton/0.14/rc0#aa3cf1a1601f19ac254946bf891a7c002803b30a
