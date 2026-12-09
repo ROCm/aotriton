@@ -6,6 +6,7 @@ aotriton.altwheel (CMake's reader) and RootGenerator (the generator's)."""
 import re
 import subprocess
 import sys
+import warnings
 from argparse import Namespace
 from pathlib import Path
 
@@ -15,30 +16,45 @@ from aotriton import altwheel
 from aotriton.codegen.root import REL_PYTHON, RootGenerator
 
 WHL = '/w/triton-3.4.0-cp313-cp313-linux_x86_64.whl'
+GH = 'https://github.com/ROCm/triton'
+SHA = '0123456789abcdef0123456789abcdef01234567'
 MARKER = 'triton==3.9.0; python_version >= "3.10"'
 
 
 @pytest.mark.parametrize('raw, mode, value', [
-    (WHL, 'wheel', WHL),
-    ('rel/triton-3.4.0-cp313-cp313-linux_x86_64.whl', 'wheel', 'rel/triton-3.4.0-cp313-cp313-linux_x86_64.whl'),
+    (f'triton @ file://{WHL}', 'requirement', f'triton @ file://{WHL}'),
     ('python:/opt/venv/bin/python', 'python', '/opt/venv/bin/python'),
-    ('pep508:triton>=3.9', 'pep508', 'triton>=3.9'),
-    (f'pep508:{MARKER}', 'pep508', MARKER),
-    ('pep508:triton @ https://h/triton-3.9.0-cp313-cp313-linux_x86_64.whl',
-     'pep508',
+    ('triton>=3.9', 'requirement', 'triton>=3.9'),
+    (MARKER, 'requirement', MARKER),
+    ('triton @ https://h/triton-3.9.0-cp313-cp313-linux_x86_64.whl',
+     'requirement',
      'triton @ https://h/triton-3.9.0-cp313-cp313-linux_x86_64.whl'),
+    (f'triton @ git+{GH}@main#{SHA}', 'requirement', f'triton @ git+{GH}@main#{SHA}'),
 ])
 def test_entry_forms(raw, mode, value):
     entry = altwheel.parse_entry('v', raw)
     assert (entry.mode, entry.value) == (mode, value)
 
 
+@pytest.mark.parametrize('raw, value', [
+    (WHL, WHL),
+    ('rel/triton-3.4.0-cp313-cp313-linux_x86_64.whl', 'rel/triton-3.4.0-cp313-cp313-linux_x86_64.whl'),
+    ('triton-3.4.0-cp313-cp313-linux_x86_64.whl', 'triton-3.4.0-cp313-cp313-linux_x86_64.whl'),
+    ('pep508:triton>=3.9', 'triton>=3.9'),
+    (f'pep508:{MARKER}', MARKER),
+])
+def test_entry_deprecated_forms(raw, value):
+    with pytest.warns(DeprecationWarning, match='deprecated'):
+        entry = altwheel.parse_entry('v', raw)
+    assert (entry.mode, entry.value) == ('requirement', value)
+
+
 @pytest.mark.parametrize('name, raw, message', [
-    ('v', 'triton==3.9.0', 'pep508:triton==3.9.0'),
-    ('v', '/w/triton.tar.gz', '.whl'),
+    ('v', '/w/triton.tar.gz', 'PEP 508'),
     ('v', 'python:bin/python', 'absolute'),
     ('v', 'pep508:/w/x.whl', 'PEP 508'),
     ('v', 'pep508:', 'PEP 508'),
+    ('v', 'triton @ file:rel/x.whl', 'absolute'),
     ('v', ['a.whl'], 'expected a string'),
     ('a/b', WHL, 'name'),
 ])
@@ -60,14 +76,15 @@ def _cli(*args):
 
 
 def test_cli(tmp_path):
-    path = _config(tmp_path, {'default': WHL, 'm': f'pep508:{MARKER}'})
+    path = _config(tmp_path, {'default': f'triton @ file://{WHL}', 'm': MARKER})
     assert _cli(path).stdout == 'default;m'
-    assert _cli(path, '--venv', 'm', '--field', 'mode').stdout == 'pep508'
+    assert _cli(path, '--venv', 'm', '--field', 'mode').stdout == 'requirement'
     assert _cli(path, '--venv', 'm', '--field', 'value').stdout == MARKER
+    assert _cli(path, '--venv', 'm').stdout == MARKER
     missing = _cli(path, '--venv', 'nope')
     assert missing.returncode != 0 and 'venvs.nope' in missing.stderr
-    bad = _cli(_config(tmp_path, {'default': 'triton==3.9.0'}))
-    assert bad.returncode != 0 and 'pep508:triton==3.9.0' in bad.stderr
+    bad = _cli(_config(tmp_path, {'default': '/w/triton.tar.gz'}))
+    assert bad.returncode != 0 and 'PEP 508' in bad.stderr
 
 
 def _load(tmp_path, monkeypatch, venvs):
@@ -82,8 +99,8 @@ def test_root_mapping(tmp_path, monkeypatch):
     gen = _load(tmp_path,
                 monkeypatch,
                 {'default': 'python:/opt/py/bin/python',
-                 'w': WHL,
-                 'p': 'pep508:triton>=3.9'})
+                 'w': f'triton @ file://{WHL}',
+                 'p': 'triton>=3.9'})
     main = tmp_path / 'venv' / REL_PYTHON
     altvenvs = tmp_path / 'build' / 'altvenvs'
     assert gen._venvpython == {'default': Path('/opt/py/bin/python'),
@@ -94,22 +111,25 @@ def test_root_mapping(tmp_path, monkeypatch):
 
 
 def test_root_default_falls_back_to_main_venv(tmp_path, monkeypatch):
-    gen = _load(tmp_path, monkeypatch, {'w': WHL})
+    gen = _load(tmp_path, monkeypatch, {'w': f'triton @ file://{WHL}'})
     assert gen._venvpython['default'] == gen._main_python == tmp_path / 'venv' / REL_PYTHON
 
 
-def test_root_rejects_bare_pin(tmp_path, monkeypatch):
-    with pytest.raises(ValueError, match='pep508:'):
-        _load(tmp_path, monkeypatch, {'default': 'triton==3.9.0'})
+def test_root_accepts_bare_requirement(tmp_path, monkeypatch):
+    gen = _load(tmp_path, monkeypatch, {'default': 'triton==3.9.0'})
+    assert gen._venvpython['default'] == tmp_path / 'build' / 'altvenvs' / 'default' / REL_PYTHON
+
+
+def test_root_rejects_bare_non_requirement(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match='PEP 508'):
+        _load(tmp_path, monkeypatch, {'default': '/w/triton.tar.gz'})
 
 
 # --- PEP 508 requirements: parse_requirement / parse_git_requirement / CLI ---
 # Every case runs with `packaging` and with the stdlib fallback
 # (ALTWHEEL_FORCE_FALLBACK=1, used by hosts without python3-packaging).
 
-SHA = '0123456789abcdef0123456789abcdef01234567'
 SHA2 = 'fedcba9876543210fedcba9876543210fedcba98'
-GH = 'https://github.com/ROCm/triton'
 
 
 @pytest.fixture(params=['packaging', 'fallback'])
@@ -238,3 +258,66 @@ def test_script_reads_config_without_yaml_import_at_load(tmp_path):
     path = _config(tmp_path, {'default': WHL})
     out = _script(path, '--venv', 'default')
     assert (out.returncode, out.stdout) == (0, WHL)
+
+
+# --- the source format (.ci/AltWheelExample.yaml) ---
+
+def _source(raw):
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        e = altwheel.parse_source_entry(raw)
+    return e.commit, e.origin, e.pat_environ, e.requirement
+
+
+@pytest.mark.parametrize('raw, expected', [
+    (None, ('', '', '', '')),
+    (f'triton @ git+{GH}@main#{SHA}', (SHA, GH, '', '')),
+    (f'triton @ git+{GH}@{SHA}', (SHA, GH, '', '')),
+    ({'pep508': f'triton @ git+{GH}@main#{SHA}', 'pat_environ': 'GITHUB_TOKEN'}, (SHA, GH, 'GITHUB_TOKEN', '')),
+    ('triton==3.9.0', ('', '', '', 'triton==3.9.0')),
+    ({'pep508': 'triton==3.9.0'}, ('', '', '', 'triton==3.9.0')),
+    ('triton @ file:///w/triton-3.9.0-cp313-cp313-linux_x86_64.whl',
+     ('', '', '', 'triton @ file:///w/triton-3.9.0-cp313-cp313-linux_x86_64.whl')),
+    # deprecated spellings
+    (SHA, (SHA, '', '', '')),
+    ({'hash': SHA, 'origin': GH, 'pat_environ': 'T'}, (SHA, GH, 'T', '')),
+])
+def test_source_entry(raw, expected):
+    assert _source(raw) == expected
+
+
+@pytest.mark.parametrize('raw, message', [
+    (f'triton @ git+{GH}@main', 'does not pin a commit'),
+    ({'pep508': 'triton==3.9.0', 'pat_environ': 'T'}, 'only applies to a git+'),
+    ({'pep508': 'triton==3.9.0', 'hash': SHA}, 'cannot be combined'),
+    ({'pep508': 'triton==3.9.0', 'typo': 1}, 'unknown key'),
+    ({'origin': GH}, 'expected "pep508"'),
+    ({'pep508': '/w/x.whl'}, 'PEP 508'),
+    (['a'], 'expected a requirement string or a map'),
+])
+def test_source_entry_errors(raw, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        altwheel.parse_source_entry(raw)
+
+
+def test_source_entry_deprecations():
+    for raw in (SHA, {'hash': SHA, 'origin': GH}):
+        with pytest.warns(DeprecationWarning, match='deprecated'):
+            altwheel.parse_source_entry(raw)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        altwheel.parse_source_entry(f'triton @ git+{GH}@main#{SHA}')
+
+
+def test_source_entry_cli():
+    import json
+    entry = json.dumps({'pep508': f'triton @ git+{GH}@main#{SHA}', 'pat_environ': 'T'})
+    for field, expected in [('commit', SHA), ('origin', GH), ('pat_environ', 'T'), ('requirement', '')]:
+        out = _script('--source_entry', entry, '--field', field)
+        assert (out.returncode, out.stdout) == (0, expected), field
+    assert _script('--source_entry', 'null', '--field', 'commit').stdout == ''
+    bad = _script('--source_entry', json.dumps(f'triton @ git+{GH}@main'), '--field', 'commit')
+    assert bad.returncode != 0 and 'does not pin a commit' in bad.stderr
+    assert _script('--source_entry', 'not json', '--field', 'commit').returncode != 0
+    assert 'deprecated' not in _script('--source_entry', json.dumps(SHA), '--field', 'commit').stderr
+    assert 'deprecated' in _script('--source_entry', json.dumps(SHA), '--field', 'commit', '--warn').stderr

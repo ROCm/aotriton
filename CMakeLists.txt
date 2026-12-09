@@ -376,7 +376,8 @@ execute_process(COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_
 execute_process(COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}" -m pip install "${CMAKE_CURRENT_LIST_DIR}"
   COMMAND_ERROR_IS_FATAL ANY)
 
-# Read venvs.<NAME> of the altwheel config: MODE is wheel, python or pep508.
+# Read venvs.<NAME> of the altwheel config: MODE is python or requirement (a PEP 508
+# requirement, which includes a `triton @ file:///...whl` wheel).
 # One call per field, so a ';' in VALUE never passes through a CMake list.
 function(aotriton_altwheel_entry NAME OUT_MODE OUT_VALUE)
   foreach(_field mode value)
@@ -455,7 +456,7 @@ else()
     aotriton_altwheel_entry(default ALT_DEFAULT_MODE ALT_DEFAULT_VALUE)
   endif()
 
-  if(AOTRITON_TRITON_WHEEL_PEP508 OR ALT_DEFAULT_MODE STREQUAL "pep508")
+  if(AOTRITON_TRITON_WHEEL_PEP508 OR ALT_DEFAULT_MODE STREQUAL "requirement")
     if(AOTRITON_TRITON_WHEEL_PEP508)
       set(_triton_req "${AOTRITON_TRITON_WHEEL_PEP508}")
     else()
@@ -465,11 +466,6 @@ else()
                                 VENV "${VENV_DIR}"
                                 REQUIREMENT "${_triton_req}"
                                 STAMP "${CMAKE_CURRENT_BINARY_DIR}/triton_wheel_pep508.txt")
-  elseif(ALT_DEFAULT_MODE STREQUAL "wheel")
-    add_custom_command(OUTPUT "${AOTRITON_TRITON_SO}"
-      COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}" -m pip install "${ALT_DEFAULT_VALUE}"
-      VERBATIM
-    )
   elseif(ALT_DEFAULT_MODE STREQUAL "python")
     # Kernels compile with that interpreter; the alt-venv loop below checks it.
     message(STATUS "[AOTriton] .venvs.default is python:${ALT_DEFAULT_VALUE}, no Triton installed into ${VENV_DIR}")
@@ -541,17 +537,10 @@ if(NOT AOTRITON_NOIMAGE_MODE AND AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE)
       OUTPUT_VARIABLE ALT_VENV_SITE
       COMMAND_ERROR_IS_FATAL ANY)
     set(AOTRITON_TRITON_SO "${ALT_VENV_SITE}/${VENV_REL_TRITON}")
-    if(ALT_VENV_MODE STREQUAL "pep508")
-      aotriton_pip_install_pep508(OUTPUT "${AOTRITON_TRITON_SO}"
-                                  VENV "${ALT_VENV_DIR}"
-                                  REQUIREMENT "${ALT_VENV_VALUE}"
-                                  STAMP "${CMAKE_CURRENT_BINARY_DIR}/altvenvs/${ALT_VENV_NAME}.pep508.txt")
-    else()
-      add_custom_command(OUTPUT "${AOTRITON_TRITON_SO}"
-        COMMAND "${ALT_VENV_BIN_PYTHON}" -m pip install "${ALT_VENV_VALUE}"
-        VERBATIM
-      )
-    endif()
+    aotriton_pip_install_pep508(OUTPUT "${AOTRITON_TRITON_SO}"
+                                VENV "${ALT_VENV_DIR}"
+                                REQUIREMENT "${ALT_VENV_VALUE}"
+                                STAMP "${CMAKE_CURRENT_BINARY_DIR}/altvenvs/${ALT_VENV_NAME}.pep508.txt")
     LIST(APPEND ALL_TRITON_SOS "${AOTRITON_TRITON_SO}")
   endforeach()
 endif(NOT AOTRITON_NOIMAGE_MODE AND AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE)

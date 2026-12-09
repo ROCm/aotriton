@@ -16,9 +16,11 @@ parse_requirement().
 """
 
 import argparse
+import json
 import os
 import re
 import sys
+import warnings
 from dataclasses import dataclass
 from pathlib import PurePath
 
@@ -37,9 +39,9 @@ _NAME_RE = re.compile(r'[A-Za-z0-9_.+-]+')
 @dataclass(frozen=True)
 class VenvEntry:
     name: str
-    # 'wheel': value is a wheel path; installed into a fresh venv.
+    # 'requirement': value is a PEP 508 requirement ("triton @ file:///abs/x.whl",
+    #                "triton==3.9.0", ...); pip-installed into a fresh venv.
     # 'python': value is an existing interpreter; nothing is installed.
-    # 'pep508': value is a pip requirement; installed into a fresh venv.
     mode: str
     value: str
 
@@ -169,7 +171,17 @@ def parse_git_requirement(text: str) -> GitRequirement:
     return GitRequirement(req.name, origin, ref, sha)
 
 
+def _deprecated(message):
+    warnings.warn(message, DeprecationWarning, stacklevel=3)
+
+
 def parse_entry(name, raw) -> VenvEntry:
+    """One venvs.<name> entry of the resolved config.
+
+    `python:<interpreter>`, or a PEP 508 requirement. Pre-PEP 508 spellings
+    still read, with a DeprecationWarning: a bare `<path>.whl` and the
+    `pep508:<requirement>` prefix.
+    """
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
         raise ValueError(f'altwheel venv name {name!r} must match {_NAME_RE.pattern}')
     if not isinstance(raw, str):
@@ -181,22 +193,111 @@ def parse_entry(name, raw) -> VenvEntry:
             raise ValueError(f'altwheel venv {name!r}: {PYTHON_PREFIX} needs an absolute '
                              f'interpreter path, got {python!r}')
         return VenvEntry(name, 'python', python)
-    if raw.startswith(PEP508_PREFIX):
-        req = raw[len(PEP508_PREFIX):].strip()
-        try:
-            parse_requirement(req)
-        except ValueError as e:
+    legacy_prefix = raw.startswith(PEP508_PREFIX)
+    text = raw[len(PEP508_PREFIX):].strip() if legacy_prefix else raw.strip()
+    try:
+        req = parse_requirement(text)
+    except ValueError as e:
+        if not legacy_prefix and text.endswith('.whl'):
+            _deprecated(f'altwheel venv {name!r}: a bare wheel path is deprecated, write '
+                        f'"triton @ file://<absolute path>"')
+            return VenvEntry(name, 'requirement', text)
+        if legacy_prefix:
             raise ValueError(f'altwheel venv {name!r}: {e}') from e
-        return VenvEntry(name, 'pep508', req)
-    if not raw.endswith('.whl'):
-        raise ValueError(f'altwheel venv {name!r}: a bare entry must be a .whl path, got '
-                         f'{raw!r}. Write a pip requirement as "{PEP508_PREFIX}{raw}".')
-    return VenvEntry(name, 'wheel', raw)
+        raise ValueError(f'altwheel venv {name!r}: expected a PEP 508 requirement '
+                         f'(e.g. "triton @ file:///abs/x.whl" or "triton==3.9.0") or '
+                         f'"{PYTHON_PREFIX}<interpreter>", got {raw!r}: {e}') from e
+    if legacy_prefix:
+        _deprecated(f'altwheel venv {name!r}: the "{PEP508_PREFIX}" prefix is deprecated, '
+                    f'write the requirement bare')
+    elif req.url is None and text.endswith('.whl'):
+        # A wheel file name is also a valid requirement name: a path, not a pin.
+        _deprecated(f'altwheel venv {name!r}: a bare wheel path is deprecated, write '
+                    f'"triton @ file://<absolute path>"')
+    if req.url is not None and req.url.startswith('file:') and not req.url.startswith(('file:///', 'file://localhost/')):
+        raise ValueError(f'altwheel venv {name!r}: a file: URL needs an absolute path '
+                         f'(file:///...), got {req.url!r}')
+    return VenvEntry(name, 'requirement', text)
 
 
 def parse_venvs(d: dict) -> dict[str, VenvEntry]:
     venvs = d.get('venvs') or {}
     return {name: parse_entry(name, raw) for name, raw in venvs.items()}
+
+
+# --- the source format (.ci/AltWheelExample.yaml), read before any wheel exists ---
+
+_SOURCE_KEYS = ('pep508', 'pat_environ', 'hash', 'origin')
+
+
+@dataclass(frozen=True)
+class SourceEntry:
+    """What the wheel-building scripts need to know about one source entry.
+
+    Exactly one of `commit` and `requirement` is set (both empty for an absent
+    entry): a Triton commit to build from `origin`, or a requirement for
+    `pip wheel` to fetch or build.
+    """
+    commit: str = ''
+    origin: str = ''
+    pat_environ: str = ''
+    requirement: str = ''
+
+
+def parse_source_entry(raw, name=None) -> SourceEntry:
+    """One venvs.<name> entry of the source format.
+
+    - a PEP 508 string: `triton @ git+<origin>@<ref>#<sha1>` (built from that
+      commit) or any other requirement (`triton==3.9.0`, fetched by pip);
+    - a map `{pep508: <requirement>, pat_environ: <ENV VAR>}`; pat_environ names
+      the variable holding a GitHub PAT for a git+ origin;
+    - deprecated, still read: a bare 40-digit commit hash, and the map
+      `{hash, origin, pat_environ}`.
+
+    A git+ entry must pin the commit (`@<sha1>` or `#<sha1>`): the wheel cache
+    is keyed on it, so it has to be known before the mirror is touched.
+    """
+    if raw is None:
+        return SourceEntry()
+    where = f'altwheel venv {name!r}' if name else 'altwheel source entry'
+    if isinstance(raw, str):
+        raw = {'pep508': raw}
+        if _SHA_RE.fullmatch(raw['pep508'].strip()):
+            raw = {'hash': raw['pep508'].strip()}
+    if not isinstance(raw, dict):
+        raise ValueError(f'{where}: expected a requirement string or a map, got {raw!r}')
+    unknown = sorted(set(raw) - set(_SOURCE_KEYS))
+    if unknown:
+        raise ValueError(f'{where}: unknown key(s) {unknown}; expected {list(_SOURCE_KEYS)}')
+    pat_environ = raw.get('pat_environ') or ''
+    if 'pep508' in raw:
+        if 'hash' in raw or 'origin' in raw:
+            raise ValueError(f'{where}: "pep508" cannot be combined with "hash"/"origin"; '
+                             f'the requirement carries both')
+        text = raw['pep508']
+        try:
+            req = parse_requirement(text)
+            is_git = req.url is not None and req.url.startswith('git+')
+            git = parse_git_requirement(text) if is_git else None
+        except ValueError as e:
+            raise ValueError(f'{where}: {e}') from e
+        if git is None:
+            if pat_environ:
+                raise ValueError(f'{where}: pat_environ only applies to a git+ requirement, '
+                                 f'not {text!r}')
+            return SourceEntry(requirement=text.strip())
+        if git.sha is None:
+            raise ValueError(f'{where}: {text!r} does not pin a commit. Write '
+                             f'"{git.name} @ git+{git.origin}@{git.ref}#<40-digit sha1>"; the wheel '
+                             f'cache is keyed on the commit')
+        return SourceEntry(commit=git.sha, origin=git.origin, pat_environ=pat_environ)
+    commit = raw.get('hash') or ''
+    if not isinstance(commit, str) or not commit or re.search(r'\s', commit):
+        raise ValueError(f'{where}: expected "pep508", or the deprecated "hash"')
+    origin = raw.get('origin') or ''
+    _deprecated(f'{where}: "hash"/"origin" is deprecated, write '
+                f'"triton @ git+{origin or "<origin>"}@{commit}"')
+    return SourceEntry(commit=commit, origin=origin, pat_environ=pat_environ)
 
 
 def load(path) -> dict:
@@ -207,6 +308,7 @@ def load(path) -> dict:
 
 _REQUIREMENT_FIELDS = ['name', 'url', 'specifier', 'marker', 'origin', 'ref', 'sha']
 _VENV_FIELDS = ['mode', 'value']
+_SOURCE_FIELDS = ['commit', 'origin', 'pat_environ', 'requirement']
 
 
 def parse():
@@ -217,19 +319,41 @@ def parse():
     p.add_argument('--requirement', default=None,
                    help='a PEP 508 requirement instead of a config; without --field or '
                         '--is_git, only validate it')
-    p.add_argument('--field', choices=_VENV_FIELDS + _REQUIREMENT_FIELDS[:], default=None,
+    p.add_argument('--source_entry', default=None,
+                   help='a venvs.<name> entry of the SOURCE format, as JSON (yq -o=json -I=0); '
+                        'needs --field commit, origin, pat_environ or requirement (empty if not '
+                        'applicable). Errors on an invalid entry.')
+    p.add_argument('--warn', action='store_true', help='with --source_entry: show deprecation warnings')
+    p.add_argument('--field', choices=sorted(set(_VENV_FIELDS + _REQUIREMENT_FIELDS + _SOURCE_FIELDS)), default=None,
                    help='venv entry: mode or value (default value). requirement: name, url, '
                         'specifier, marker, or for a git+ one origin, ref, sha (empty if absent)')
     p.add_argument('--is_git', action='store_true',
                    help='with --requirement: exit status 0 iff it is a git+ direct reference')
     args = p.parse_args()
-    if (args.config is None) == (args.requirement is None):
-        p.error('give exactly one of a config file or --requirement')
+    given = [x for x in (args.config, args.requirement, args.source_entry) if x is not None]
+    if len(given) != 1:
+        p.error('give exactly one of a config file, --requirement or --source_entry')
+    if args.source_entry is not None:
+        if args.field not in _SOURCE_FIELDS:
+            p.error(f'--source_entry needs --field {"/".join(_SOURCE_FIELDS)}')
+    elif args.field in ('commit', 'pat_environ', 'requirement') or args.warn:
+        p.error('--warn and the fields commit, pat_environ, requirement need --source_entry')
     if args.config is not None and (args.is_git or args.field in _REQUIREMENT_FIELDS):
         p.error('--is_git and the requirement fields need --requirement')
     if args.requirement is not None and (args.venv is not None or args.field in _VENV_FIELDS):
         p.error('--venv, mode and value need a config file')
     return args
+
+
+def _main_source_entry(args):
+    try:
+        raw = json.loads(args.source_entry)
+        with warnings.catch_warnings():
+            warnings.simplefilter('default' if args.warn else 'ignore')
+            entry = parse_source_entry(raw)
+    except (ValueError, TypeError) as e:   # json.JSONDecodeError is a ValueError
+        sys.exit(str(e))
+    print(getattr(entry, args.field), end='')
 
 
 def _main_requirement(args):
@@ -253,6 +377,10 @@ def main():
     if args.requirement is not None:
         _main_requirement(args)
         return
+    if args.source_entry is not None:
+        _main_source_entry(args)
+        return
+    warnings.simplefilter('default')
     try:
         venvs = parse_venvs(load(args.config))
     except ValueError as e:
