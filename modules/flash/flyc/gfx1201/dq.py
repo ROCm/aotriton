@@ -63,7 +63,7 @@ from dataclasses import dataclass
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu
+from flydsl.expr import const_expr, gpu, rocdl
 from flydsl.expr.typing import Vector as Vec
 
 import fmha_utils as fmha
@@ -117,6 +117,7 @@ class DqTraits:
     sched_strategy: str
     philox_width: int
     sm_scale: float
+    q_heads: int             # GQA head packing: query heads per block, `head_rows` rows each
 
     @property
     def slice(self):
@@ -126,6 +127,16 @@ class DqTraits:
     @property
     def block_m(self):
         return MMA * (self.num_waves // self.shards)
+
+    @property
+    def head_rows(self):
+        """Q rows per head: the row tile the grid, the KV regions and the masks see."""
+        return self.block_m // self.q_heads
+
+    @property
+    def tiles_per_head(self):
+        """Q row sub-tiles (of `shards` waves each) per head."""
+        return self.num_waves // self.shards // self.q_heads
 
     def gemms(self):
         """(S, dP, dQ): K at LDS 0, V after it, then K^T if loaded transposed."""
@@ -194,6 +205,9 @@ def dq_traits(meta, knobs):
     assert knobs.kt_lds_layout in ("scalar", "transposed"), knobs.kt_lds_layout
     assert knobs.kv_prefetch_dist in (0, 1), knobs.kv_prefetch_dist
     assert knobs.bias_prefetch_dist in (0, 1), knobs.bias_prefetch_dist
+    q_heads = knobs.q_heads_per_block
+    assert q_heads >= 1 and q_heads & (q_heads - 1) == 0 and (num_waves // shards) % q_heads == 0, (
+        f"q_heads_per_block {q_heads} must be a power of two dividing the {num_waves // shards} Q row sub-tiles")
     block_size = knobs.flat_work_group_size or num_waves * WAVE
     assert block_size == num_waves * WAVE, f"flat_work_group_size {block_size} contradicts {num_waves} waves"
     assert not (meta.bias and meta.causal), "bias and causal are mutually exclusive, as in the forward"
@@ -222,7 +236,8 @@ def dq_traits(meta, knobs):
                   fp_mode=knobs.fp_mode,
                   sched_strategy="" if knobs.sched_strategy is None else knobs.sched_strategy,
                   philox_width=knobs.philox_width,
-                  sm_scale=sm_scale)
+                  sm_scale=sm_scale,
+                  q_heads=q_heads)
     assert tr.lds_elems * 2 <= LDS_BYTES, (f"LDS tile is {tr.lds_elems * 2} B, over the 64 KiB workgroup cap "
                                            f"(head dim {hd}, BLOCK_N {block_n}, {num_waves} waves, "
                                            f"{shards} shards, kt_lds_layout {knobs.kt_lds_layout!r})")
@@ -240,6 +255,7 @@ def build_dq_module_primary(meta, knobs):
     elem = flex_gemm.elem_type(tr.dtype)
     block_n = tr.block_n
     block_m = tr.block_m
+    head_rows = tr.head_rows
     shards = tr.shards
     lds_elems = tr.lds_elems
     # Python objects the kernel captures: built here, not in the kernel, where
@@ -356,7 +372,16 @@ def build_dq_module_primary(meta, knobs):
         lanes = flex_gemm.Lane(tr.dtype, lane)
         q_tile_in_block = wave_id // shards
         shard_id = wave_id % shards
-        wave_q_offset = q_tile_in_block * MMA
+        if const_expr(tr.q_heads > 1):
+            # GQA head packing: Q row sub-tile t serves head slot t //
+            # tiles_per_head of the block's heads (head-major), its rows from
+            # (t % tiles_per_head) * 16 of that head's row tile. The slot is
+            # wave-uniform: readfirstlane keeps the head's addresses scalar.
+            _slot = rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(q_tile_in_block // tr.tiles_per_head))
+            head_slot = fx.Index(fx.Int32(_slot))
+            wave_q_offset = (q_tile_in_block % tr.tiles_per_head) * MMA
+        else:
+            wave_q_offset = q_tile_in_block * MMA
         # The wave's head-dim slice: S's and dP's contraction columns (Q, dO,
         # K, V) and dQ's output columns (K^T, the store) alike.
         shard_off = shard_id * fx.Index(tr.slice)
@@ -369,12 +394,24 @@ def build_dq_module_primary(meta, knobs):
                                   num_head_k,
                                   max_seqlen_k,
                                   2 * tr.head_dim * 2)
-        head_q, q_tile_idx = utils.grid_q_tile(num_head_q,
-                                               max_seqlen_q,
-                                               block_m,
-                                               lpt=tr.lpt_tile_order,
-                                               renumber=_renumber)
-        start_q = q_tile_idx * block_m
+        if const_expr(tr.q_heads > 1):
+            # The grid's head axis counts groups of q_heads heads (of one KV
+            # head: the host checks that the GQA ratio is a multiple), and its
+            # tiles are head_rows rows of each.
+            _head_grp, q_tile_idx = utils.grid_q_tile(fx.Int32(num_head_q) >> fx.Int32(tr.q_heads.bit_length() - 1),
+                                                      max_seqlen_q,
+                                                      head_rows,
+                                                      lpt=tr.lpt_tile_order,
+                                                      renumber=_renumber)
+            _head0 = _head_grp * tr.q_heads
+            head_q = _head0 + head_slot
+        else:
+            head_q, q_tile_idx = utils.grid_q_tile(num_head_q,
+                                                   max_seqlen_q,
+                                                   block_m,
+                                                   lpt=tr.lpt_tile_order,
+                                                   renumber=_renumber)
+        start_q = q_tile_idx * head_rows
 
         # Under varlen the grid's Q extent is Max_seqlen_q's, so whole blocks
         # land past a short sequence. Their Q base is clamped too: it folds into
@@ -383,7 +420,11 @@ def build_dq_module_primary(meta, knobs):
         _q_start_addr = fx.Index(start_q if _alive else fx.Index(0))
 
         # GQA: query heads share a KV head in groups of num_head_q / num_head_k.
-        head_k = head_q // (fx.Index(num_head_q) // fx.Index(num_head_k))
+        if const_expr(tr.q_heads > 1):
+            # From the block's first head: block-uniform, as the K/V tiles are.
+            head_k = _head0 // (fx.Index(num_head_q) // fx.Index(num_head_k))
+        else:
+            head_k = head_q // (fx.Index(num_head_q) // fx.Index(num_head_k))
 
         # K's and V's cooperative-load plans: this thread's first (row, column).
         k_load_plan = gemm_load_plan(sg, tid)
@@ -453,7 +494,7 @@ def build_dq_module_primary(meta, knobs):
                                                seqlen_k_i32,
                                                ctx.window_left,
                                                ctx.window_right,
-                                               block_m,
+                                               head_rows,
                                                block_n,
                                                _alive)
             regions = flex_gemm.KvRegions.band(_r, fx.Index(_r.n_left + _r.n_right))
@@ -735,7 +776,11 @@ def build_dq_module_primary(meta, knobs):
     ):
         # Every sequence gets Max_seqlen_q's worth of Q tiles; short ones exit empty.
         nseq_idx = fx.Index(num_seqlens if num_seqlens != fx.Int32(0) else batch_size)
-        num_q_tiles = (fx.Index(max_seqlen_q) + block_m - 1) // block_m
+        num_q_tiles = (fx.Index(max_seqlen_q) + head_rows - 1) // head_rows
+        if const_expr(tr.q_heads > 1):
+            grid_heads = fx.Index(num_head_q) // tr.q_heads
+        else:
+            grid_heads = fx.Index(num_head_q)
         launcher = bwd_dq_kernel(Q,
                                  K,
                                  V,
@@ -787,7 +832,7 @@ def build_dq_module_primary(meta, knobs):
                                  stride_db_head,
                                  stride_db_seq_q,
                                  value_attrs=fmha.kernel_attrs(tr.block_size, sched_strategy=tr.sched_strategy))
-        launcher.launch(grid=(fx.Index(num_head_q), num_q_tiles, nseq_idx),
+        launcher.launch(grid=(grid_heads, num_q_tiles, nseq_idx),
                         block=(tr.block_size, 1, 1),
                         stream=stream)
 
@@ -798,4 +843,5 @@ def build_dq_module_primary(meta, knobs):
                                dropout=tr.dropout,
                                padded_head=tr.padded,
                                sm_scale=tr.sm_scale,
-                               block_m=block_m)
+                               block_m=block_m,
+                               q_heads_per_block=tr.q_heads)

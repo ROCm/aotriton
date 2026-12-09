@@ -611,6 +611,8 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "BwdDqKnobs | None" = None
         s = replace(s, zero_dq_slack=default_zero_dq_slack(hd))
     if s.flat_work_group_size is None:
         s = replace(s, flat_work_group_size=32 * s.num_waves)
+    if s.q_heads_per_block is None:
+        s = replace(s, q_heads_per_block=1)
     # `block_m`, `num_waves` and `shards` state one fact twice over, so they
     # must agree. A caller who pins only `block_m` gets the wave count that
     # goes with it, at whatever shard count is in force.
@@ -624,6 +626,9 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "BwdDqKnobs | None" = None
                 f"({s.num_waves}) / shards ({s.shards}); one wave owns 16 rows "
                 f"of one head-dim shard"
             )
+    # GQA head packing: whole Q row sub-tiles per head (the forward's check).
+    from .tuning_fwd import check_head_packing
+    check_head_packing(s.q_heads_per_block, s.block_m, _ROWS_PER_WAVE)
     return s.with_flyc_fields()
 
 

@@ -104,9 +104,11 @@ FlycBwdDqContext::grid_calculator() const {
     throw std::runtime_error("flyc dq grid_calculator: missing 'block_m' in perf()");
   }
   const auto block_m = static_cast<uint32_t>(*block_m_opt);
+  // GQA head packing, as in the forward.
+  const auto q_heads = flyc_q_heads_per_block(perf(), params->num_head_q, params->num_head_k, "flyc dq");
   const auto num_q_tiles =
-      AOTRITON_NS::cdiv<uint32_t>(static_cast<uint32_t>(params->max_seqlen_q), block_m);
-  const auto num_head_q = static_cast<uint32_t>(params->num_head_q);
+      AOTRITON_NS::cdiv<uint32_t>(static_cast<uint32_t>(params->max_seqlen_q), block_m / q_heads);
+  const auto num_head_q = static_cast<uint32_t>(params->num_head_q) / q_heads;
   const auto nseq_idx = static_cast<uint32_t>(row.nseq_idx());
 
   switch (axis_order) {

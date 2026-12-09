@@ -79,6 +79,12 @@ class FmhaKnobs(FlycQKnobs):
     # would renumber it (`utils.unless_bias_pitch_aliases`). Inert without a
     # bias.
     bias_pitch_head_fastest: bool | None = None
+    # GQA head packing: a block serves this many query heads of one KV group,
+    # `block_m / q_heads_per_block` rows each (wave w on head w // (waves / q_heads_per_block)),
+    # and the grid has `num_head_q / q_heads_per_block` head slots. `block_m` stays
+    # the block's rows, so the wave count does not move. The main body only;
+    # a call's GQA ratio must be a multiple (`host.check_head_packing`).
+    q_heads_per_block: int | None = None
 
     # Every body of the kernel (`fwd.py`, `fwd_narrow.py`, `fwd_sharded.py`)
     # has this name and parameter list; AOT reads the launch arguments from
@@ -133,6 +139,10 @@ class BwdDqKnobs(FlycQKnobs):
     # are Q tiles of one head (`utils.grid_q_tile`) when one batch entry's K
     # and V exceed this many bytes (a run-time test); 0 always, negative never.
     tile_fastest_kv_bytes: int | None = None
+    # GQA head packing, the forward's (`FmhaKnobs.q_heads_per_block`): a block
+    # serves this many query heads of one KV group, `block_m / q_heads_per_block`
+    # rows each.
+    q_heads_per_block: int | None = None
 
     FLYC_SOURCE = "gfx1201/dq.py"
     FLYC_KERNEL_NAME = "bwd_dq_kernel"

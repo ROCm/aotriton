@@ -165,6 +165,9 @@ def sharded_traits(meta, knobs):
     assert knobs.k_prefetch_dist == 1 and knobs.v_prefetch_dist == 1 and v_layout == "transposed", (
         f"the sharded body is the prefetching, transposed-V schedule: k_prefetch_dist="
         f"{knobs.k_prefetch_dist} v_prefetch_dist={knobs.v_prefetch_dist} v_lds_layout={v_layout}")
+    assert knobs.q_heads_per_block in (None, 1), (
+        f"GQA head packing is the main body's: the sharded body serves one head, got "
+        f"q_heads_per_block={knobs.q_heads_per_block}")
     assert knobs.row_subtiles == 1, f"the sharded body runs one row sub-tile per wave, got {knobs.row_subtiles}"
     shards = resolve_shards(hd, vo_width, block_n) if knobs.shards is None else knobs.shards
     chunks = vo_chunks(vo_width, block_n, shards)

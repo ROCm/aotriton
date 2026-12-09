@@ -558,7 +558,21 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "FmhaKnobs | None" = None)
         s = replace(s, bias_pair_read=default_bias_pair_read(hd, meta.bias))
     if s.bias_pitch_head_fastest is None:
         s = replace(s, bias_pitch_head_fastest=default_bias_pitch_head_fastest(hd, meta.bias))
+    if s.q_heads_per_block is None:
+        s = replace(s, q_heads_per_block=1)
+    check_head_packing(s.q_heads_per_block, s.block_m, _ROWS_PER_Q_TILE * s.row_subtiles)
     return s.with_flyc_fields()
+
+
+def check_head_packing(q_heads, block_m, rows_per_wave):
+    """GQA head packing's geometry: `q_heads` (a power of two) heads of
+    `block_m / q_heads` rows each, every wave (`rows_per_wave` rows) inside one
+    head. Raises ValueError otherwise."""
+    if q_heads < 1 or q_heads & (q_heads - 1):
+        raise ValueError(f"q_heads_per_block must be a power of two, got {q_heads}")
+    if block_m % (q_heads * rows_per_wave):
+        raise ValueError(f"q_heads_per_block {q_heads} splits block_m {block_m} into rows that are not "
+                         f"whole waves of {rows_per_wave} rows")
 
 
 @dataclass(frozen=True)

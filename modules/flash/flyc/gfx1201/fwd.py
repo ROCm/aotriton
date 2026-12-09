@@ -48,7 +48,7 @@ from dataclasses import dataclass
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
 import fmha_utils as fmha
@@ -101,6 +101,7 @@ class FwdTraits:
     philox_width: int
     sm_scale: float
     bias_pair_read: bool     # a bias build reads its bias in tile pairs (`softmax.bias_pair_read`)
+    q_heads: int             # GQA head packing: query heads per block, `head_rows` rows each
 
     @property
     def rows_per_wave(self):
@@ -109,6 +110,15 @@ class FwdTraits:
     @property
     def block_m(self):
         return self.rows_per_wave * self.num_waves
+
+    @property
+    def head_rows(self):
+        """Q rows per head: the row tile the grid, the KV regions and the masks see."""
+        return self.block_m // self.q_heads
+
+    @property
+    def waves_per_head(self):
+        return self.num_waves // self.q_heads
 
     def gemms(self):
         """(QK, PV): S^T = K.Q^T over the head dim, O^T += V^T.P^T over the tile;
@@ -171,6 +181,9 @@ def fwd_traits(meta, knobs):
     # invariant to row_subtiles: the same rows on half the waves.
     assert knobs.block_m % (MMA * rs) == 0, f"block_m {knobs.block_m} over {rs} row sub-tiles"
     num_waves = knobs.block_m // (MMA * rs)
+    q_heads = knobs.q_heads_per_block
+    assert q_heads >= 1 and q_heads & (q_heads - 1) == 0 and num_waves % q_heads == 0, (
+        f"q_heads_per_block {q_heads} must be a power of two dividing the {num_waves} waves")
     block_size = knobs.flat_work_group_size or num_waves * WAVE
     sched = "max-memory-clause" if knobs.sched_strategy is None else knobs.sched_strategy
     sm_scale = 1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale
@@ -200,7 +213,8 @@ def fwd_traits(meta, knobs):
                      sched_strategy=sched,
                      philox_width=knobs.philox_width,
                      sm_scale=sm_scale,
-                     bias_pair_read=bias_pair_read)
+                     bias_pair_read=bias_pair_read,
+                     q_heads=q_heads)
 
 
 
@@ -214,6 +228,7 @@ def build_fwd_main_module_primary(meta, knobs):
     rs = tr.row_subtiles
     block_n = tr.block_n
     block_m = tr.block_m
+    head_rows = tr.head_rows
     lds_elems = qk.a.tile_elems + pv.a.tile_elems
     # Past 64 KiB the launch fails without an error and leaves O unwritten.
     assert lds_elems * 2 <= flex_gemm.LDS_BYTES, f"LDS {lds_elems * 2} B over {flex_gemm.LDS_BYTES}"
@@ -316,7 +331,16 @@ def build_fwd_main_module_primary(meta, knobs):
         # A wave owns rows_per_wave Q rows; within it, the lane's place in the
         # WMMA is the atom's (`flex_gemm.Lane`).
         tid, wave_id, lane, _, _ = utils.wave_lanes(WAVE)
-        wave_q_offset = wave_id * tr.rows_per_wave
+        if const_expr(tr.q_heads > 1):
+            # GQA head packing: wave w serves head slot w // waves_per_head of
+            # the block's heads (head-major), its rows from (w % waves_per_head)
+            # * rows_per_wave of that head's row tile. The slot is wave-uniform:
+            # readfirstlane keeps the head's addresses scalar.
+            _slot = rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(wave_id // tr.waves_per_head))
+            head_slot = fx.Index(fx.Int32(_slot))
+            wave_q_offset = (wave_id % tr.waves_per_head) * tr.rows_per_wave
+        else:
+            wave_q_offset = wave_id * tr.rows_per_wave
         lanes = flex_gemm.Lane(tr.dtype, lane)
 
         # Grid (head, q tile, batch), head fastest; renumbered so consecutive
@@ -330,12 +354,24 @@ def build_fwd_main_module_primary(meta, knobs):
         if const_expr(tr.bias_pitch_head_fastest):
             # Not at a bias pitch that aliases (`utils.unless_bias_pitch_aliases`).
             _renumber = utils.unless_bias_pitch_aliases(_renumber, stride_b_seq_q)
-        head_q, q_tile_idx = utils.grid_q_tile(num_head_q,
-                                               max_seqlen_q,
-                                               block_m,
-                                               lpt=tr.lpt_tile_order,
-                                               renumber=_renumber)
-        start_q = q_tile_idx * block_m
+        if const_expr(tr.q_heads > 1):
+            # The grid's head axis counts groups of q_heads heads (of one KV
+            # head: the host checks that the GQA ratio is a multiple), and its
+            # tiles are head_rows rows of each.
+            _head_grp, q_tile_idx = utils.grid_q_tile(fx.Int32(num_head_q) >> fx.Int32(tr.q_heads.bit_length() - 1),
+                                                      max_seqlen_q,
+                                                      head_rows,
+                                                      lpt=tr.lpt_tile_order,
+                                                      renumber=_renumber)
+            _head0 = _head_grp * tr.q_heads
+            head_q = _head0 + head_slot
+        else:
+            head_q, q_tile_idx = utils.grid_q_tile(num_head_q,
+                                                   max_seqlen_q,
+                                                   block_m,
+                                                   lpt=tr.lpt_tile_order,
+                                                   renumber=_renumber)
+        start_q = q_tile_idx * head_rows
 
         # Under varlen the grid's Q extent is Max_seqlen_q's, so whole blocks
         # land past a short sequence. Their Q base is clamped too: it folds into
@@ -344,7 +380,11 @@ def build_fwd_main_module_primary(meta, knobs):
         _q_start_addr = fx.Index(start_q if _alive else fx.Index(0))
 
         # GQA: query heads share a KV head in groups of num_head_q / num_head_k.
-        head_k = head_q // (fx.Index(num_head_q) // fx.Index(num_head_k))
+        if const_expr(tr.q_heads > 1):
+            # From the block's first head: block-uniform, as the K/V tiles are.
+            head_k = _head0 // (fx.Index(num_head_q) // fx.Index(num_head_k))
+        else:
+            head_k = head_q // (fx.Index(num_head_q) // fx.Index(num_head_k))
 
         # K's cooperative-load plan: this thread's first (row, column).
         k_load_plan = gemm_load_plan(qk, tid)
@@ -439,7 +479,7 @@ def build_fwd_main_module_primary(meta, knobs):
                                                seqlen_k_i32,
                                                ctx.window_left,
                                                ctx.window_right,
-                                               block_m,
+                                               head_rows,
                                                block_n,
                                                _alive)
             _bn_i32 = fx.Int32(block_n)
@@ -629,7 +669,11 @@ def build_fwd_main_module_primary(meta, knobs):
     ):
         # Every sequence gets Max_seqlen_q's worth of Q tiles; short ones exit empty.
         nseq_idx = fx.Index(num_seqlens if num_seqlens != fx.Int32(0) else batch_size)
-        num_q_tiles = (fx.Index(max_seqlen_q) + block_m - 1) // block_m
+        num_q_tiles = (fx.Index(max_seqlen_q) + head_rows - 1) // head_rows
+        if const_expr(tr.q_heads > 1):
+            grid_heads = fx.Index(num_head_q) // tr.q_heads
+        else:
+            grid_heads = fx.Index(num_head_q)
         launcher = flash_attn_func_aiw_kernel(Q,
                                               K,
                                               V,
@@ -675,7 +719,7 @@ def build_fwd_main_module_primary(meta, knobs):
                                               stride_b_seq_q,
                                               value_attrs=fmha.kernel_attrs(tr.block_size,
                                                                             sched_strategy=tr.sched_strategy))
-        launcher.launch(grid=(fx.Index(num_head_q), num_q_tiles, nseq_idx),
+        launcher.launch(grid=(grid_heads, num_q_tiles, nseq_idx),
                         block=(tr.block_size, 1, 1),
                         stream=stream)
 
@@ -686,7 +730,8 @@ def build_fwd_main_module_primary(meta, knobs):
                                 dropout=tr.dropout,
                                 padded_head=tr.padded,
                                 sm_scale=tr.sm_scale,
-                                strides_constexpr=tr.strides_constexpr)
+                                strides_constexpr=tr.strides_constexpr,
+                                q_heads_per_block=tr.q_heads)
 
 
 # The bodies of the forward kernel, by `tuning_fwd.body`: module and builder.

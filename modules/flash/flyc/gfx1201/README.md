@@ -149,6 +149,39 @@ of the forward went from about 53% to 72-80% of attainable, dQ's from about
 because at the sweep's sizes the K and V rows it skips were served from the
 cache.
 
+**GQA head packing** (`q_heads_per_block` g; forward main body and dQ; gfx950's
+`q_heads_per_wg`). At short Sq a block of BLOCK_M rows over one head idles
+most of its waves and still streams all of K and V. Packed, a block serves g
+consecutive query heads of one KV group, `BLOCK_M / g` rows each, and reads
+each K/V tile once for all of them. BLOCK_M stays the block's rows, so the
+wave count (and the registers each thread spends on the cooperative K/V
+loads) does not move; the grid has `num_head_q / g` head slots and
+`cdiv(max_seqlen_q, BLOCK_M / g)` Q tiles.
+
+- Row map: wave w (dQ: Q row sub-tile w // shards) serves head slot
+  `w // (waves / g)`, head-major, at rows `(w % (waves / g)) * rows_per_wave`
+  of that head's row tile. The slot is wave-uniform (`readfirstlane`), so a
+  head's addresses stay scalar. K and V come from the block's first head's KV
+  head, which every slot shares: the host requires a GQA ratio that is a
+  multiple of g (`host.check_head_packing`; the C++ grid calculator throws too).
+- Every head of a block has the same rows `[start_q, start_q + BLOCK_M / g)`,
+  so the KV regions (`decompose_causal_regions`), the causal/window masks and
+  the dead-block gate are cut for that head-row tile, as in an unpacked build
+  of `BLOCK_M / g` rows. Q, O, LSE (forward), Q, dO, LSE, Delta, dQ (dQ), the
+  BHSS bias and dB rows and the dropout plane `z * Hq + h` take the wave's
+  head.
+- Numerics: a packed build is bit for bit the unpacked build at `BLOCK_M / g`
+  (`test_head_packing`, `devtools/ab.py --pack`): each row walks the same KV
+  tiles in the same order. Against the unpacked policy build at BLOCK_M it is
+  the change any BLOCK_M rule is: bitwise without a band; under one, rows can
+  move between the masked and the full loop.
+- AOT picks packed images by the call's GQA ratio, the runtime value
+  `gqa_group` (`num_head_q / num_head_k`): not a kernel argument, but an i32
+  scalar the descriptions declare with a context helper (`flyc_gqa_group`) for
+  the selector to read. The C++ grid calculators read `q_heads_per_block`
+  from the image's knobs (absent: 1). JIT takes it from the metadata's head
+  counts (`num_heads // num_kv_heads`) unless the call passes `gqa_group`.
+
 **Hook slots.** Besides gfx942's hooks, a slot between a GEMM and the softmax
 takes a cross-wave LDS reduction: `softmax.reduce` (forward shards: S),
 `softmax_dq.reduce` (dQ shards: S + dP). Identity unless the body sets

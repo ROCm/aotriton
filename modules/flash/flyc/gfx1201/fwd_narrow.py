@@ -133,6 +133,9 @@ def narrow_traits(meta, knobs):
     v_layout = knobs.v_lds_layout
     if v_layout is None:
         v_layout = "transposed" if knobs.k_prefetch_dist else "row"
+    assert knobs.q_heads_per_block in (None, 1), (
+        f"GQA head packing is the main body's: the narrow body serves one head, got "
+        f"q_heads_per_block={knobs.q_heads_per_block}")
     assert knobs.k_prefetch_dist == 0 and knobs.v_prefetch_dist == 1 and v_layout == "row", (
         f"the narrow body stages K at distance 0 and V row-major, prefetched: k_prefetch_dist="
         f"{knobs.k_prefetch_dist} v_prefetch_dist={knobs.v_prefetch_dist} v_lds_layout={v_layout}")

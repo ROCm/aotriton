@@ -143,8 +143,13 @@ FlycAttnFwdContext::grid_calculator() const {
     throw std::runtime_error("flyc grid_calculator: missing 'block_m' in perf()");
   }
   const auto block_m = static_cast<uint32_t>(*block_m_opt);
-  const auto num_q_tiles = AOTRITON_NS::cdiv<uint32_t>(static_cast<uint32_t>(params->Max_seqlen_q), block_m);
-  const auto num_head_q = static_cast<uint32_t>(params->Num_head_q);
+  // GQA head packing: a block serves `q_heads` query heads, block_m / q_heads
+  // rows each, so the grid has num_head_q / q_heads head slots and its Q tiles
+  // are block_m / q_heads rows.
+  const auto q_heads = flyc_q_heads_per_block(perf(), params->Num_head_q, params->Num_head_k, "flyc fwd");
+  const auto num_q_tiles =
+      AOTRITON_NS::cdiv<uint32_t>(static_cast<uint32_t>(params->Max_seqlen_q), block_m / q_heads);
+  const auto num_head_q = static_cast<uint32_t>(params->Num_head_q) / q_heads;
   const auto nseq_idx = static_cast<uint32_t>(row.nseq_idx());
 
   switch (axis_order) {

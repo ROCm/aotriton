@@ -109,11 +109,13 @@ def _dense_case(head_dim,
                 dtype="bf16",
                 overrides=(),
                 nan_slack=None,
-                lse_layout="ht"):
-    """B2 H4 Hk2 (GQA) on `shape`, against fp64, with each LSE variant of rows that
-    see no key. `nan_slack` (default: `padded`) NaN-fills the padded slack."""
+                lse_layout="ht",
+                heads=(4, 2)):
+    """B2 H4 Hk2 (GQA; `heads`: (H, Hk)) on `shape`, against fp64, with each LSE
+    variant of rows that see no key. `nan_slack` (default: `padded`) NaN-fills
+    the padded slack. Returns (dQ, dB or None) per LSE variant."""
     dt = dtype_of(dtype)
-    b, h, hk = 2, 4, 2
+    b, (h, hk) = 2, heads
     sq, sk = shape
     d = head_dim - 5 if padded else head_dim     # slack up to ceil8(d)
     nan_slack = padded if nan_slack is None else nan_slack
@@ -146,17 +148,20 @@ def _dense_case(head_dim,
     if dropout:
         kw.update(dropout_kwargs())
     key = (d, dtype, causal_type, bias, dropout, h, tuple(sorted(overrides)))
+    outs = []
     for lse_name, lse in dead_lse_variants(r["lse"], r["live"]):
         rows = (lse, r["delta"])
         if lse_layout == "th":      # (B, H, Sq) -> (B * Sq, H)
             rows = tuple(t.transpose(1, 2).reshape(b * sq, h).contiguous() for t in rows)
         else:
             rows = tuple(t.reshape(b * h, sq).contiguous() for t in rows)
-        tag = f"{key} w={window} p={p} {shape} lse={lse_name} {lse_layout}"
+        tag = f"{key} w={window} p={p} {shape} lse={lse_name} {lse_layout} heads={heads}"
         _run(tag, key, (q, k, v, do, dq, *rows, b, sq), dq, dbias, kw)
         check_dq(f"dQ {tag}", dq, r["dq"], r["live"])
         if bias:
             check_dq(f"dB {tag}", dbias, r["ds"])
+        outs.append((dq.clone(), None if dbias is None else dbias.clone()))
+    return outs
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -217,13 +222,15 @@ def _varlen_case(head_dim,
                  bias=False,
                  dropout=False,
                  lse_layout="ht",
-                 overrides=()):
-    """A compact batch of `seqs` (H4 Hk2), each sequence against its own fp64
-    reference, with each LSE variant of rows that see no key. The bias (and dB) is
-    BHSS, (sequences, H, max_sq, max_sk) with rows and columns local to each
-    sequence. The dropout stream's planes are (sequence, head), its rows and
-    columns local, pitched by the max lengths."""
-    h, hk = 4, 2
+                 overrides=(),
+                 heads=(4, 2)):
+    """A compact batch of `seqs` (H4 Hk2; `heads`: (H, Hk)), each sequence against
+    its own fp64 reference, with each LSE variant of rows that see no key. The
+    bias (and dB) is BHSS, (sequences, H, max_sq, max_sk) with rows and columns
+    local to each sequence. The dropout stream's planes are (sequence, head), its
+    rows and columns local, pitched by the max lengths. Returns (dQ, dB or None)
+    per LSE variant."""
+    h, hk = heads
     cu_q, cu_k, varlen = varlen_batch(seqs, p, LSE_LAYOUTS[lse_layout])
     tq, tk = cu_q[-1], cu_k[-1]
     mq, mk = max(a for a, _ in seqs), max(c for _, c in seqs)
@@ -263,16 +270,19 @@ def _varlen_case(head_dim,
         kw.update(dropout_kwargs())
     key = (head_dim, "bf16", causal_type, bias, dropout, h, overrides)
     owned = [(z, slice(None), slice(0, sq), slice(0, sk)) for z, (sq, sk) in enumerate(seqs)]
+    outs = []
     for lse_name, lse_in in dead_lse_variants(lse, live):
         rows = (lse_in, delta)
         if lse_layout == "th":
             rows = tuple(t.t().contiguous() for t in rows)
-        tag = f"{key} w={window} p={p} varlen lse={lse_name} {lse_layout}"
+        tag = f"{key} w={window} p={p} varlen lse={lse_name} {lse_layout} heads={heads}"
         _run(tag, key, (q, k, v, do, dq, *rows, 1, mq), dq, dbias, kw, owned)
         for z, (qs, ks, r) in enumerate(refs):
             check_dq(f"dQ {tag} seq{z}", dq[0, :, qs], r["dq"], r["live"])
             if bias:
                 check_dq(f"dB {tag} seq{z}", dbias[owned[z]], r["ds"])
+        outs.append((dq.clone(), None if dbias is None else dbias.clone()))
+    return outs
 
 
 @pytest.mark.parametrize("lse_layout", tuple(LSE_LAYOUTS))
@@ -300,6 +310,83 @@ def test_varlen_renumbered(head_dim, causal_type):
                  causal_type=causal_type,
                  dropout=True,
                  overrides=(("tile_fastest_kv_bytes", 0),))
+
+
+# GQA head packing (`q_heads_per_block`): (head dim, q heads per block, waves,
+# GQA ratio). Each packed build is bitwise the unpacked build at BLOCK_M /
+# q_heads (the same rows, KV regions and order per row), and right against
+# fp64. Unsharded at 4, 8 and 16 waves, 16 rows per head, the K/V prefetch
+# (192), the 16-wide KV tile (224) and head-dim shards (256, 512); a ratio
+# twice the packing puts two blocks on one KV head.
+DQ_PACKING = (
+    (32, 4, 8, 4),
+    (64, 2, 8, 4),
+    (128, 8, 8, 8),
+    (160, 2, 4, 2),
+    (192, 4, 16, 4),
+    (192, 8, 16, 8),
+    (224, 8, 16, 8),
+    (256, 2, 8, 2),
+    (512, 2, 8, 4),
+)
+# (causal type, window, bias, dropout, padded, shape or "varlen")
+DQ_PACK_FEATURES = (
+    (0, None, False, False, False, (333, 517)),
+    (1, None, False, False, False, (333, 517)),
+    (2, None, False, False, False, (517, 333)),
+    (3, (100, 37), False, False, False, (333, 517)),
+    (0, None, True, False, False, (333, 517)),
+    (2, None, False, True, False, (333, 517)),
+    (0, None, True, True, True, (40, 517)),
+    (2, None, False, False, True, (16, 700)),
+    (0, None, True, False, False, "varlen"),
+    (2, None, False, True, False, "varlen"),
+)
+
+
+def _pack_feature_id(f):
+    ct, win, bias, dropout, padded, shape = f
+    shape = shape if isinstance(shape, str) else "x".join(map(str, shape))
+    w = f"w{win[0]}.{win[1]}" if win else ""
+    return f"c{ct}{w}-b{int(bias)}-d{int(dropout)}-p{int(padded)}-{shape}"
+
+
+@pytest.mark.parametrize("feature", DQ_PACK_FEATURES, ids=_pack_feature_id)
+@pytest.mark.parametrize("arm", DQ_PACKING, ids=lambda a: f"{a[0]}-g{a[1]}-w{a[2]}-r{a[3]}")
+def test_head_packing(arm, feature):
+    head_dim, q_heads, waves, ratio = arm
+    causal_type, window, bias, dropout, padded, shape = feature
+    heads = (16, 16 // ratio)
+    packed = (("num_waves", waves), ("q_heads_per_block", q_heads))
+    unpacked = (("num_waves", waves // q_heads),)
+    if shape == "varlen":
+        got = [_varlen_case(head_dim,
+                            SEQS,
+                            causal_type=causal_type,
+                            bias=bias,
+                            dropout=dropout,
+                            overrides=o,
+                            heads=heads) for o in (packed, unpacked)]
+    else:
+        got = [_dense_case(head_dim,
+                           shape,
+                           causal_type=causal_type,
+                           window=window,
+                           bias=bias,
+                           dropout=dropout,
+                           padded=padded,
+                           overrides=o,
+                           heads=heads) for o in (packed, unpacked)]
+    for (dq1, db1), (dq0, db0) in zip(*got):
+        assert torch.equal(dq1.view(torch.int16), dq0.view(torch.int16)), "packed dQ differs from the unpacked build"
+        if db1 is not None:
+            assert torch.equal(db1.view(torch.int16), db0.view(torch.int16)), "packed dB differs from the unpacked build"
+
+
+def test_head_packing_refuses_ratio():
+    """A packed build refuses a call whose GQA ratio is not a multiple of its heads."""
+    with pytest.raises(ValueError, match="GQA ratio"):
+        _dense_case(128, (64, 64), overrides=(("q_heads_per_block", 4),), heads=(4, 2))
 
 
 @pytest.mark.parametrize("dropout", (False, True))

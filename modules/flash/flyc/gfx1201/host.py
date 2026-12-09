@@ -81,6 +81,17 @@ def _check_score_pitch(name, t):
         )
 
 
+def check_head_packing(q_heads_per_block, num_head_q, num_head_k):
+    """GQA head packing (`q_heads_per_block` > 1): a block serves that many
+    consecutive query heads, which must share a KV head, so the call's GQA
+    ratio must be a multiple of it (AOT's selector picks packed builds by the
+    ratio, `gqa_group`)."""
+    if q_heads_per_block > 1 and (num_head_q // num_head_k) % q_heads_per_block:
+        raise ValueError(f"this build packs {q_heads_per_block} query heads per block, which needs a GQA "
+                         f"ratio (num_heads_q / num_heads_k = {num_head_q} / {num_head_k}) that is a "
+                         f"multiple of {q_heads_per_block}")
+
+
 def make_fwd_launch(launch,
                     *,
                     causal_type,
@@ -89,7 +100,8 @@ def make_fwd_launch(launch,
                     dropout,
                     padded_head,
                     sm_scale,
-                    strides_constexpr):
+                    strides_constexpr,
+                    q_heads_per_block=1):
     """The forward's call interface for the `@flyc.jit` forward `launch`.
 
     The diagonal a numeric `window=` is measured from is VarlenBits bit 18
@@ -121,6 +133,7 @@ def make_fwd_launch(launch,
         """Every kernel argument but the stream, in launch order."""
         seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
         ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("O", O)], q_heads=("O",))
+        check_head_packing(q_heads_per_block, meta[0], meta[1])
         lse_p = fmha.lse_args(lse, seqlen_q, varlen, meta[0])
         wl, wr = fmha.window_args(causal_type, host_causal_type, window, seqlen_q, seqlen_k)
         vb, sq0, sq1, sk0, sk1, mq, mk = fmha.varlen_args(strides_constexpr,
@@ -204,7 +217,8 @@ def make_dq_launch(launch,
                    dropout,
                    padded_head,
                    sm_scale,
-                   block_m):
+                   block_m,
+                   q_heads_per_block=1):
     """The dQ kernel's call interface for the `@flyc.jit` dQ `launch`.
 
     The diagonal a numeric `window=` is measured from is VarlenBits bit 18
@@ -240,6 +254,7 @@ def make_dq_launch(launch,
         seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
         ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("DO", DO), ("DQ", DQ)],
                                            q_heads=("DO", "DQ"))
+        check_head_packing(q_heads_per_block, meta[0], meta[1])
         lse_p = fmha.row_tensor_arg(lse, "logsumexp", meta[0], seqlen_q, varlen)
         delta_p = fmha.row_tensor_arg(delta, "delta", meta[0], seqlen_q, varlen)
         wl, wr = fmha.window_args(causal_type, host_causal_type, window, seqlen_q, seqlen_k)

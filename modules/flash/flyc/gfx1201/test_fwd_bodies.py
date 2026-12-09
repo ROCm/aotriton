@@ -106,11 +106,11 @@ def _run(tag, key, body, args, out, lse, owned_o=None, **kwargs):
         assert_written(tag, LSE=lse)
 
 
-def _dense(body, d, dtype, causal_type, win, bias, dropout, padded, shape, overrides=()):
-    """B2 H4 Hk2 (GQA) on `shape`, real head dim `d`, against fp64, with knob
-    `overrides` pinned."""
+def _dense(body, d, dtype, causal_type, win, bias, dropout, padded, shape, overrides=(), heads=(4, 2)):
+    """B2 H4 Hk2 (GQA; `heads`: (H, Hk)) on `shape`, real head dim `d`, against
+    fp64, with knob `overrides` pinned. Returns O and LSE."""
     dt = dtype_of(dtype)
-    b, h, hk = 2, 4, 2
+    b, (h, hk) = 2, heads
     sq, sk = shape
     torch.manual_seed(d * 7 + causal_type)
     q = operand(b, h, sq, d, dt=dt, nan_slack=padded)
@@ -130,7 +130,7 @@ def _dense(body, d, dtype, causal_type, win, bias, dropout, padded, shape, overr
     if win is not None:
         kw["window"] = win
     key = (d, dtype, causal_type, bias, dropout, h, overrides)
-    tag = f"{body} {key} w={win} {shape}"
+    tag = f"{body} {key} w={win} {shape} heads={heads}"
     _run(tag, key, body, (q, k, v, b, sq), out, lse, **kw)
     ref, ref_lse = fwd_reference(q,
                                  k.repeat_interleave(h // hk, 1),
@@ -140,6 +140,7 @@ def _dense(body, d, dtype, causal_type, win, bias, dropout, padded, shape, overr
                                  keep=keep,
                                  mask=band(causal_type, win, 0, sq, sk))
     check_fwd(tag, out, lse.view(b, h, sq), ref, ref_lse)
+    return out, lse
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -258,10 +259,17 @@ def test_varlen(head_dim, causal_type, feature, renumber):
     with rows and columns local to each sequence; the dropout stream's planes are
     (sequence, head), its rows and columns local, pitched by the max lengths.
     `renumber`: the grid renumbered tile-fastest (`tile_fastest_kv_bytes` 0)."""
-    bias, dropout = feature == "bias", feature == "dropout"
-    if bias and causal_type:
+    if feature == "bias" and causal_type:
         pytest.skip("bias and causal are mutually exclusive")
-    h, hk = 4, 2
+    overrides = (("tile_fastest_kv_bytes", 0),) if renumber else ()
+    _varlen(head_dim, causal_type, feature, overrides)
+
+
+def _varlen(head_dim, causal_type, feature, overrides, heads=(4, 2)):
+    """`test_varlen`'s compact batch (`heads`: (H, Hk)) with knob `overrides`,
+    against fp64. Returns O and LSE."""
+    bias, dropout = feature == "bias", feature == "dropout"
+    h, hk = heads
     cu_q, cu_k, varlen = varlen_batch(SEQS)
     tq, tk = cu_q[-1], cu_k[-1]
     mq, mk = max(a for a, _ in SEQS), max(c for _, c in SEQS)
@@ -282,9 +290,8 @@ def test_varlen(head_dim, causal_type, feature, renumber):
 
         def keep_of(z, sq, sk):
             return keep_all[z, :, :sq, :sk]
-    overrides = (("tile_fastest_kv_bytes", 0),) if renumber else ()
     key = (head_dim, "bf16", causal_type, bias, dropout, h, overrides)
-    tag = f"{key} varlen"
+    tag = f"{key} varlen heads={heads}"
     _run(tag, key, BODY_OF[head_dim], (q, k, v, 1, mq), out, lse, **kw)
     _check_varlen(tag,
                   q,
@@ -298,6 +305,85 @@ def test_varlen(head_dim, causal_type, feature, renumber):
                   bias=bias_t,
                   mask_of=(lambda sq, sk: band(2, None, 0, sq, sk)) if causal_type else None,
                   keep_of=keep_of)
+    return out, lse
+
+
+# GQA head packing (`q_heads_per_block`): (head dim, q heads per block, BLOCK_M,
+# GQA ratio). Each packed build is bitwise the unpacked build at BLOCK_M /
+# q_heads (the same rows, KV regions and order per row), and right against
+# fp64. Every main-body build kind: one and two row sub-tiles (80), 4, 8 and 16
+# waves, 16 rows per head; a ratio twice the packing puts two blocks on one KV
+# head.
+PACKING = (
+    (48, 2, 128, 2),
+    (64, 4, 128, 4),
+    (80, 2, 128, 4),
+    (96, 8, 128, 8),
+    (128, 8, 128, 8),
+    (160, 2, 64, 2),
+    (192, 4, 128, 8),
+    (224, 8, 256, 8),
+    (256, 8, 256, 8),
+    (256, 2, 64, 2),
+)
+# (causal type, window, bias, dropout, padded, shape or "varlen")
+PACK_FEATURES = (
+    (0, None, False, False, False, (333, 517)),
+    (1, None, False, False, False, (333, 517)),
+    (2, None, False, False, False, (517, 333)),
+    (3, (100, 37), False, False, False, (333, 517)),
+    (3, (-1, 3), False, False, False, (517, 333)),
+    (0, None, True, False, False, (333, 517)),
+    (2, None, False, True, False, (333, 517)),
+    (0, None, True, True, True, (40, 517)),
+    (2, None, False, False, True, (16, 700)),
+    (0, None, False, False, False, "varlen"),
+    (2, None, False, True, False, "varlen"),
+    (0, None, True, False, False, "varlen"),
+)
+
+
+def pack_feature_id(f):
+    ct, win, bias, dropout, padded, shape = f
+    shape = shape if isinstance(shape, str) else "x".join(map(str, shape))
+    w = f"w{win[0]}.{win[1]}" if win else ""
+    return f"c{ct}{w}-b{int(bias)}-d{int(dropout)}-p{int(padded)}-{shape}"
+
+
+@pytest.mark.parametrize("feature", PACK_FEATURES, ids=pack_feature_id)
+@pytest.mark.parametrize("arm", PACKING, ids=lambda a: f"{a[0]}-g{a[1]}-bm{a[2]}-r{a[3]}")
+def test_head_packing(arm, feature):
+    head_dim, q_heads, block_m, ratio = arm
+    causal_type, win, bias, dropout, padded, shape = feature
+    heads = (16, 16 // ratio)
+    packed = (("block_m", block_m), ("q_heads_per_block", q_heads))
+    unpacked = (("block_m", block_m // q_heads),)
+    if shape == "varlen":
+        feat = "bias" if bias else "dropout" if dropout else "plain"
+        got = [_varlen(head_dim, causal_type, feat, o, heads=heads) for o in (packed, unpacked)]
+    else:
+        d = head_dim - 5 if padded else head_dim
+        got = [_dense("main", d, "bf16", causal_type, win, bias, dropout, padded, shape, overrides=o, heads=heads)
+               for o in (packed, unpacked)]
+    (o1, l1), (o0, l0) = got
+    assert torch.equal(o1.view(torch.int16), o0.view(torch.int16)), "packed O differs from the unpacked build"
+    assert torch.equal(l1.view(torch.int32), l0.view(torch.int32)), "packed LSE differs from the unpacked build"
+
+
+def test_head_packing_refuses_ratio():
+    """A packed build refuses a call whose GQA ratio is not a multiple of its heads."""
+    with pytest.raises(ValueError, match="GQA ratio"):
+        _dense("main",
+               128,
+               "bf16",
+               0,
+               None,
+               False,
+               False,
+               False,
+               (64, 64),
+               overrides=(("q_heads_per_block", 4),),
+               heads=(4, 2))
 
 
 @pytest.mark.parametrize("shape", PD_SHAPES)
