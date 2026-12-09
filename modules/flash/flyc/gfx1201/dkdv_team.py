@@ -457,9 +457,6 @@ def build_dkdv_team_module_primary(meta, knobs):
         def fetch_my(row, col):
             return tensor_io.load_vec(my_ptr, my_tile_base, my_toff(row, col), 8, elem)
 
-        # Resident B packs of the wave's shard; constant columns at C = 1.
-        my_packs = flex_gemm.resident_row(role_gemm, my_ap, fetch_my, _kv_in, _kv_safe, my_cols, col0=_shard_col0)
-
         # ---- Q and dO: staging plans (transposed: which 16x16 block a wave loads) ----
         if const_expr(tr.transposed == "tile"):
             qt_plan = gemm_load_plan(dk_gemm, lanes=lanes, wave=wave_id)
@@ -494,10 +491,18 @@ def build_dkdv_team_module_primary(meta, knobs):
                                                  _alive)
         _n_blocks_i32 = _regions.n_left + _regions.n_full + _regions.n_right
         _first_row_i32 = _regions.left_col0
+        # The range comes before the resident loads: a KV block no query row
+        # sees (above the band when Sk > Sq, left of a window, an empty
+        # sequence) loads neither K nor V, and stores its dK = dV = 0.
+        _sees_q = _n_blocks_i32 > fx.Int32(0)
         # Clamped only against a zero divisor; with no block the loop has no trip.
         _nb_safe_i32 = common_utils.smax(_n_blocks_i32, fx.Int32(1))
         # The GQA group folds into the loop index: one division, one scf.for.
         _total_i32 = group_i32 * _n_blocks_i32
+
+        # Resident B packs of the wave's shard; constant columns at C = 1.
+        _my_in, _my_safe = flex_gemm.gate_live((_kv_in, _kv_safe), _sees_q)
+        my_packs = flex_gemm.resident_row(role_gemm, my_ap, fetch_my, _my_in, _my_safe, my_cols, col0=_shard_col0)
 
         # Dropout: the Triton kernels' stream; the plane moves with the query head.
         if const_expr(tr.dropout):

@@ -387,19 +387,6 @@ def build_dkdv_narrow_module_primary(meta, knobs):
         def fetch_v(row, col):
             return tensor_io.load_vec(v_ptr, v_tile_base, v_toff(row, col), 8, elem)
 
-        # ---- K and V: resident B packs, read as the forward reads Q ----
-        # The Index-typed row for the bound, once (an early i32 copy measured 6%).
-        _kv_in, _kv_safe = k_ap.rows.gate(ctx.kv_row, kv_row_in_tile)
-        k_packs = flex_gemm.resident_row(s_gemm, k_ap, fetch_k, _kv_in, _kv_safe, k_cols)
-        v_packs = flex_gemm.resident_row(dp_gemm, v_ap, fetch_v, _kv_in, _kv_safe, v_cols)
-
-        # ---- Q and dO: staging plans (transposed: which 16x16 block a wave loads) ----
-        if const_expr(tr.transposed == "tile"):
-            qt_plan = gemm_load_plan(dk_gemm, lanes=lanes, wave=wave_id)
-            dot_plan = gemm_load_plan(dv_gemm, lanes=lanes, wave=wave_id)
-        q_plan = gemm_load_plan(s_gemm, tid)
-        do_plan = gemm_load_plan(dp_gemm, tid)
-
         # ---- the band, and the visited Q-block range ----
         if const_expr(tr.causal):
             # Resolved per sequence (causal sentinels, VarlenBits bit 18
@@ -427,10 +414,27 @@ def build_dkdv_narrow_module_primary(meta, knobs):
                                                  _alive)
         _n_blocks_i32 = _regions.n_left + _regions.n_full + _regions.n_right
         _first_row_i32 = _regions.left_col0
+        # The range comes before K and V: a KV block no query row sees (above
+        # the band when Sk > Sq, left of a window, an empty sequence) loads
+        # neither, and stores its dK = dV = 0.
+        _sees_q = _n_blocks_i32 > fx.Int32(0)
         # Clamped only against a zero divisor; with no block the loop has no trip.
         _nb_safe_i32 = common_utils.smax(_n_blocks_i32, fx.Int32(1))
         # The GQA group folds into the loop index: one division, one scf.for.
         _total_i32 = group_i32 * _n_blocks_i32
+
+        # ---- K and V: resident B packs, read as the forward reads Q ----
+        # The Index-typed row for the bound, once (an early i32 copy measured 6%).
+        _kv_in, _kv_safe = flex_gemm.gate_live(k_ap.rows.gate(ctx.kv_row, kv_row_in_tile), _sees_q)
+        k_packs = flex_gemm.resident_row(s_gemm, k_ap, fetch_k, _kv_in, _kv_safe, k_cols)
+        v_packs = flex_gemm.resident_row(dp_gemm, v_ap, fetch_v, _kv_in, _kv_safe, v_cols)
+
+        # ---- Q and dO: staging plans (transposed: which 16x16 block a wave loads) ----
+        if const_expr(tr.transposed == "tile"):
+            qt_plan = gemm_load_plan(dk_gemm, lanes=lanes, wave=wave_id)
+            dot_plan = gemm_load_plan(dv_gemm, lanes=lanes, wave=wave_id)
+        q_plan = gemm_load_plan(s_gemm, tid)
+        do_plan = gemm_load_plan(dp_gemm, tid)
 
         # Dropout: the Triton kernels' stream; the plane moves with the query head.
         if const_expr(tr.dropout):
