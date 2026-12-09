@@ -272,10 +272,37 @@ def default_bias_pitch_head_fastest(head_dim, bias):
 
 
 # `skip_unit_rescale` (`softmax.rescale_unless_unit`): `O *= corr` behind one
-# ballot per wave and tile, skipped when every lane's corr is exactly 1.0.
-# Bit-identical. Off until measured.
-_SKIP_UNIT_RESCALE_HEAD_DIMS = frozenset()
-_SKIP_UNIT_RESCALE_PLAIN_NON_CAUSAL_HEAD_DIMS = frozenset()
+# ballot per wave and tile, skipped when every lane's corr is exactly 1.0 (no
+# row max of the wave moved). Bit-identical (ab.py: 376/376 forward cases, every
+# body and feature). The branch is `v_cmp_neq_f32 vcc` + `s_cbranch_vccz`
+# around the in-place multiplies (hd 128: 32 `v_dual_mul_f32`); how often it
+# fires depends on the data. Per 16-row wave group and KV tile, on random
+# normal inputs (the tests' and the sweep's): ~30% at S1024, ~50% at S2048,
+# 80% at S8192, 88% at S16384 (causal a little less); with an attention sink
+# (key 0 large along a direction all queries share) 94-100% everywhere.
+#
+# Interleaved medians, off -> on, bf16, 0.4.2, randn / sink, non-causal |
+# causal (B2 H32 S8192, B1 H32 S16384, B4 H32 S2048, B8 H32 S1024):
+#
+#   hd 128 randn  +5.8 +5.9 +9.1 +4.8 | +4.7 +5.4 +4.1 +3.3
+#          sink   +6.5 +6.5 +6.6 +5.8 | +5.9 +6.1 +6.4 +5.8
+#          (bias +0.4..+1.4 at five cells, dropout +4.2..+5.3: on for all)
+#   hd 224 randn  +4.2 +3.8 +1.9 +1.3 | +1.6 +2.1 -0.1 -1.1
+#          sink   +5.0 +4.3 +4.3 +3.8 | +2.8 +2.9 +1.9 +1.0
+#          (bias -2.0..-3.1, dropout -4.3 / -2.7 non-causal: plain only)
+#
+# Elsewhere it is not taken:
+#   - 16, 32, 48, 64, 80, 96: mostly +1-3% (randn and sink alike; 80 up to
+#     +5% on sink), a few cells -1..-3%: below the 3% bar. The user's call.
+#   - 160, 192, 256, 384, 512 lose (-1..-9%, -30%, -4..-12%, -21..-49%,
+#     -32%): these sit at 256 VGPRs, and the run-time branch splits the
+#     scheduling region around O, so the allocator spills more (hd 192:
+#     12 -> 75 VGPRs spilled, 384: 18 -> 90, 512: 24 -> 87, 256: 5 -> 27).
+#     hd 224 spills 6 -> 11 and still wins.
+# 128 drops 232 -> 222 VGPRs (and its padded build's 4 spills go away).
+# f16 was not timed; its ISA moves as bf16's does.
+_SKIP_UNIT_RESCALE_HEAD_DIMS = frozenset({128})
+_SKIP_UNIT_RESCALE_PLAIN_NON_CAUSAL_HEAD_DIMS = frozenset({224})
 
 
 def default_skip_unit_rescale(head_dim, causal, bias, dropout):

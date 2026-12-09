@@ -17,7 +17,7 @@ where noted below (`The layout API`).
 | Module | Holds |
 |---|---|
 | `flex_gemm.py` | the GEMM template on the layout API: A sources, `GemmTraits`, `trait_ab`/`trait_tb`, the lane (`Lane`: the gfx120x WMMA atom, one per wave) and its coordinates (`acc_coords`, `b_coords`), the `gemm_*` phases, `store_acc`, `store_kv_grads`, `Ctx`, the tile runners (`run_tiles`, `run_q_blocks`), `cache_tag` |
-| `softmax.py` | forward hooks: `scores` (scale, bias, `mask`), `head`, `tail`, `rescale`, `dropout`, `packs`, the `reduce` slot, `epilogue`; a score's column is `ctx.s_cols` |
+| `softmax.py` | forward hooks: `scores` (scale, bias, `mask`), `head`, `tail`, `rescale` (`rescale_rows`; `skip_unit_rescale`), `dropout`, `packs`, the `reduce` slot, `epilogue`; a score's column is `ctx.s_cols` |
 | `softmax_dq.py` | dQ hooks: the `reduce` slot, `scores`, `p_from_lse`, `dropout` on dP, `ds`, `store_db`, `packs` |
 | `softmax_bwd.py` | dK/dV hooks in the transposed layout: `stage_rows` (LSE, Delta into LDS), `p_ds`, `packs` |
 | `tensor_io.py` | flat-pointer loads and stores; the LSE store |
@@ -439,6 +439,13 @@ gfx942's lessons hold (emit ops in the caller's order; never hoist into the
 prelude; rebuild the baseline 3x before calling an ISA diff real; NaN-fill
 outputs). Added here:
 
+- A skip branch around O pays only where the build has registers to spare
+  (`skip_unit_rescale`: `O *= corr` behind one ballot, skipped when every
+  lane's corr is exactly 1.0, so bit-identical). The branch splits the
+  scheduling region around O: hd 128 (232 VGPRs) gains 4-9%, but the builds
+  at 256 VGPRs spill more (hd 192: 12 -> 75 spilled VGPRs, -30%). With row
+  sub-tiles, OR their compares and ballot once. The policy table:
+  `tuning_fwd._SKIP_UNIT_RESCALE_HEAD_DIMS`.
 - A ternary in a kernel or `@flyc.jit` body becomes `scf.if`, not `select`.
   Helpers that hold one are `@flyc.jit` and inline while tracing, so the
   branch structure (and the ISA) matches hand-written code.
