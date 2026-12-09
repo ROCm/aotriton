@@ -43,6 +43,20 @@ The selection reads resolved knobs, not the head dim, so a pinned knob moves a
 build to the body that builds it (`k_prefetch_dist=0` at hd 128 is the narrow
 body). Each body asserts against the knobs it does not build.
 
+### Per-call rules
+
+Each `tuning_*.py` has a `variants(meta)`: `ati.derives` rules that pick knobs
+by the call's runtime values (`fmha_meta.RUNTIME_VALUES`: `max_seqlen_q`,
+`max_seqlen_k`, `window_left`, `window_right`, `hdim_qk`), as gfx950's
+forward does (`docs/flyc-kernel-tuning/`). AOT compiles one image per distinct
+override set of a functional and the C++ selector picks one per call; JIT's
+`tuning_<k>.plan(..., max_seqlen_q=..., ...)` applies the same rules
+(`fmha_utils.plan_runtime` derives the values from a call). gfx1201's rules
+are short-sequence tables: BLOCK_M (forward) and the dQ wave count by
+`max_seqlen_q`, the dK/dV wave count by `max_seqlen_k`, the narrow forward's
+BLOCK_N by `max_seqlen_k`; AOT builds causal on the window build, so they key
+on `meta.causal`. A body-selecting knob is a target like any other.
+
 - **Forward main**: Q resident; K row-major, V^T by transposed loads; tile j+1's
   K and V global loads issued after the barrier that publishes tile j's, riding
   the back edge in VGPRs (a binding prefetch: gfx1201 has no global->LDS copy).
@@ -424,7 +438,11 @@ outputs). Added here:
   cache stays on, keyed by `FLYDSL_EXTRA_SOURCE_DIRS=modules/flash/flyc` and a
   fresh `FLYDSL_RUNTIME_CACHE_DIR`. `coverage_summary.py` reports correctness
   first, then per cell the policy's TFLOPS against the best candidate, the long
-  reference, and the roofline the cell's own intensity allows.
+  reference, and the roofline the cell's own intensity allows. Every candidate
+  is planned per cell with the cell's runtime values, so the policy is the
+  build the per-call rules pick there; `--before <json>` adds an earlier
+  tree's policy (`{group tag: knobs}`, every knob pinned) as candidate
+  `before`, timed interleaved with it, for before/after evidence.
 
 Run from `modules/flash/flyc` with `AOTRITON_FLYDSL_KERNEL_ROOT` set; `conftest.py`
 turns FlyDSL's JIT cache off.

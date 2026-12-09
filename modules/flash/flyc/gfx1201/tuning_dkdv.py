@@ -60,6 +60,8 @@ from dataclasses import dataclass, replace
 
 from fmha_knobs import knobs_of, pinned
 from fmha_meta import FmhaInputMetadata
+import ati_bootstrap  # noqa: F401  (aotriton from this checkout)
+import aotriton.template_instantiation as ati
 from .knobs import BwdDkDvKnobs
 
 # One wave owns one WMMA M tile of KV rows. Not a knob: it is the instruction.
@@ -548,6 +550,80 @@ def plan(request: FmhaInputMetadata, overrides: BwdDkDvKnobs | None = None) -> B
                    block_dmodel_v=block_dmodel_v,
                    padded_head=(block_dmodel != head_dim) or (block_dmodel_v != head_dim_v))
     return BwdDkDvPlan(meta, resolve_knobs(meta, overrides))
+
+
+# ---------------------------------------------------------------------------
+# Per-call rules (`ati.derives` yielded by `variants`, `ir/runtime_rules.py`),
+# as the forward's (`tuning_fwd.variants`): keyed on `meta.causal`, since AOT
+# builds every causal mask on the window build; dropout functionals keep
+# their one build, bias ones unless the table names them. Any knob is a
+# target, the one that picks the body (`body`) included.
+# ---------------------------------------------------------------------------
+
+# The wave count (BLOCK_KV = 16 * waves / team) by `max_seqlen_k`:
+# (head_dim, mask) -> (largest max_seqlen_k, num_waves), mask "none", "causal"
+# (the window build) or "bias".
+#
+# The mirror of the forward's short-Q rule: a workgroup owns BLOCK_KV keys,
+# and past Sk its extra waves idle while it still streams every Q row.
+# `default_num_waves` buys Q/dO traffic per KV row with wide workgroups, which
+# a short Sk does not have. Short-sequence sweep (2026-12-09, bf16, fixed
+# B*H*pairs, Sq x Sk 16..8192), geomean / worst cell of the rule's cells (every
+# Sq) against the per-functional wave count:
+#
+#   head_dim  mask    waves  rule             geomean  worst
+#   80        none     8     Sk <= 64:  4      1.43    0.99
+#   80        causal   8     Sk <= 64:  4      1.04    0.99
+#   96        none     8     Sk <= 64:  4      1.46    1.04
+#   96        causal   8     Sk <= 64:  2      1.12    1.00
+#   128       none     8     Sk <= 32:  4      1.48    1.08
+#   128       causal   8     Sk <= 16:  4      1.20    0.98
+#   128       bias     8     Sk <= 32:  4      1.25    1.06
+#   160       none    16     Sk <= 128: 4      2.39    1.06
+#   160       causal  16     Sk <= 128: 4      1.56    1.01
+#   192       none    16     Sk <= 32:  4      1.65    0.99
+#   192       causal  16     Sk <= 32:  4      1.16    1.01
+#   224       none    16     Sk <= 64:  8      1.49    0.99
+#   224       causal  16     Sk <= 64:  8      1.33    0.99
+#   256       none    16     Sk <= 16:  4      1.49    1.19
+#   256       causal  16     Sk <= 16:  8      1.39    1.25
+#   256       bias    16     Sk <= 32:  8      1.41    1.14
+#   448       none    16     Sk <= 32:  8      1.31    1.19
+#   448       causal  16     Sk <= 512: 8      1.21    1.00
+#
+# 160 at 4 waves everywhere would be 2-3.4x at Sk <= 128 but 4-6% slower at
+# S8192-32768 (B2 H32 S8192 66.7 -> 64.3 non-causal), so it is a rule too.
+_SHORT_K_NUM_WAVES: dict[tuple[int, str], tuple[int, int]] = {
+    (80, "none"): (64, 4),
+    (80, "causal"): (64, 4),
+    (96, "none"): (64, 4),
+    (96, "causal"): (64, 2),
+    (128, "none"): (32, 4),
+    (128, "causal"): (16, 4),
+    (128, "bias"): (32, 4),
+    (160, "none"): (128, 4),
+    (160, "causal"): (128, 4),
+    (192, "none"): (32, 4),
+    (192, "causal"): (32, 4),
+    (224, "none"): (64, 8),
+    (224, "causal"): (64, 8),
+    (256, "none"): (16, 4),
+    (256, "causal"): (16, 8),
+    (256, "bias"): (32, 8),
+    (448, "none"): (32, 8),
+    (448, "causal"): (512, 8),
+}
+
+
+def variants(meta: FmhaInputMetadata):
+    """The per-call rules of `meta`'s functional."""
+    if meta.dropout:
+        return
+    mask = "bias" if meta.bias else "causal" if meta.causal else "none"
+    rule = _SHORT_K_NUM_WAVES.get((max(meta.block_dmodel, meta.block_dmodel_v), mask))
+    if rule:
+        bound, waves = rule
+        yield ati.derives('num_waves', to=waves, when=ati.le('max_seqlen_k', bound))
 
 
 # Unified entry (flyc/tuning_dkdv.py): the shared metadata.

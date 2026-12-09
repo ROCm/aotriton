@@ -32,6 +32,8 @@ from dataclasses import dataclass, replace
 
 from fmha_knobs import knobs_of, pinned
 from fmha_meta import FmhaInputMetadata
+import ati_bootstrap  # noqa: F401  (aotriton from this checkout)
+import aotriton.template_instantiation as ati
 from .knobs import FmhaKnobs
 
 # ---------------------------------------------------------------------------
@@ -596,6 +598,129 @@ def plan(request: FmhaInputMetadata, overrides: FmhaKnobs | None = None) -> Fmha
                    block_dmodel_v=block_dmodel_v,
                    padded_head=block_dmodel != head_dim)
     return FmhaPlan(meta, resolve_knobs(meta, overrides))
+
+
+# ---------------------------------------------------------------------------
+# Per-call rules (`ati.derives` yielded by `variants`, `ir/runtime_rules.py`):
+# JIT applies the ones holding for a call, AOT builds one image per distinct
+# override set and its selector picks one per call.
+#
+# AOT builds the masks as CAUSAL_TYPE 0 or 3: causal rides the window build,
+# fed the sentinel bounds (`host.fwd_causal_types`). So the rules key on
+# `meta.causal`, and JIT's causal types 1 and 2 take the window build's rules.
+# Bias and dropout functionals keep one build unless a table names them: the
+# sweep measured bias at three head dims and dropout not at all.
+# ---------------------------------------------------------------------------
+
+# BLOCK_M by `max_seqlen_q`: (head_dim, mask) -> (largest max_seqlen_q, BLOCK_M),
+# mask "none", "causal" (the window build) or "bias" (non-causal).
+#
+# A query block of BLOCK_M rows over fewer rows idles most of its waves and
+# still streams all of K and V, and BLOCK_M 256 (`_Q_TILES_BY_HEAD_DIM` 16)
+# does so up to Sq 256. From the short-sequence sweep (2026-12-09, bf16, fixed
+# B*H*pairs, Sq x Sk 16..8192 with the rows below the bound, every Sk), the
+# geomean / worst cell of the rule's cells against the per-functional BLOCK_M;
+# causal is bottom-right causal and the 128-wide window together:
+#
+#   head_dim  mask    BLOCK_M  rule              geomean  worst
+#   16        none    128      Sq <= 64:   32     1.60    1.23
+#   16        causal  128      Sq <= 512:  32     1.30    0.98
+#   64        none    256      Sq <= 128: 128     1.60    0.97   (fp16 the same)
+#   64        causal  256      Sq <= 128: 128     1.62    0.98   (fp16 the same)
+#   64        bias    256      Sq <= 64:  128     1.43    1.04   (Sq 128 loses 5%)
+#   80        none    256      Sq <= 64:  128     1.44    0.97
+#   80        causal  256      Sq <= 64:   64     1.56    1.08
+#   96        none    256      Sq <= 128: 128     1.44    0.98
+#   96        causal  256      Sq <= 128: 128     1.42    0.97
+#   160       none    256      Sq <= 32:   64     1.41    1.07
+#   160       causal  256      Sq <= 128: 128     1.55    0.98
+#
+# The bound is where the gain stops: past it BLOCK_M 256 is ahead again, and
+# from Sq 256 the smaller blocks lose up to 25% (160, non-causal: 0.76). The
+# BLOCK_M 128 builds (128, 192) and the sharded ones gain nothing; 224 and 256
+# lose at every Sq, their registers set by the 16-wave block.
+_SHORT_Q_BLOCK_M: dict[tuple[int, str], tuple[int, int]] = {
+    (16, "none"): (64, 32),
+    (16, "causal"): (512, 32),
+    (64, "none"): (128, 128),
+    (64, "causal"): (128, 128),
+    (64, "bias"): (64, 128),
+    (80, "none"): (64, 128),
+    (80, "causal"): (64, 64),
+    (96, "none"): (128, 128),
+    (96, "causal"): (128, 128),
+    (160, "none"): (32, 64),
+    (160, "causal"): (128, 128),
+}
+
+# BLOCK_N by `max_seqlen_k`: (head_dim, mask) -> (largest max_seqlen_k, BLOCK_N).
+#
+# The narrow body's wide KV tile (`_DIST0_BLOCK_N_BY_HEAD_DIM_NONCAUSAL`, 128
+# at head_dim 16) amortises the per-tile softmax over keys a short sequence
+# does not have: at Sk <= 64 a 128-column tile is mostly padding. BLOCK_N 64
+# there, same sweep: 1.16-1.72x on every Sq (geomean 1.53). A numerics change
+# for those calls: the KV loop sums 64-column tiles instead of one.
+_SHORT_K_BLOCK_N: dict[tuple[int, str], tuple[int, int]] = {
+    (16, "none"): (64, 64),
+}
+
+# BLOCK_M of the window build by the window's width: head_dim -> (widest
+# `window_left` and `window_right`, BLOCK_M), for calls past the short-Q rule
+# with `max_seqlen_k` >= `_WINDOW_MIN_SEQLEN_K`.
+#
+# A 256-row block under a band of W keys walks 256 + W key columns for W per
+# row; 64 or 128 rows waste less of each tile. Causal (the sentinels, `ge(...,
+# 0)` fails) keeps 256: there the long-sequence tables chose it. Bottom-right
+# windows (L, 0), Sq x Sk over {256..8192} x {1024..8192}, bf16, fixed
+# B*H*pairs, interleaved, geomean / worst cell against BLOCK_M 256:
+#
+#   head_dim  BLOCK_M  L=128          L=512          L=2048         causal
+#   64        128      1.233 / 1.076  1.255 / 1.154  1.094 / 1.044  1.058 / 0.978
+#   80         64      1.180 / 1.059  1.077 / 0.984  0.841 / 0.765
+#   96         64      1.245 / 1.027  1.171 / 0.979  1.016 / 0.969
+#   160       128      1.232 / 1.031  1.167 / 1.035  1.071 / 1.036  1.045 / 0.982
+#
+# Hence the widths: 2048 where 2048 still gains 6-9%, 512 where it stops.
+# Short Sk is left out: with Sq well past Sk most rows are dead and the smaller
+# block lost up to 5% (Sk 256-512 at Sq >= 2048).
+_WINDOW_MIN_SEQLEN_K = 1024
+_WINDOW_BLOCK_M: dict[int, tuple[int, int]] = {
+    64: (2048, 128),
+    80: (512, 64),
+    96: (512, 64),
+    160: (2048, 128),
+}
+
+
+def _mask(meta: FmhaInputMetadata) -> str | None:
+    """The rule tables' mask key; None for a functional the tables do not cover."""
+    if meta.dropout:
+        return None
+    if meta.causal:
+        return None if meta.bias else "causal"
+    return "bias" if meta.bias else "none"
+
+
+def variants(meta: FmhaInputMetadata):
+    """The per-call rules of `meta`'s functional."""
+    key = (meta.block_dmodel, _mask(meta))
+    short_q = 0
+    if key in _SHORT_Q_BLOCK_M:
+        short_q, block_m = _SHORT_Q_BLOCK_M[key]
+        yield ati.derives('block_m', to=block_m, when=ati.le('max_seqlen_q', short_q))
+    if key[1] == "causal" and meta.block_dmodel in _WINDOW_BLOCK_M:
+        width, block_m = _WINDOW_BLOCK_M[meta.block_dmodel]
+        yield ati.derives('block_m',
+                          to=block_m,
+                          when=(ati.gt('max_seqlen_q', short_q),
+                                ati.ge('max_seqlen_k', _WINDOW_MIN_SEQLEN_K),
+                                ati.ge('window_left', 0),
+                                ati.le('window_left', width),
+                                ati.ge('window_right', 0),
+                                ati.le('window_right', width)))
+    if key in _SHORT_K_BLOCK_N:
+        bound, block_n = _SHORT_K_BLOCK_N[key]
+        yield ati.derives('block_n', to=block_n, when=ati.le('max_seqlen_k', bound))
 
 
 # Unified entry (flyc/tuning_fwd.py): the shared metadata, pinned.
