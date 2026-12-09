@@ -124,14 +124,20 @@ _ROWS_PER_WAVE = 16
 # over the last-level cache, 64 MiB, with one exception: 160 non-causal
 # loses 7.6% renumbered at S8192 (160 MiB; 68.9 -> 63.7) and gains 6% at
 # S16384 (320 MiB; 65.9 -> 70.0), a register-allocation cliff of a build,
-# so its threshold is 256 MiB.
+# so its threshold was 256 MiB while it ran 8 waves.
 #
 # Under the renumbering the two masking modes of 384 and 512 agree; under
 # head-fastest hd 512 causal ran 38% faster than non-causal, which is how the
 # layout-API port could move one mode (+12.5%) and not the other: the build
 # was bound by K/V traffic, whose cache behaviour the schedule's timing moves.
+#
+# The 160 exception went with its 8-wave build. At 4 waves (`_NUM_WAVES_BY_HEAD_DIM`)
+# the 64 MiB test is the better one at every shape measured, and 256 MiB
+# would cost 4 waves 20% at B2 H32 S8192 (non-causal TFLOPS, 4 waves: 256 MiB
+# -> 64 MiB): B2 H32 S8192 59.4 -> 94.0, B1 H16 S8192 86.4 -> 93.0, B4 H32
+# S4096 79.3 -> 87.7, B8 H32 S2048 84.4 -> 84.3, B1 H16 S16384 83.8 -> 92.8.
 _TILE_FASTEST_KV_BYTES = 64 << 20
-_TILE_FASTEST_KV_BYTES_BY_BUILD: dict[tuple[int, bool], int] = {(160, False): 256 << 20}
+_TILE_FASTEST_KV_BYTES_BY_BUILD: dict[tuple[int, bool], int] = {}
 
 
 def default_tile_fastest_kv_bytes(head_dim: int, causal: bool) -> int:
@@ -203,7 +209,16 @@ def default_tile_fastest_kv_bytes(head_dim: int, causal: bool) -> int:
 # with it on; w12 with the policy's scheduler attribute too is 71.0/70.7.)
 # Not monotone, so a table: the winners keep their registers (256 at w8: 235
 # VGPRs, no spill; 384 at w12: 256 VGPRs, 0-8 bytes of scratch).
-_NUM_WAVES_BY_HEAD_DIM: dict[int, int] = {16: 16, 192: 16, 224: 16, 256: 8, 384: 12, 512: 8}
+#
+# 160 at 4 waves (BLOCK_M 64), from the short-sequence sweep (2026-12-09,
+# B*H*pairs fixed, Sq x Sk 16..8192, bf16): 4 against 8 waves is 1.08-1.58x
+# on every cell, non-causal and causal (geomean 1.33 / 1.28), and at long
+# lengths with the 64 MiB tile-fastest test (`_TILE_FASTEST_KV_BYTES`),
+# interleaved, 0.4.2, TFLOPS 8 -> 4 waves non-causal / causal: B2 H32 S8192
+# 74.5 -> 94.0 / 75.8 -> 91.3, B1 H16 S16384 77.1 -> 92.8 / 77.1 -> 92.9,
+# B1 H4 S32768 77.8 -> 91.4 / 80.0 -> 94.0. Bitwise the same: a wave owns 16
+# Q rows whatever the count.
+_NUM_WAVES_BY_HEAD_DIM: dict[int, int] = {16: 16, 160: 4, 192: 16, 224: 16, 256: 8, 384: 12, 512: 8}
 _DEFAULT_NUM_WAVES = 8
 
 # Head-dim shards: waves cooperating on one Q row sub-tile, each holding only
@@ -271,7 +286,15 @@ _DEFAULT_SHARDS = 1
 # forward, where a wider tile amortises the per-tile softmax. Widening it would
 # add 2 * BLOCK_N/16 * 8 VGPRs against a head_dim-proportional budget that is
 # already the binding constraint. Revisit only at head_dim <= 32.
-_BLOCK_N_BY_HEAD_DIM: dict[int, int] = {256: 16, 384: 16, 512: 16}
+#
+# 224 is that constraint made visible: at BLOCK_N 32 (16 waves) it spills 113
+# VGPRs, and 16 frees the S and dP accumulators that tip it. Short-sequence
+# sweep (2026-12-09, Sq x Sk 16..8192, bf16, BLOCK_N 32 -> 16): 1.23-2.40x on
+# every cell, non-causal. Long, interleaved, 0.4.2, TFLOPS non-causal / causal:
+# B2 H32 S8192 54.5 -> 71.1 / 52.5 -> 81.4, B1 H16 S16384 53.4 -> 72.6 / 54.6 -> 83.4,
+# B1 H4 S32768 52.6 -> 73.1 / 54.3 -> 85.5. A numerics change: dQ sums over
+# KV tiles of 16 columns instead of 32, a different order.
+_BLOCK_N_BY_HEAD_DIM: dict[int, int] = {224: 16, 256: 16, 384: 16, 512: 16}
 _DEFAULT_BLOCK_N = 32
 
 # How K reaches GEMM3 (`dq += K^T @ dS^T`).
