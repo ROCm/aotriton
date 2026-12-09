@@ -194,23 +194,33 @@ def live_keys(sq, sk, mask):
     return sk
 
 
-def min_bytes(kernel, hd, sq, sk, feature, mask="none"):
-    """DRAM bytes one (batch, head) of a cell must move at least: every input
-    read once, every output written once (2-byte elements, f32 LSE/delta);
-    K and V (and dK, dV) only the rows some query attends to.
+def live_queries(sq, sk, mask):
+    """Query rows of one sequence that attend to at least one key under `mask`
+    (bottom-right causal or window with Sq > Sk leaves the first Sq - Sk dead)."""
+    if mask == "none":
+        return sq
+    return min(sq, sk)
 
-    The roofline's memory side: with the FLOP count it gives the intensity a
-    cell cannot beat, whatever the kernel does (`coverage_summary`'s
-    attainable figure).
+
+def min_bytes(kernel, hd, sq, sk, feature, mask="none"):
+    """DRAM bytes one (batch, head) of a cell must move at least.
+
+    Every input row some live pair needs is read once (Q and dO only the
+    live query rows, K and V only the live key rows), every output written
+    once: O, LSE and dQ for every query row (a dead row still gets its O = 0
+    and LSE = +inf), dK and dV for every key row. 2-byte elements, f32
+    LSE/delta. With the FLOP count it gives the intensity a cell cannot beat,
+    whatever the kernel does (`coverage_summary`'s attainable figure).
     """
     e = 2 * hd
-    sk = live_keys(sq, sk, mask)
+    lq = live_queries(sq, sk, mask)
+    lk = live_keys(sq, sk, mask)
     if kernel == "fwd":
-        n = (2 * sq + 2 * sk) * e + 4 * sq
+        n = lq * e + 2 * lk * e + sq * e + 4 * sq
     elif kernel == "dq":
-        n = (3 * sq + 2 * sk) * e + 8 * sq
+        n = 2 * lq * e + 2 * lk * e + sq * e + 8 * lq
     else:
-        n = (2 * sq + 4 * sk) * e + 8 * sq
+        n = 2 * lq * e + 2 * lk * e + 2 * sk * e + 8 * lq
     if feature == "bias":
         n += 2 * sq * sk * (2 if kernel == "dq" else 1)
     return n
