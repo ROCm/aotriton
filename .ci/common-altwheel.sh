@@ -131,7 +131,7 @@ altwheel_wheel_requirement() {
 #                       /cache/wheels but built on the host at WHEEL_CACHE_DIR)
 # <default_hash>        the hash to use for .venvs.default -- not a fallback
 #                       in the sense of "least preferred": it's the actual
-#                       submodule-pinned commit, the normal/standard Triton
+#                       third_party/triton.txt commit, the normal/standard Triton
 #                       everything builds against. Altwheel exists to bump
 #                       Triton independently for specific arches/kernels; an
 #                       alt venv is the odd case, not the default one. Only

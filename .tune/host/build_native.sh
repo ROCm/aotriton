@@ -33,7 +33,7 @@
 # Triton is not built: the build venv is created from the base interpreter, so
 # the active venv's site-packages (which hold triton) are put on PYTHONPATH and
 # AOTRITON_INHERIT_SYSTEM_SITE_TRITON=ON verifies the import. The compiler is
-# therefore the venv's Triton, not third_party/triton's pin: say so when a
+# therefore the venv's Triton, not third_party/triton.txt's pin: say so when a
 # result is published.
 
 set -euo pipefail

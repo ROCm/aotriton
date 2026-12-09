@@ -46,10 +46,10 @@ three channels that version separately.
 | `third_party/flydsl-kernel.txt` | a git tag | a source tree supplying FlyDSL's shared kernel libraries |
 | `third_party/flydsl-llvm.txt` | a `git+<url>@<ref>` line, or nothing | the LLVM that wheel must be built against |
 
-**The compiler is a wheel, not a submodule,** because FlyDSL bundles its own
+**The compiler is a wheel, not a source tree,** because FlyDSL bundles its own
 LLVM/MLIR: its `setup.py` wants a prebuilt bundled MLIR, so
-`pip install third_party/flydsl` would not be self-contained the way the
-Triton submodule is. Two ways to move off the pinned wheel, for two different
+`pip install third_party/flydsl` would not be self-contained the way a Triton
+build from source is. Two ways to move off the pinned wheel, for two different
 situations: edit `flydsl-compiler.txt` once a build is published and every
 build should use it; set `AOTRITON_USE_LOCAL_FLYDSL_WHEEL` for a wheel that
 exists only on local disk.

@@ -157,8 +157,8 @@ ensure the requested commit hashes are reachable, then performs a shallow clone
 per hash into a tmpfs for the actual wheel build.
 
 The `--yaml` flag is still optional. When provided, its `.venvs` hashes are
-built in addition to the embedded `third_party/triton` submodule (unless the
-YAML supplies `.venvs.default`, which replaces the submodule hash).
+built in addition to the commit `third_party/triton.txt` pins (unless the
+YAML supplies `.venvs.default`, which replaces it).
 
 Every `.venvs` entry is a PEP 508 requirement, a string or a map
 `{pep508, pat_environ}` (see `.ci/AltWheelExample.yaml` for the full source

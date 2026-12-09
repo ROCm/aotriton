@@ -3,7 +3,7 @@
 ```
 pip install -r requirements.txt
 # Preferred since 0.12; build inside a container if possible to avoid https://github.com/ROCm/aotriton/issues/166
-pip wheel third_party/triton -w /tmp/triton_wheel/
+pip wheel -r third_party/triton.txt -w /tmp/triton_wheel/
 mkdir build
 cd build
 export PKG_CONFIG_PATH="${PKG_CONFIG_PATH}:${CONDA_PREFIX}/lib/pkgconfig"

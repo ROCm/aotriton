@@ -27,6 +27,32 @@ pin_line() {
   printf '%s' "${pin}"
 }
 
+# Fields of the PEP 508 requirement a pin file holds (third_party/triton.txt),
+# read by python/altwheel.py -- the one parser, run as a plain file so the host
+# needs no aotriton install and no python3-packaging (it has a stdlib fallback).
+_PIN_ALTWHEEL_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")/../python" && pwd)/altwheel.py"
+
+# <field> of the requirement in pin file <file>: name, url, specifier, marker,
+# or for a git+ requirement origin, ref, sha. Empty when not applicable. An empty
+# pin is an error: these files exist to name something.
+pin_requirement_field() {
+  local file="$1" field="$2" pin
+  pin="$(pin_line "${file}")" || return 1
+  if [[ -z "${pin}" ]]; then
+    echo "Error: ${file} is empty; it must hold one PEP 508 requirement." >&2
+    return 1
+  fi
+  python3 -I "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field "${field}"
+}
+
+# Succeeds iff the requirement in <file> is a git+ direct reference, i.e. names
+# a commit to build rather than something pip can fetch.
+pin_is_git() {
+  local pin
+  pin="$(pin_line "$1")" || return 1
+  [[ -n "${pin}" ]] && python3 -I "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --is_git
+}
+
 # One git URL pin, `[<name> @ ]git+<scheme>://<url>@<ref>[#<sha1>]`:
 #
 #   git+https://github.com/ROCm/llvm-project@aotriton/0.14b/rc0#<sha1>

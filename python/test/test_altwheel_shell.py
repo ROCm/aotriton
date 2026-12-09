@@ -181,3 +181,49 @@ def test_resolve_triton_hashes_rejects_index_default(sh, tmp_path):
 def test_resolve_triton_hashes_rejects_unpinned(sh, tmp_path):
     out = _resolve_hashes(sh, _yaml(tmp_path, {'default': f'triton @ git+{GH}@main'}))
     assert out.returncode != 0 and 'does not pin a commit' in out.stderr
+
+
+# --- third_party/triton.txt, the default Triton ---
+
+def _tree(tmp_path, pin):
+    src = tmp_path / 'tree'
+    (src / 'third_party').mkdir(parents=True, exist_ok=True)
+    (src / 'third_party' / 'triton.txt').write_text(pin)
+    return src
+
+
+def _hashes_of(sh, src):
+    return subprocess.run(['bash', str(CI / 'resolve-triton-hashes.sh'), str(src)],
+                          capture_output=True, text=True, env=sh.env)
+
+
+def test_default_hash_from_pin(sh, tmp_path):
+    for pin in (f'# c\ntriton @ git+{GH}@{SHA}\n', f'triton @ git+{GH}@aotriton/x#{SHA}\n'):
+        out = _hashes_of(sh, _tree(tmp_path, pin))
+        assert (out.returncode, out.stdout.strip()) == (0, SHA), out.stderr
+
+
+def test_default_hash_pin_without_commit(sh, tmp_path):
+    out = _hashes_of(sh, _tree(tmp_path, f'triton @ git+{GH}@main\n'))
+    assert out.returncode != 0 and 'does not pin a commit' in out.stderr
+
+
+def test_default_hash_published_pin(sh, tmp_path):
+    out = _hashes_of(sh, _tree(tmp_path, 'triton==3.9.0\n'))
+    assert out.returncode != 0 and 'published Triton' in out.stderr
+
+
+def test_pin_helpers(sh, tmp_path):
+    git = tmp_path / 'git.txt'
+    git.write_text(f'# c\ntriton @ git+{GH}@main#{SHA}\n')
+    idx = tmp_path / 'idx.txt'
+    idx.write_text('triton==3.9.0\n')
+    pins = f'. {CI}/common-pin.sh;'
+    assert sh(f'{pins} pin_is_git {git}').returncode == 0
+    assert sh(f'{pins} pin_is_git {idx}').returncode != 0
+    for field, expected in [('origin', GH), ('ref', 'main'), ('sha', SHA), ('name', 'triton')]:
+        assert sh(f'{pins} pin_requirement_field {git} {field}').stdout == expected
+    empty = tmp_path / 'empty.txt'
+    empty.write_text('# nothing\n')
+    out = sh(f'{pins} pin_requirement_field {empty} sha')
+    assert out.returncode != 0 and 'empty' in out.stderr

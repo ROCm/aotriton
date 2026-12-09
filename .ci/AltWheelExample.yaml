@@ -28,10 +28,10 @@
 # Deprecated, still read with a warning: a bare 40-hex SHA, and the map
 # {hash, origin, pat_environ}.
 venvs:
-  # default: the commit pinned by third_party/triton (or by venvs.default, which
+  # default: the commit pinned by third_party/triton.txt (or by venvs.default, which
   # must then be a git+ entry: it names the commit every build compiles with)
   # a git+ entry, built from the origin it names:
-  navi3x: triton @ git+https://github.com/ROCm/triton@aotriton-hyperjump#4280ed1111111111111111111111111111111111
+  navi3x: triton @ git+https://github.com/ROCm/triton@main#4280ed1111111111111111111111111111111111
   # the ref may be the commit itself:
   vllm: triton @ git+https://github.com/ROCm/triton@6b70e716aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   # {pep508, pat_environ}: pat_environ names the environment variable holding a

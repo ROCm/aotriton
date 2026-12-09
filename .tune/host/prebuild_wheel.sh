@@ -97,6 +97,13 @@ stage_triton() {
     ALTWHEEL_YAML="$AOTRITON_ROOT/.ci/${version_dir}.yaml"
   fi
 
+  # A pin naming a published Triton (triton==3.9.0) has no wheel to build, and
+  # build_triton_wheel.sh hands the requirement itself to the build.
+  if [ -z "$ALTWHEEL_YAML" ] && ! pin_is_git "$AOTRITON_ROOT/third_party/triton.txt"; then
+    echo "third_party/triton.txt pins a published Triton: no Triton wheel to pre-build."
+    return 0
+  fi
+
   local HASHES
   mapfile -t HASHES < <(bash "$AOTRITON_ROOT/.ci/resolve-triton-hashes.sh" "$AOTRITON_ROOT" "$ALTWHEEL_YAML")
 

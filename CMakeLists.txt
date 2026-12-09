@@ -162,8 +162,8 @@ if(DEFINED ENV{AOTRITON_DEBUG_SKIP_TRITON_KERNELS})
     "'${_AOTRITON_SKIP_TRITON_ENV}' as the default; -D or a value cached by an "
     "earlier configure of this build directory takes precedence).")
 endif()
-option(AOTRITON_INHERIT_SYSTEM_SITE_TRITON "Use system site packages and verify triton availability instead of building from source" OFF)
-set(_triton_pep508_doc "Install Triton with pip from this PEP 508 requirement (e.g. triton==3.9.0) or local wheel path, instead of building third_party/triton.")
+option(AOTRITON_INHERIT_SYSTEM_SITE_TRITON "Use system site packages and verify triton availability instead of installing a Triton wheel" OFF)
+set(_triton_pep508_doc "Install Triton with pip from this PEP 508 requirement (e.g. triton==3.9.0) or local wheel path, instead of the one third_party/triton.txt pins.")
 set(AOTRITON_TRITON_WHEEL_PEP508 "" CACHE STRING "${_triton_pep508_doc}")
 set(AOTRITON_USE_LOCAL_TRITON_WHEEL "" CACHE STRING "Deprecated alias of AOTRITON_TRITON_WHEEL_PEP508.")
 # Move the alias into the new name and clear it, so a reused build directory
@@ -441,16 +441,10 @@ elseif(AOTRITON_INHERIT_SYSTEM_SITE_TRITON)
     message(FATAL_ERROR "[AOTriton] AOTRITON_INHERIT_SYSTEM_SITE_TRITON is enabled but triton is not available in the virtual environment. Please install triton or disable this option. ${TRITON_OUTPUT}")
   endif()
 else()
-  set(TRITON_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/triton_build")
-  execute_process(COMMAND ${CMAKE_COMMAND} -E make_directory "${TRITON_BUILD_DIR}")
-  # set(AOTRITON_TRITON_EGGLINK "${VENV_SITE}/triton.egg-link")
-  # message("AOTRITON_TRITON_EGGLINK ${AOTRITON_TRITON_EGGLINK}")
-
   set(AOTRITON_TRITON_SO "${VENV_SITE}/${VENV_REL_TRITON}")
 
   # The altwheel config's .venvs.default supplies the main venv's Triton
-  # (mutually exclusive with AOTRITON_TRITON_WHEEL_PEP508, enforced above), so
-  # callers using altwheel need not check out third_party/triton/ at all.
+  # (mutually exclusive with AOTRITON_TRITON_WHEEL_PEP508, enforced above).
   set(ALT_DEFAULT_MODE "")
   if(AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE)
     aotriton_altwheel_entry(default ALT_DEFAULT_MODE ALT_DEFAULT_VALUE)
@@ -470,24 +464,38 @@ else()
     # Kernels compile with that interpreter; the alt-venv loop below checks it.
     message(STATUS "[AOTriton] .venvs.default is python:${ALT_DEFAULT_VALUE}, no Triton installed into ${VENV_DIR}")
   else()
-    # Check if pip is available at configure time
-    execute_process(
-      COMMAND "${VENV_BIN_PYTHON}" -m pip --version
-      RESULT_VARIABLE _PIP_RESULT
-      OUTPUT_QUIET ERROR_QUIET
-    )
-    if(_PIP_RESULT EQUAL 0)
-      add_custom_command(OUTPUT "${AOTRITON_TRITON_SO}"
-        COMMAND ${CMAKE_COMMAND} -E env TRITON_BUILD_PROTON=OFF VIRTUAL_ENV=${VENV_DIR} TRITON_BUILD_DIR=${TRITON_BUILD_DIR} "${VENV_BIN_PYTHON}" -m pip install .
-        WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/third_party/triton/"
-      )
-    else()
-      message(STATUS "[AOTriton] pip not available, falling back to setup.py develop for triton")
-      add_custom_command(OUTPUT "${AOTRITON_TRITON_SO}"
-        COMMAND ${CMAKE_COMMAND} -E env TRITON_BUILD_PROTON=OFF VIRTUAL_ENV=${VENV_DIR} TRITON_BUILD_DIR=${TRITON_BUILD_DIR} "${VENV_BIN_PYTHON}" setup.py develop
-        WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/third_party/triton/"
-      )
+    # Neither a wheel nor an altwheel default: Triton is whatever
+    # third_party/triton.txt pins. CMake never builds Triton from source.
+    set(_triton_pin_file "${CMAKE_CURRENT_LIST_DIR}/third_party/triton.txt")
+    file(STRINGS "${_triton_pin_file}" _triton_pin_lines ENCODING UTF-8)
+    set(_triton_req "")
+    foreach(_line IN LISTS _triton_pin_lines)
+      string(STRIP "${_line}" _line)
+      if(_line AND NOT _line MATCHES "^#")
+        set(_triton_req "${_line}")
+        break()
+      endif()
+    endforeach()
+    if(NOT _triton_req)
+      message(FATAL_ERROR "[AOTriton] ${_triton_pin_file} holds no requirement.")
     endif()
+    if(_triton_req MATCHES "git\\+")
+      # A commit, not a wheel: pip would compile Triton here, which is not
+      # supported. Build the wheel first.
+      message(FATAL_ERROR
+        "[AOTriton] No Triton wheel was given, and third_party/triton.txt pins a commit:\n"
+        "    ${_triton_req}\n"
+        "AOTriton does not build Triton from source. Build the wheel from that pin, e.g.\n"
+        "    pip wheel -r ${_triton_pin_file} -w /tmp/triton_wheel/\n"
+        "(inside a container if possible, or with .ci/build_triton_wheels.sh), then configure with\n"
+        "    -DAOTRITON_TRITON_WHEEL_PEP508=/tmp/triton_wheel/<triton wheel>.whl\n"
+        "or with -DAOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE=<resolved altwheel yaml>.")
+    endif()
+    message(STATUS "[AOTriton] Triton from third_party/triton.txt: ${_triton_req}")
+    aotriton_pip_install_pep508(OUTPUT "${AOTRITON_TRITON_SO}"
+                                VENV "${VENV_DIR}"
+                                REQUIREMENT "${_triton_req}"
+                                STAMP "${CMAKE_CURRENT_BINARY_DIR}/triton_wheel_pep508.txt")
   endif()
   if(NOT ALT_DEFAULT_MODE STREQUAL "python")
     LIST(APPEND ALL_TRITON_SOS "${AOTRITON_TRITON_SO}")

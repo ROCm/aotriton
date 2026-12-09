@@ -51,8 +51,15 @@ if [ -z "$(docker images -q ${BASE_DOCKER_IMAGE} 2>/dev/null)" ]; then
 fi
 # TRITON_GIT_ORIGIN may be overridden from the environment (e.g. by
 # releasesuite-git-head.sh --triton_origin) to fetch Triton from a fork or a
-# local checkout via the file:// protocol.
-TRITON_GIT_ORIGIN="${TRITON_GIT_ORIGIN:-https://github.com/ROCm/triton}"
+# local checkout via the file:// protocol. Otherwise it is the origin of the
+# default Triton, third_party/triton.txt.
+. "${SCRIPT_DIR}/common-pin.sh"
+if [[ -z "${TRITON_GIT_ORIGIN:-}" ]]; then
+  TRITON_GIT_ORIGIN="https://github.com/ROCm/triton"
+  if pin_is_git "${SCRIPT_DIR}/../third_party/triton.txt"; then
+    TRITON_GIT_ORIGIN="$(pin_requirement_field "${SCRIPT_DIR}/../third_party/triton.txt" origin)" || exit 1
+  fi
+fi
 
 mkdir -p "${WHEEL_OUTPUT_DIR}"
 require_writable "${WHEEL_OUTPUT_DIR}" || exit 1
