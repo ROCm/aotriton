@@ -221,7 +221,7 @@ third pin, independent of the other two, **expected to be empty almost always**
 | `flydsl-llvm.txt` | what a build does |
 |---|---|
 | empty | steady state: install the wheel `flydsl-compiler.txt` pins |
-| non-empty, local wheel supplied (`-DAOTRITON_USE_LOCAL_FLYDSL_WHEEL`) | proceed with that wheel |
+| non-empty, local wheel supplied (`-DAOTRITON_FLYDSL_PEP508`) | proceed with that wheel |
 | non-empty, no local wheel | **fail at configure time** (`CMakeLists.txt`); a runtime-only build (`AOTRITON_NOIMAGE_MODE`) is exempt, it compiles no kernels |
 
 Row three is deliberate: the bad LLVM miscompiles register spills, so kernels come

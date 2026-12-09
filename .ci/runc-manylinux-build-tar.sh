@@ -164,7 +164,7 @@ if [ "${NOIMAGE_MODE}" == "OFF" ]; then
       echo "Error: AOTRITON_USE_LOCAL_FLYDSL_WHEEL points at a file this container cannot see: ${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}" >&2
       exit 1
     fi
-    build_args+=("-DAOTRITON_USE_LOCAL_FLYDSL_WHEEL=${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}")
+    build_args+=("-DAOTRITON_FLYDSL_PEP508=${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}")
   fi
 fi
 

@@ -7,7 +7,7 @@
 # runc-build-flydsl-wheel.sh. Same shape as build_triton_wheels.sh.
 #
 # The product is a path handed to `.ci/build-test.sh --flydsl_wheel` (or to
-# cmake as -DAOTRITON_USE_LOCAL_FLYDSL_WHEEL). build-test.sh gains nothing from
+# cmake as -DAOTRITON_FLYDSL_PEP508). build-test.sh gains nothing from
 # this script and still just builds; orchestration lives in the caller, which
 # for a release is .ci/releasesuite-git-head.sh.
 #

@@ -54,8 +54,9 @@ LLVM/MLIR: its `setup.py` wants a prebuilt bundled MLIR, so
 `pip install third_party/flydsl` would not be self-contained the way a Triton
 build from source is. Two ways to move off the pinned wheel, for two different
 situations: edit `flydsl-compiler.txt` once a build is published and every
-build should use it; set `AOTRITON_USE_LOCAL_FLYDSL_WHEEL` for a wheel that
-exists only on local disk.
+build should use it; set `AOTRITON_FLYDSL_PEP508` (a PEP 508 requirement, or the
+absolute path of a wheel) for a wheel that exists only on local disk. The
+former name, `AOTRITON_USE_LOCAL_FLYDSL_WHEEL`, is a deprecated alias.
 
 **The kernel tree is a second pin because the wheel ships no `kernels/` at
 all,** and vendored kernels are written against FlyDSL's shared kernel

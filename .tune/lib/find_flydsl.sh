@@ -13,7 +13,7 @@
 #
 # What is NOT deferred is that .tune needs an answer today: with
 # third_party/flydsl-llvm.txt non-empty, CMakeLists.txt's tripwire fails every
-# image-mode configure that does not pass AOTRITON_USE_LOCAL_FLYDSL_WHEEL, so
+# image-mode configure that does not pass AOTRITON_FLYDSL_PEP508, so
 # libbld and testbld do not build at all. This file is the smallest thing that
 # unblocks them. When .ci/ takes ownership, delete it and repoint the three
 # callers (.tune/host/prebuild_wheel.sh, .tune/container/testbld,
