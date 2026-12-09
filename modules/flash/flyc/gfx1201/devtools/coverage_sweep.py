@@ -205,9 +205,10 @@ def main():
     p.add_argument("--gpu", type=int, required=True, help="HIP index of the GPU this driver owns")
     p.add_argument("--lease", default=None, help="gpulease.py: run each check/time worker through it")
     p.add_argument("--plan",
-                   choices=("baseline", "cross"),
+                   choices=("baseline", "cross", "gqa"),
                    default="baseline",
-                   help="baseline: coverage_space.baseline_groups; cross: the full product of the filters")
+                   help="baseline: coverage_space.baseline_groups; cross: the full product of the filters; "
+                   "gqa: coverage_space.gqa_groups (GQA ratios, `--gqa_ratios`)")
     p.add_argument("--shard", default="0/1", help="i/n: this driver serves every n-th group from i")
     p.add_argument("--kernels", nargs="+", choices=space.KERNELS, default=list(space.KERNELS))
     p.add_argument("--head_dims", type=int, nargs="+", default=list(space.HEAD_DIMS))
@@ -215,6 +216,7 @@ def main():
     p.add_argument("--masks", nargs="+", choices=space.MASKS + space.EXTRA_MASKS, default=list(space.MASKS))
     p.add_argument("--features", nargs="+", choices=space.FEATURES, default=list(space.FEATURES))
     p.add_argument("--seqlens", type=int, nargs="+", default=list(space.SEQLENS))
+    p.add_argument("--gqa_ratios", type=int, nargs="+", default=list(space.GQA_RATIOS), help="--plan gqa's ratios")
     p.add_argument("--long_cells",
                    type=json.loads,
                    default=[list(c) for c in space.LONG_CELLS],
@@ -247,6 +249,11 @@ def main():
 
     if args.plan == "baseline":
         groups = space.baseline_groups(args.kernels, args.head_dims)
+    elif args.plan == "gqa":
+        groups = space.gqa_groups([k for k in args.kernels if k in space.GQA_KERNELS],
+                                  [h for h in args.head_dims if h in space.GQA_HEAD_DIMS],
+                                  [m for m in args.masks if m in space.GQA_MASKS + ("win_br_128_0",)],
+                                  args.gqa_ratios)
     else:
         groups = space.groups(args.kernels, args.head_dims, args.dtypes, args.masks, args.features)
     i, n = (int(x) for x in args.shard.split("/"))

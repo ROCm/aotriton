@@ -43,7 +43,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import coverage_space as space  # noqa: E402
 
-GKEYS = ("kernel", "hd", "dtype", "mask", "feature")
+GKEYS = ("kernel", "hd", "dtype", "mask", "feature", "gqa")
 
 
 def latest(recs):
@@ -55,7 +55,7 @@ def latest(recs):
 
 
 def gkey(r):
-    return tuple(r[k] for k in GKEYS)
+    return tuple(space.gqa_of(r) if k == "gqa" else r[k] for k in GKEYS)
 
 
 def tag(g):
@@ -166,8 +166,8 @@ def main():
             own_ref[g] = max(sq_cells, key=lambda r: r["sq"])["tf"]
 
     def compute_roof(g):
-        unmasked = (g[0], g[1], g[2], "none", g[4])
-        plain = (g[0], g[1], g[2], "none", "none")
+        unmasked = (g[0], g[1], g[2], "none", g[4], g[5])
+        plain = (g[0], g[1], g[2], "none", "none", g[5])
         return max(own_ref.get(g, 0.0), own_ref.get(unmasked, 0.0), own_ref.get(plain, 0.0))
 
     for g, rs in sorted(by_group.items()):
@@ -194,7 +194,7 @@ def main():
             pol_tf[c] = pol["tf"]
             eff_long[c] = pol["tf"] / ref_tf
             # TFLOPS the memory side allows: flops / (bytes / bandwidth).
-            mem_tf = pol["flops"] * args.bw_gbs * 1e-3 / (pol["B"] * pol["H"] * space.min_bytes(g[0], g[1], *c, g[4], g[3]))
+            mem_tf = pol["flops"] * args.bw_gbs * 1e-3 / (pol["B"] * pol["H"] * space.min_bytes(g[0], g[1], *c, g[4], g[3], g[5]))
             eff_att[c] = pol["tf"] / min(ref_tf, mem_tf)
             if good:
                 best = min(good, key=lambda r: r["us"])

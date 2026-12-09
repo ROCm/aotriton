@@ -11,7 +11,8 @@ gfx1201's kernels: the forward, dQ and dK/dV are three groups, each timed on
 its own (gfx950 times its backward as one split or fused call).
 
 A **group** is everything one worker process serves: `(kernel, head_dim,
-dtype, mask, feature)`. Every candidate build of the group, and every
+dtype, mask, feature)`, plus a GQA ratio `gqa` (query heads per KV head; 1,
+MHA, when absent). Every candidate build of the group, and every
 `(layout, seqlen_q, seqlen_k)` cell, run in that one process, so compile cost
 amortizes over the shapes and timing can interleave the candidates.
 
@@ -93,13 +94,29 @@ BASELINE_BIAS_HEAD_DIMS = (64, 128, 256)
 BASELINE_FP16_HEAD_DIMS = (64, 128)
 
 
+# The GQA campaign (`gqa_groups`): GQA head packing (`q_heads_per_block`) in
+# the forward and dQ, at GQA ratios 2, 4 and 8 (Hq 16: Hk 8, 4, 2).
+GQA_RATIOS = (2, 4, 8)
+GQA_HEAD_DIMS = (64, 128, 192, 224, 256)
+GQA_KERNELS = ("fwd", "dq")
+GQA_MASKS = ("none", "causal_br")
+
+
 def combo_valid(mask, feature):
     """Bias excludes causal and windows by construction (`make_traits`)."""
     return not (feature == "bias" and mask != "none")
 
 
-def group(kernel, hd, dtype, mask, feature):
-    return dict(kernel=kernel, hd=int(hd), dtype=dtype, mask=mask, feature=feature)
+def group(kernel, hd, dtype, mask, feature, gqa=1):
+    g = dict(kernel=kernel, hd=int(hd), dtype=dtype, mask=mask, feature=feature)
+    if gqa > 1:
+        g["gqa"] = int(gqa)
+    return g
+
+
+def gqa_of(g):
+    """A group's (or record's) GQA ratio: 1 (MHA) unless it names one."""
+    return int(g.get("gqa") or 1)
 
 
 def groups(kernels=KERNELS, head_dims=HEAD_DIMS, dtypes=DTYPES, masks=MASKS, features=FEATURES):
@@ -126,8 +143,17 @@ def baseline_groups(kernels=KERNELS, head_dims=HEAD_DIMS):
     return out
 
 
+def gqa_groups(kernels=GQA_KERNELS, head_dims=GQA_HEAD_DIMS, masks=GQA_MASKS, ratios=GQA_RATIOS):
+    """The GQA campaign: bf16, no feature, every ratio."""
+    out = []
+    for g in groups(kernels, head_dims, ("bf16",), masks, ("none",)):
+        out += [dict(g, gqa=r) for r in ratios]
+    return out
+
+
 def group_tag(g):
-    return f"{g['kernel']}-hd{g['hd']}-{g['dtype']}-{g['mask']}-{g['feature']}"
+    tag = f"{g['kernel']}-hd{g['hd']}-{g['dtype']}-{g['mask']}-{g['feature']}"
+    return tag + (f"-gqa{gqa_of(g)}" if gqa_of(g) > 1 else "")
 
 
 def record_key(r):
@@ -137,6 +163,7 @@ def record_key(r):
             r["dtype"],
             r["mask"],
             r["feature"],
+            gqa_of(r),
             r.get("layout"),
             r.get("sq"),
             r.get("sk"),
@@ -212,25 +239,26 @@ def live_queries(sq, sk, mask):
     return min(sq, sk)
 
 
-def min_bytes(kernel, hd, sq, sk, feature, mask="none"):
-    """DRAM bytes one (batch, head) of a cell must move at least.
+def min_bytes(kernel, hd, sq, sk, feature, mask="none", gqa=1):
+    """DRAM bytes one (batch, query head) of a cell must move at least.
 
     Every input row some live pair needs is read once (Q and dO only the
     live query rows, K and V only the live key rows), every output written
     once: O, LSE and dQ for every query row (a dead row still gets its O = 0
     and LSE = +inf), dK and dV for every key row. 2-byte elements, f32
-    LSE/delta. With the FLOP count it gives the intensity a cell cannot beat,
+    LSE/delta. Under GQA a query head's share of K and V (and dK, dV) is
+    1 / `gqa`. With the FLOP count it gives the intensity a cell cannot beat,
     whatever the kernel does (`coverage_summary`'s attainable figure).
     """
     e = 2 * hd
     lq = live_queries(sq, sk, mask)
     lk = live_keys(sq, sk, mask)
     if kernel == "fwd":
-        n = lq * e + 2 * lk * e + sq * e + 4 * sq
+        n = lq * e + 2 * lk * e / gqa + sq * e + 4 * sq
     elif kernel == "dq":
-        n = 2 * lq * e + 2 * lk * e + sq * e + 8 * lq
+        n = 2 * lq * e + 2 * lk * e / gqa + sq * e + 8 * lq
     else:
-        n = 2 * lq * e + 2 * lk * e + 2 * sk * e + 8 * lq
+        n = 2 * lq * e + (2 * lk * e + 2 * sk * e) / gqa + 8 * lq
     if feature == "bias":
         n += 2 * sq * sk * (2 if kernel == "dq" else 1)
     return n

@@ -73,10 +73,15 @@ TORCH_DTYPE = {"bf16": torch.bfloat16, "fp16": torch.float16}
 
 # Correctness pass shape; every build serves any head count (strides are run
 # time, `num_heads` is read only under `strides_constexpr`), so all builds are
-# compiled for one head.
+# compiled for one head. A GQA group (`gqa` query heads per KV head) checks two
+# KV heads, `2 * gqa` query heads.
 CHECK_BATCH = 2
 CHECK_HEADS = 2
 BUILD_HEADS = 1
+
+
+def check_heads(group):
+    return 2 * space.gqa_of(group) if space.gqa_of(group) > 1 else CHECK_HEADS
 
 # Tolerances, gfx950's sweep's (from the JIT tests):
 #   forward O    1.5e-2 absolute, scaled by max(1, max|ref|)
@@ -312,6 +317,8 @@ class Problem:
         self.layout = layout
         self.sq, self.sk = sq, sk
         self.H = heads
+        # K and V carry one head per GQA group of `gqa` query heads.
+        self.Hk = heads // space.gqa_of(group)
         hd = group["hd"]
         dt = TORCH_DTYPE[group["dtype"]]
         self.dt = dt
@@ -349,8 +356,8 @@ class Problem:
         self.Tq, self.Tk = Tq, Tk
         B, H = self.B, heads
         self.q = padded((B, H, Tq), hd, dt)
-        self.k = padded((B, H, Tk), hd, dt)
-        self.v = padded((B, H, Tk), hd, dt)
+        self.k = padded((B, self.Hk, Tk), hd, dt)
+        self.v = padded((B, self.Hk, Tk), hd, dt)
         self.do = padded((B, H, Tq), hd, dt) if need_bwd else None
         # The varlen bias contract (BHSS): sequence z owns slot z of a
         # `(num_seqs, H, max_seqlen_q, max_seqlen_k)` bias and reads its
@@ -379,8 +386,8 @@ class Problem:
         self.ref_lse = torch.zeros(B, H, self.Tq, device="cuda")
         if need_bwd:
             self.ref_dq = torch.zeros(B, H, self.Tq, hd, device="cuda")
-            self.ref_dk = torch.zeros(B, H, self.Tk, hd, device="cuda")
-            self.ref_dv = torch.zeros(B, H, self.Tk, hd, device="cuda")
+            self.ref_dk = torch.zeros(B, self.Hk, self.Tk, hd, device="cuda")
+            self.ref_dv = torch.zeros(B, self.Hk, self.Tk, hd, device="cuda")
             if self.bias is not None:
                 self.ref_db = torch.zeros(len(self.segments), H, self.sq, self.sk, device="cuda")
                 # dB is written in each slot's top-left seqlen_q[z] x
@@ -391,9 +398,10 @@ class Problem:
         for b, q0, sq, k0, sk, z in self.segments:
             qs, ks = slice(q0, q0 + sq), slice(k0, k0 + sk)
             bias = self.bias[z, :, 0:sq, 0:sk] if self.bias is not None else None
+            g = H // self.Hk
             o, lse, dq, dk, dv, ds = reference(self.q[b, :, qs],
-                                               self.k[b, :, ks],
-                                               self.v[b, :, ks],
+                                               self.k[b, :, ks].repeat_interleave(g, 0),
+                                               self.v[b, :, ks].repeat_interleave(g, 0),
                                                self.do[b, :, qs] if need_bwd else None,
                                                mask,
                                                bias,
@@ -404,8 +412,9 @@ class Problem:
             self.ref_live[b, :, qs] = torch.isfinite(lse)
             if need_bwd:
                 self.ref_dq[b, :, qs] = dq
-                self.ref_dk[b, :, ks] = dk
-                self.ref_dv[b, :, ks] = dv
+                # A KV head's gradient sums its group's query heads.
+                self.ref_dk[b, :, ks] = dk.view(self.Hk, g, *dk.shape[1:]).sum(1)
+                self.ref_dv[b, :, ks] = dv.view(self.Hk, g, *dv.shape[1:]).sum(1)
                 if ds is not None:
                     self.ref_db[z, :, 0:sq, 0:sk] = ds
                     self.db_live[z, :, 0:sq, 0:sk] = True
@@ -437,11 +446,12 @@ def group_meta(group, heads=BUILD_HEADS):
 
 def runtime_values(group, sq, sk):
     """The call's runtime values (`tuning_*.plan`'s keywords) at one cell: the
-    per-call rules read the maximum sequence lengths and the window bounds the
-    kernel receives (a causal mask's sentinels, a window's numbers)."""
+    per-call rules read the maximum sequence lengths, the window bounds the
+    kernel receives (a causal mask's sentinels, a window's numbers) and the
+    GQA ratio."""
     window, _ = window_args(group["mask"])
     wl, wr = window if window is not None else (0, 0)
-    return dict(max_seqlen_q=sq, max_seqlen_k=sk, window_left=wl, window_right=wr)
+    return dict(max_seqlen_q=sq, max_seqlen_k=sk, window_left=wl, window_right=wr, gqa_group=space.gqa_of(group))
 
 
 class Build:
@@ -492,8 +502,15 @@ class Candidate:
 BUILDS = {}
 
 
-def alternatives(kernel, knobs, causal):
+def alternatives(kernel, knobs, causal, gqa=1):
     """`[(name, overrides)]`: the pinned alternatives to the policy's build.
+
+    A GQA group (`gqa` > 1) of the forward or dQ takes GQA head packing instead:
+    `unpacked` (`q_heads_per_block` 1, the policy before its packing rules),
+    `pack<g>` (`q_heads_per_block` g, for every power of two g dividing the
+    ratio; BLOCK_M from the per-call rules), and for the forward
+    `pack<g>_bm<B>` at the per-functional BLOCK_M B too, which the short-Q
+    rules shrink for one head.
 
     Bounded on purpose (at most four per group): the levers a short sequence
     plausibly wants, each one step from the policy, both ways where a step
@@ -510,6 +527,16 @@ def alternatives(kernel, knobs, causal):
       follow), in whole teams, and the other Q staging block (16 <-> 32).
     """
     out = []
+    if gqa > 1 and kernel in ("fwd", "dq"):
+        # The policy without packing: where the per-call rules pack, the
+        # build before them (the same BLOCK_M rules, one head per block).
+        out.append(("unpacked", dict(q_heads_per_block=1)))
+        for g in (2, 4, 8, 16):
+            if g <= gqa and gqa % g == 0:
+                out.append((f"pack{g}", dict(q_heads_per_block=g)))
+                if kernel == "fwd":
+                    out.append((f"pack{g}_bm{knobs.block_m}", dict(q_heads_per_block=g, block_m=knobs.block_m)))
+        return out
     if kernel == "fwd":
         for f, name in ((2, "bm_half"), (4, "bm_quarter")):
             bm = knobs.block_m // f
@@ -554,7 +581,7 @@ def candidates(group, with_alternatives=True, before=None):
         _, pknobs = importlib.import_module(f"gfx1201.tuning_{kernel}").entry_plan(group_meta(group))
     except (ValueError, NotImplementedError, TypeError, AssertionError):
         return out
-    for name, over in alternatives(kernel, pknobs, space.MASK_SPEC[group["mask"]]["causal"]):
+    for name, over in alternatives(kernel, pknobs, space.MASK_SPEC[group["mask"]]["causal"], space.gqa_of(group)):
         out.append(Candidate(name, group, over))
     return out
 
@@ -607,8 +634,8 @@ class Buffers:
             if pb.bias is not None:
                 self.db = padded(pb.bias.shape[:-1], pb.sk, pb.dt, fill=fill)
         else:
-            self.dk = padded((pb.B, pb.H, pb.Tk), hd, pb.dt, fill=fill)
-            self.dv = padded((pb.B, pb.H, pb.Tk), hd, pb.dt, fill=fill)
+            self.dk = padded((pb.B, pb.Hk, pb.Tk), hd, pb.dt, fill=fill)
+            self.dv = padded((pb.B, pb.Hk, pb.Tk), hd, pb.dt, fill=fill)
 
 
 def launch(fn, pb, buf):
@@ -747,7 +774,7 @@ def run_compile(group, cands, seqlens, long_cells, done):
         if space.record_key(rec) in done:
             continue
         rec.update(knobs=asdict(b.knobs))
-        pb = Problem(group, "dense", 64, 64, 1, 1, need_bwd=kernel != "fwd", seed=0)
+        pb = Problem(group, "dense", 64, 64, check_heads(group), 1, need_bwd=kernel != "fwd", seed=0)
         lse = delta = None
         if kernel != "fwd":
             lse = torch.zeros(pb.lse_shape(), device="cuda")
@@ -789,7 +816,7 @@ def run_check(group, cands, seqlens, done):
                              layout,
                              sq,
                              sk,
-                             CHECK_HEADS,
+                             check_heads(group),
                              CHECK_BATCH,
                              need_bwd=not is_fwd,
                              seed=sq * 100003 + sk)
@@ -843,12 +870,13 @@ def bytes_per_batch(group, sq, sk, heads):
     """Device bytes one batch entry of a timed cell takes (inputs, outputs, LSE/delta, bias, dB)."""
     dp = (group["hd"] + 7) // 8 * 8
     kernel = group["kernel"]
+    hk = heads // space.gqa_of(group)
     if kernel == "fwd":
-        n = heads * (2 * sq + 2 * sk) * dp * 2 + heads * sq * 4
+        n = (heads * 2 * sq + hk * 2 * sk) * dp * 2 + heads * sq * 4
     elif kernel == "dq":
-        n = heads * (3 * sq + 2 * sk) * dp * 2 + heads * sq * 8
+        n = (heads * 3 * sq + hk * 2 * sk) * dp * 2 + heads * sq * 8
     else:
-        n = heads * (2 * sq + 4 * sk) * dp * 2 + heads * sq * 8
+        n = (heads * 2 * sq + hk * 4 * sk) * dp * 2 + heads * sq * 8
     if group["feature"] == "bias":
         skp = (sk + 7) // 8 * 8
         n += heads * sq * skp * 2 * (2 if kernel == "dq" else 1)
@@ -860,7 +888,7 @@ def choose_shape(group, sq, sk):
     H halved while one batch entry alone exceeds the memory cap."""
     pairs = max(1, space.live_pairs(sq, sk, group["mask"]))
     heads = TIME_HEADS
-    while heads > 1 and bytes_per_batch(group, sq, sk, heads) > TIME_MEM_CAP:
+    while heads > space.gqa_of(group) and bytes_per_batch(group, sq, sk, heads) > TIME_MEM_CAP:
         heads //= 2
     B = max(1, round(REF_WORK / (heads * pairs)))
     B = min(B, MAX_BATCH, max(1, TIME_MEM_CAP // bytes_per_batch(group, sq, sk, heads)))
@@ -1018,7 +1046,8 @@ def main():
         check_status = {}
         for r in space.load_records(args.out_dir):
             if (r.get("pass") == "check" and r.get("layout") == "dense"
-                    and all(r.get(k) == group[k] for k in ("kernel", "hd", "dtype", "mask", "feature"))):
+                    and all(r.get(k) == group[k] for k in ("kernel", "hd", "dtype", "mask", "feature"))
+                    and space.gqa_of(r) == space.gqa_of(group)):
                 check_status[(r["sq"], r["sk"], r["candidate"])] = r["status"]
         run_time(group, cands, args.seqlens, long_cells, done, check_status)
 
