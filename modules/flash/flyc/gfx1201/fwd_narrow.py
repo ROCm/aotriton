@@ -94,6 +94,7 @@ class NarrowTraits:
     sched_strategy: str
     philox_width: int
     sm_scale: float
+    skip_unit_rescale: bool  # O *= corr skipped when corr is 1.0 on every lane (`softmax.rescale`)
 
     @property
     def num_waves(self):
@@ -187,7 +188,8 @@ def narrow_traits(meta, knobs):
                         fp_mode=knobs.fp_mode,
                         sched_strategy=sched,
                         philox_width=knobs.philox_width,
-                        sm_scale=sm_scale)
+                        sm_scale=sm_scale,
+                        skip_unit_rescale=bool(knobs.skip_unit_rescale))
 
 
 

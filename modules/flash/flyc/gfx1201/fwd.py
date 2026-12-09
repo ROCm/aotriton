@@ -33,8 +33,9 @@ feeds 2 WMMAs; hd 80), `block_n` (32; non-causal may take a larger power of
 two), `block_m`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`,
 `lpt_tile_order`, `tile_fastest_kv_bytes` and `bias_pitch_head_fastest` (the
 grid order), `flat_work_group_size`, `d_offset` (a V/O column window),
-`strides_constexpr` (folded strides), `unsafe_no_kv_clamp` and `bias_pair_read`
-(a bias build reads two tiles' bias at once, `softmax.bias_pair_read`).
+`strides_constexpr` (folded strides), `unsafe_no_kv_clamp`, `bias_pair_read`
+(a bias build reads two tiles' bias at once, `softmax.bias_pair_read`) and
+`skip_unit_rescale` (every body's: `softmax.rescale`).
 
 This file is also the forward kernel's entry: `build_fwd_module_primary` builds
 the body `tuning_fwd.body` selects, this one, `fwd_narrow.py` (distance 0: 16
@@ -102,6 +103,7 @@ class FwdTraits:
     sm_scale: float
     bias_pair_read: bool     # a bias build reads its bias in tile pairs (`softmax.bias_pair_read`)
     q_heads: int             # GQA head packing: query heads per block, `head_rows` rows each
+    skip_unit_rescale: bool  # O *= corr skipped when corr is 1.0 on every lane (`softmax.rescale`)
 
     @property
     def rows_per_wave(self):
@@ -214,7 +216,8 @@ def fwd_traits(meta, knobs):
                      philox_width=knobs.philox_width,
                      sm_scale=sm_scale,
                      bias_pair_read=bias_pair_read,
-                     q_heads=q_heads)
+                     q_heads=q_heads,
+                     skip_unit_rescale=bool(knobs.skip_unit_rescale))
 
 
 
@@ -564,6 +567,7 @@ def build_fwd_main_module_primary(meta, knobs):
             s_accs = softmax.reduce(ctx, s_accs)
             # Online softmax per row sub-tile: each keeps its own m, l and O.
             p_vals = []
+            corrs = []
             for qt in range_constexpr(rs):
                 bias = None
                 if const_expr(tr.bias_pair_read):
@@ -573,11 +577,16 @@ def build_fwd_main_module_primary(meta, knobs):
                 m_new, corr = softmax.head(ctx, s, ctx.m[qt])
                 p, ctx.l[qt] = softmax.tail(ctx, s, m_new, corr, ctx.l[qt])
                 ctx.m[qt] = m_new
-                ctx.o[qt] = softmax.rescale(ctx, ctx.o[qt], corr)
+                corrs.append(corr)
+                if const_expr(not tr.skip_unit_rescale):
+                    ctx.o[qt] = softmax.rescale(ctx, ctx.o[qt], corr)
                 if const_expr(tr.dropout):
                     # After l (the undropped sum, which LSE needs), before PV.
                     p = softmax.dropout(ctx, p, kv_start, qt)
                 p_vals.append(p)
+            if const_expr(tr.skip_unit_rescale):
+                # Every row sub-tile's O under one ballot, before PV.
+                ctx.o = softmax.rescale_rows(ctx, ctx.o, corrs)
             p_packs = [softmax.packs(ctx, p) for p in p_vals]
             # V(j) -> LDS, then V(j+1)'s loads, in flight over PV (not only over
             # the back edge).

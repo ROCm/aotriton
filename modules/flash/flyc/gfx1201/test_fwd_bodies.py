@@ -233,6 +233,52 @@ def test_bias_pitch_head_fastest(head_dim, sk):
     check_fwd(f"hd{head_dim} sk={sk}", o1, l1.view(b, h, sq), ref, ref_lse)
 
 
+# `skip_unit_rescale` on and off, each body (hd 80: two row sub-tiles, two
+# ballots per tile): O and LSE bit for bit, and fp64. Key 0 is an attention
+# sink (a shared direction in Q and K), so the row maxima settle in the first
+# tile and later tiles take the skip; causal adds tiles no row of a wave sees.
+@pytest.mark.parametrize("feature", ((0, False, False), (2, False, False), (0, True, False), (1, False, True)),
+                         ids=lambda f: f"c{f[0]}-b{int(f[1])}-d{int(f[2])}")
+@pytest.mark.parametrize("head_dim", (32, 64, 80, 256, 512))
+def test_skip_unit_rescale(head_dim, feature):
+    causal_type, bias, dropout = feature
+    b, h, hk, sq, sk = 1, 4, 2, 300, 333
+    torch.manual_seed(head_dim + causal_type)
+    q = operand(b, h, sq, head_dim)
+    k = operand(b, hk, sk, head_dim)
+    v = operand(b, hk, sk, head_dim)
+    u = torch.randn(head_dim, device="cuda")
+    q += (0.5 * u).to(q.dtype)
+    k[:, :, 0] += (2.0 * u).to(k.dtype)
+    scale = head_dim ** -0.5
+    kw = dict(seqlen_k=sk, scale=scale)
+    bias_t = operand(b, h, sq, sk, nan_slack=True) if bias else None
+    if bias:
+        kw["bias"] = bias_t
+    keep = None
+    if dropout:
+        kw.update(dropout_kwargs())
+        keep = dense_keep(b, h, sq, sk)
+    outs = []
+    for on in (False, True):
+        key = (head_dim, "bf16", causal_type, bias, dropout, h, (("skip_unit_rescale", on),))
+        out = torch.empty_like(q)
+        lse = torch.empty(b * h, sq, device="cuda")
+        _run(f"{key}", key, BODY_OF[head_dim], (q, k, v, b, sq), out, lse, **kw)
+        outs.append((out, lse))
+    (o0, l0), (o1, l1) = outs
+    assert torch.equal(o0.view(torch.int16), o1.view(torch.int16)), "O moved with skip_unit_rescale"
+    assert torch.equal(l0.view(torch.int32), l1.view(torch.int32)), "LSE moved with skip_unit_rescale"
+    ref, ref_lse = fwd_reference(q,
+                                 k.repeat_interleave(h // hk, 1),
+                                 v.repeat_interleave(h // hk, 1),
+                                 scale,
+                                 bias=bias_t,
+                                 keep=keep,
+                                 mask=band(causal_type, None, 0, sq, sk))
+    check_fwd(f"hd{head_dim} {feature}", o1, l1.view(b, h, sq), ref, ref_lse)
+
+
 def _check_varlen(tag, q, k, v, out, lse, cu_q, cu_k, scale, bias=None, mask_of=None, keep_of=None):
     """Each sequence of a compact batch (HT LSE) against its own fp64 reference;
     `bias` is BHSS, sequence z's slot at local rows and columns."""

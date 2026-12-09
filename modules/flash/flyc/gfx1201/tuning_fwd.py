@@ -271,6 +271,21 @@ def default_bias_pitch_head_fastest(head_dim, bias):
     return bool(bias) and head_dim in _BIAS_PITCH_HEAD_FASTEST_HEAD_DIMS
 
 
+# `skip_unit_rescale` (`softmax.rescale_unless_unit`): `O *= corr` behind one
+# ballot per wave and tile, skipped when every lane's corr is exactly 1.0.
+# Bit-identical. Off until measured.
+_SKIP_UNIT_RESCALE_HEAD_DIMS = frozenset()
+_SKIP_UNIT_RESCALE_PLAIN_NON_CAUSAL_HEAD_DIMS = frozenset()
+
+
+def default_skip_unit_rescale(head_dim, causal, bias, dropout):
+    """Whether the forward skips a rescale by 1.0 at this head_dim."""
+    if head_dim in _SKIP_UNIT_RESCALE_HEAD_DIMS:
+        return True
+    plain = not (causal or bias or dropout)
+    return plain and head_dim in _SKIP_UNIT_RESCALE_PLAIN_NON_CAUSAL_HEAD_DIMS
+
+
 def default_prefetch_dist(head_dim):
     """K/V prefetch distance for this head_dim."""
     return 1 if head_dim >= _PREFETCH_MIN_HEAD_DIM else 0
@@ -561,6 +576,12 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "FmhaKnobs | None" = None)
     if s.q_heads_per_block is None:
         s = replace(s, q_heads_per_block=1)
     check_head_packing(s.q_heads_per_block, s.block_m, _ROWS_PER_Q_TILE * s.row_subtiles)
+    if s.skip_unit_rescale is None:
+        s = replace(s,
+                    skip_unit_rescale=default_skip_unit_rescale(hd,
+                                                                meta.causal,
+                                                                bool(meta.bias),
+                                                                bool(meta.dropout)))
     return s.with_flyc_fields()
 
 

@@ -85,6 +85,12 @@ class FmhaKnobs(FlycQKnobs):
     # the block's rows, so the wave count does not move. The main body only;
     # a call's GQA ratio must be a multiple (`host.check_head_packing`).
     q_heads_per_block: int | None = None
+    # Skip `O *= corr` when corr is exactly 1.0 on every lane of the wave (no
+    # row's max moved), behind one ballot (`softmax.rescale_unless_unit`).
+    # Every body. Bit-identical: the running max is exact, so such a corr is
+    # exp2(0) = 1.0, and x * 1.0 == x. Not gfx950's `lazy_rescale`, which
+    # skips below a threshold and moves numerics.
+    skip_unit_rescale: bool | None = None
 
     # Every body of the kernel (`fwd.py`, `fwd_narrow.py`, `fwd_sharded.py`)
     # has this name and parameter list; AOT reads the launch arguments from

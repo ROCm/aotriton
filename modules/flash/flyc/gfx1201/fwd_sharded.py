@@ -105,6 +105,7 @@ class ShardedTraits:
     sched_strategy: str
     philox_width: int
     sm_scale: float
+    skip_unit_rescale: bool  # O *= corr skipped when corr is 1.0 on every lane (`softmax.rescale`)
 
     @property
     def block_m(self):
@@ -219,7 +220,8 @@ def sharded_traits(meta, knobs):
                          fp_mode=knobs.fp_mode,
                          sched_strategy=sched,
                          philox_width=knobs.philox_width,
-                         sm_scale=sm_scale)
+                         sm_scale=sm_scale,
+                         skip_unit_rescale=bool(knobs.skip_unit_rescale))
 
 
 

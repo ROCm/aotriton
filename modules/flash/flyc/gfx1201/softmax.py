@@ -15,7 +15,8 @@ or one Philox span (dropout) covers them.
 
 Per Q row sub-tile and KV tile the body calls, in this order: `scores` (scale,
 bias, mask), `head` (running max and the correction), `tail` (P and the running
-sum), `rescale` (O *= corr), `dropout`; then `packs` (P as the PV GEMM's B
+sum), `rescale` (O *= corr; `skip_unit_rescale` skips it when every lane's
+corr is 1.0), `dropout`; then `packs` (P as the PV GEMM's B
 operand). `reduce` is the slot for a cross-wave S reduction between the QK GEMM
 and `scores` (head-dim shards): identity unless the body set `ctx.reduce_s`.
 `epilogue` writes LSE and O / l.
@@ -218,9 +219,62 @@ def tail(ctx, s, m_new, corr, l_old):
 
 
 def rescale(ctx, o_accs, corr):
-    """O *= corr."""
+    """O *= corr for one row sub-tile; `rescale_rows`."""
+    return rescale_rows(ctx, [o_accs], [corr])[0]
+
+
+def rescale_rows(ctx, o_rows, corrs):
+    """O *= corr for each row sub-tile's O and corr; with `skip_unit_rescale`,
+    all of them or none, behind one ballot (`rescale_unless_unit`)."""
+    if const_expr(ctx.traits.skip_unit_rescale):
+        return rescale_unless_unit(ctx.fastmath, o_rows, corrs)
+    return [scale_accs(ctx.fastmath, o, c) for o, c in zip(o_rows, corrs)]
+
+
+def scale_accs(fm, o_accs, corr):
+    """Every O accumulator times corr."""
     corr_v = Vec.from_elements([corr], fx.Float32).broadcast_to(8).ir_value()
-    return [ctx.fastmath.mul(o, corr_v) for o in o_accs]
+    return [fm.mul(o, corr_v) for o in o_accs]
+
+
+def scale_rows(fm, o_rows, corrs):
+    """`scale_accs` of each row sub-tile, flattened."""
+    return [a for o, c in zip(o_rows, corrs) for a in scale_accs(fm, o, c)]
+
+
+def any_not_unit(corrs):
+    """Whether this lane has a corr that is not exactly 1.0 (NaN included):
+    one compare per row sub-tile, ORed, so the wave ballots once."""
+    moved = fx.Float32(corrs[0]) != fx.Float32(1.0)
+    for c in corrs[1:]:
+        moved = moved | (fx.Float32(c) != fx.Float32(1.0))
+    return moved
+
+
+def wave_any(pred):
+    """Whether `pred` holds on any lane of the wave: one ballot (i32, wave32),
+    wave-uniform."""
+    return fx.Int32(rocdl.ballot(fx.Int32.ir_type, fx.as_ir_value(pred))) != fx.Int32(0)
+
+
+@flyc.jit
+def rescale_unless_unit(fm, o_rows, corrs):
+    """O *= corr for every row sub-tile, skipped when every corr is exactly
+    1.0 on every lane of the wave.
+
+    Exact, not a threshold (gfx950's `lazy_rescale` skips below one and moves
+    numerics): the running max is exact, so a row whose max did not move gets
+    exp2(m - m) = exp2(0) = 1.0 bit for bit, and x * 1.0 == x for every float,
+    ±0, inf and NaN included; a NaN corr compares unequal and rescales. One
+    wave-uniform branch around the multiplies only, before the PV GEMM: a
+    run-time branch splits LLVM's scheduling region, so nothing else goes in
+    it. l's `corr * l` stays unconditional (one FMA a row, exact either way).
+    The O values cross the branch flattened."""
+    n = len(o_rows[0])
+    out = [a for o in o_rows for a in o]
+    if wave_any(any_not_unit(corrs)):
+        out = scale_rows(fm, o_rows, corrs)
+    return [out[i * n:(i + 1) * n] for i in range_constexpr(len(o_rows))]
 
 
 @flyc.jit
