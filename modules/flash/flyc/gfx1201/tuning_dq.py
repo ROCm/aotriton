@@ -679,22 +679,27 @@ def plan(request: FmhaInputMetadata, overrides: BwdDqKnobs | None = None) -> Bwd
 #
 #   head_dim  causal  waves  rule             geomean  worst
 #   16        no      16     Sq <= 128: 4      2.44    1.08
-#   16        yes     16     Sq <= 256: 4      2.20    0.97
+#   16        yes     16     Sq <= 128: 4      2.51    1.09
 #   80        no       8     Sq <= 128: 4      1.18    0.99
 #   80        yes      8     Sq <= 512: 4      1.13    0.98
 #   96        no       8     Sq <= 64:  2      1.15    1.00
-#   96        yes      8     Sq <= 64:  2      1.18    1.02
+#   96        yes      8     Sq <= 32:  2      1.15    1.01
+#
+# (causal: bottom-right causal and a 128-wide window together.) The causal
+# bounds are the before/after run's (policy against the per-functional
+# build, interleaved): 16 at Sq 256 lost 4% at Sk 8192, 96 at Sq 64 lost
+# 3-8% under the window from Sk 1024.
 #
 # Fewer waves keep paying at 32-128 for most widths (32: 1.20, 48: 1.15, 64:
 # 1.09, 128: 1.08, short Sq); those are not taken yet. Bias at 64, 128 and 256
 # gains nothing.
 _SHORT_Q_NUM_WAVES: dict[tuple[int, bool], tuple[int, int]] = {
     (16, False): (128, 4),
-    (16, True): (256, 4),
+    (16, True): (128, 4),
     (80, False): (128, 4),
     (80, True): (512, 4),
     (96, False): (64, 2),
-    (96, True): (64, 2),
+    (96, True): (32, 2),
 }
 
 
