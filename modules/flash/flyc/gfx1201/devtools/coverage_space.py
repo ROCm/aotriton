@@ -57,13 +57,23 @@ LONG_CELLS = ((16384, 16384), (32768, 32768))
 #   win_br_128_0   flash-attention's local causal window: j in [i+d-128, i+d]
 #
 # with d = sk - sq of the sequence. The sentinel values are resolved by the
-# worker, which imports `fmha_utils`.
+# worker, which imports `fmha_utils`. Wider windows of the same form
+# (`EXTRA_MASKS`, `win_br_<L>_0`) are not in the baseline; they measure where a
+# window stops behaving like a band (the forward's window-width rule).
 MASKS = ("none", "causal_br", "win_br_128_0")
+EXTRA_MASKS = ("win_br_512_0", "win_br_2048_0")
 MASK_SPEC = {
     "none": dict(causal=False, window_build=False, window=None, principal_br=False),
     "causal_br": dict(causal=True, window_build=True, window=("BR", "BR"), principal_br=False),
-    "win_br_128_0": dict(causal=True, window_build=True, window=(128, 0), principal_br=True),
 }
+for _m in MASKS[2:] + EXTRA_MASKS:
+    MASK_SPEC[_m] = dict(causal=True, window_build=True, window=(int(_m.split("_")[2]), 0), principal_br=True)
+
+
+def window_left(mask):
+    """A numeric window mask's left extent (`win_br_<L>_0`), else None."""
+    w = MASK_SPEC[mask]["window"]
+    return w[0] if w is not None and isinstance(w[0], int) else None
 
 # Dropout is not swept on gfx1201 yet: its cost is per element and does not
 # move with the sequence lengths this sweep is about.
@@ -175,8 +185,8 @@ def live_pairs(sq, sk, mask):
         lo, hi = 0, sk - 1
         if mask == "causal_br":
             hi = min(hi, i + d)
-        elif mask == "win_br_128_0":
-            lo, hi = max(lo, i + d - 128), min(hi, i + d)
+        elif window_left(mask) is not None:
+            lo, hi = max(lo, i + d - window_left(mask)), min(hi, i + d)
         n += max(0, hi - lo + 1)
     return n
 
@@ -189,8 +199,8 @@ GEMMS = {"fwd": 2, "dq": 3, "dkdv": 4}
 def live_keys(sq, sk, mask):
     """KV rows some query row of one sequence attends to under `mask`."""
     d = sk - sq
-    if mask == "win_br_128_0":
-        return max(0, min(sk - 1, sq - 1 + d) - max(0, d - 128) + 1)
+    if window_left(mask) is not None:
+        return max(0, min(sk - 1, sq - 1 + d) - max(0, d - window_left(mask)) + 1)
     return sk
 
 

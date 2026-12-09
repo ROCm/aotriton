@@ -6,16 +6,20 @@
 
 A group is `(kernel, head_dim, dtype, mask, feature)`; see `coverage_space`.
 The kernel is `fwd`, `dq` or `dkdv`, each timed alone. This process builds the
-group's candidates (`candidates`: the policy's build, then a few pinned
-alternatives), then serves one pass:
+group's candidates (`candidates`: the policy, optionally an earlier tree's
+policy as `before`, then a few pinned alternatives), then serves one pass.
+A candidate is planned per cell with the cell's runtime values, so the
+tuning module's per-call rules (`variants`) pick its build there, as AOT's
+selector would; records carry the cell's knobs and `build` id.
 
-- `compile`: build every candidate with `FLYDSL_COMPILE_ONLY=1` (set by the
-  driver) so the JIT disk cache is warm before anything is timed.
+- `compile`: build every distinct build the candidates plan over the grid
+  with `FLYDSL_COMPILE_ONLY=1` (set by the driver) so the JIT disk cache is
+  warm before anything is timed.
 - `check`: every `(layout, sq, sk)` cell, dense and packed varlen, against an
   fp32 torch reference; one record per (cell, candidate).
 - `time`: every dense cell at fixed FLOPs, candidates interleaved with
   alternating order; one record per (cell, candidate). The long cells
-  (`coverage_space.LONG_CELLS`) time the policy only.
+  (`coverage_space.LONG_CELLS`) time the policy (and `before`) only.
 
 **Fault protocol** (gfx950's, `gfx950/devtools/coverage_worker.py`). Before
 each GPU launch whose fault would kill the process it prints `@@BEGIN <json
@@ -30,6 +34,8 @@ cache key), `ROCM_PATH`; see `coverage_sweep.py`.
 """
 
 import argparse
+import hashlib
+import importlib
 import json
 import math
 import os
@@ -97,6 +103,7 @@ TIME_MAX_PER_SAMPLE = 100
 INT32_ELEMS = 2**31
 
 OUT = None  # records file
+KERNEL = None  # the group's kernel
 
 
 # ---------------------------------------------------------------------------
@@ -200,8 +207,8 @@ def attn_keep(mask, rows, sq, sk, device):
         return torch.ones(len(rows), sk, dtype=torch.bool, device=device)
     if mask == "causal_br":
         return j <= i + d
-    if mask == "win_br_128_0":
-        return (j >= i + d - 128) & (j <= i + d)
+    if space.window_left(mask) is not None:
+        return (j >= i + d - space.window_left(mask)) & (j <= i + d)
     raise ValueError(mask)
 
 
@@ -428,25 +435,61 @@ def group_meta(group, heads=BUILD_HEADS):
                              dtype_str=space.DTYPE_STR[group["dtype"]])
 
 
-class Candidate:
-    """One build: the policy's (`policy`) or the policy with a few knobs pinned."""
+def runtime_values(group, sq, sk):
+    """The call's runtime values (`tuning_*.plan`'s keywords) at one cell: the
+    per-call rules read the maximum sequence lengths and the window bounds the
+    kernel receives (a causal mask's sentinels, a window's numbers)."""
+    window, _ = window_args(group["mask"])
+    wl, wr = window if window is not None else (0, 0)
+    return dict(max_seqlen_q=sq, max_seqlen_k=sk, window_left=wl, window_right=wr)
 
-    def __init__(self, name, meta, knobs, overrides, status=None, error=None):
-        self.name = name
+
+class Build:
+    """One compiled build, shared by every candidate and cell that plans it."""
+
+    def __init__(self, meta, knobs):
         self.meta = meta
         self.knobs = knobs
-        self.overrides = overrides
-        self.status = status  # None (buildable) or REFUSED / SKIPPED
-        self.error = error
+        self.key = json.dumps(asdict(knobs), sort_keys=True)
+        self.build_id = "b" + hashlib.sha1(self.key.encode()).hexdigest()[:10]
         self.fn = None
         self.build_error = None
         self.stats = None
 
-    def build_id(self):
-        return self.name
 
-    def knob_dict(self):
-        return asdict(self.knobs) if self.knobs is not None else None
+class Candidate:
+    """The policy's build at each cell (`policy`: its per-call rules applied),
+    the policy with a few knobs pinned (an alternative), or a fixed knob set
+    (`before`: the build an earlier tree's policy chose, every knob pinned).
+
+    Planned per cell, through the dispatcher with the cell's runtime values, so
+    a candidate may be several builds over the grid; `at(sq, sk)` gives the
+    cell's `Build`, or `(status, error)` when the plan refuses.
+    """
+
+    def __init__(self, name, group, overrides=None):
+        self.name = name
+        self.group = group
+        self.overrides = overrides
+        self.meta = group_meta(group)
+        self.cells = {}
+
+    def at(self, sq, sk):
+        if (sq, sk) not in self.cells:
+            disp = DISPATCHER[self.group["kernel"]]
+            try:
+                m, kn = disp.plan(ARCH, self.meta, overrides=self.overrides or None, **runtime_values(self.group, sq, sk))
+            except (ValueError, NotImplementedError, TypeError, AssertionError) as e:
+                self.cells[(sq, sk)] = ("REFUSED", _short(e))
+            else:
+                b = Build(m, kn)
+                self.cells[(sq, sk)] = BUILDS.setdefault(b.key, b)
+        return self.cells[(sq, sk)]
+
+
+# Every build planned so far, by knob set: candidates that plan the same build
+# share its compiled function.
+BUILDS = {}
 
 
 def alternatives(kernel, knobs, causal):
@@ -496,43 +539,50 @@ def alternatives(kernel, knobs, causal):
     return out
 
 
-def candidates(group, with_alternatives=True):
-    """The policy's build, then its alternatives; refused or duplicate builds are recorded as such."""
+
+def candidates(group, with_alternatives=True, before=None):
+    """The policy, the `before` knob set if given, then the alternatives to the
+    policy's per-functional build (`alternatives`; each pins its knobs at every
+    cell, the per-call rules still deciding the others)."""
     kernel = group["kernel"]
-    disp = DISPATCHER[kernel]
-    meta = group_meta(group)
-    try:
-        pmeta, pknobs = disp.plan(ARCH, meta)
-    except (ValueError, NotImplementedError, TypeError, AssertionError) as e:
-        return [Candidate("policy", meta, None, None, status="REFUSED", error=_short(e))]
-    out = [Candidate("policy", pmeta, pknobs, {})]
-    seen = {json.dumps(asdict(pknobs), sort_keys=True): "policy"}
+    out = [Candidate("policy", group)]
+    if before is not None:
+        out.append(Candidate("before", group, before))
     if not with_alternatives:
         return out
-    for name, over in alternatives(kernel, pknobs, pmeta.causal):
-        try:
-            m, kn = disp.plan(ARCH, meta, overrides=over)
-        except (ValueError, NotImplementedError, TypeError, AssertionError) as e:
-            out.append(Candidate(name, meta, None, over, status="REFUSED", error=_short(e)))
-            continue
-        key = json.dumps(asdict(kn), sort_keys=True)
-        if key in seen:
-            out.append(Candidate(name, m, kn, over, status="SKIPPED", error=f"same build as {seen[key]}"))
-            continue
-        seen[key] = name
-        out.append(Candidate(name, m, kn, over))
+    try:
+        _, pknobs = importlib.import_module(f"gfx1201.tuning_{kernel}").entry_plan(group_meta(group))
+    except (ValueError, NotImplementedError, TypeError, AssertionError):
+        return out
+    for name, over in alternatives(kernel, pknobs, space.MASK_SPEC[group["mask"]]["causal"]):
+        out.append(Candidate(name, group, over))
     return out
 
 
-def get_fn(group, c):
-    if c.fn is None and c.build_error is None:
-        marker("COMPILE", c.build_id())
+def cell_builds(cands, sq, sk):
+    """`{candidate name: Build or (status, error)}` at one cell; a candidate
+    whose build an earlier one at the cell already has is SKIPPED."""
+    out, seen = {}, {}
+    for c in cands:
+        b = c.at(sq, sk)
+        if isinstance(b, Build):
+            if b.key in seen:
+                b = ("SKIPPED", f"same build as {seen[b.key]}")
+            else:
+                seen[b.key] = c.name
+        out[c.name] = b
+    return out
+
+
+def get_fn(b):
+    if b.fn is None and b.build_error is None:
+        marker("COMPILE", b.build_id)
         try:
-            c.fn = DISPATCHER[group["kernel"]].builder(ARCH, c.meta, c.knobs)
+            b.fn = DISPATCHER[KERNEL].builder(ARCH, b.meta, b.knobs)
         except Exception as e:  # noqa: BLE001
-            c.build_error = _short(e)
-        marker("COMPILED", c.build_id())
-    return c.fn
+            b.build_error = _short(e)
+        marker("COMPILED", b.build_id)
+    return b.fn
 
 
 # ---------------------------------------------------------------------------
@@ -682,17 +732,21 @@ def bwd_inputs(pb):
     return lse, delta
 
 
-def run_compile(group, cands, done):
-    """Build every candidate once with FLYDSL_COMPILE_ONLY=1; one record per build."""
+def run_compile(group, cands, seqlens, long_cells, done):
+    """Build every distinct build the candidates plan over the grid once, with
+    FLYDSL_COMPILE_ONLY=1; one record per build (its id in `candidate`)."""
     kernel = group["kernel"]
-    for c in cands:
-        rec = base_record(group, None, None, None, c.build_id(), "compile")
+    builds = {}
+    for sq, sk in time_cells(seqlens, long_cells):
+        for c in cands:
+            b = c.at(sq, sk)
+            if isinstance(b, Build):
+                builds.setdefault(b.build_id, b)
+    for b in builds.values():
+        rec = base_record(group, None, None, None, b.build_id, "compile")
         if space.record_key(rec) in done:
             continue
-        rec.update(knobs=c.knob_dict())
-        if c.status is not None:
-            emit(dict(rec, status=c.status, error=c.error))
-            continue
+        rec.update(knobs=asdict(b.knobs))
         pb = Problem(group, "dense", 64, 64, 1, 1, need_bwd=kernel != "fwd", seed=0)
         lse = delta = None
         if kernel != "fwd":
@@ -700,14 +754,23 @@ def run_compile(group, cands, done):
             delta = torch.zeros(pb.lse_shape(), device="cuda")
         t0 = time.time()
         try:
-            fn = get_fn(group, c)
+            fn = get_fn(b)
             if fn is None:
-                raise RuntimeError(c.build_error)
+                raise RuntimeError(b.build_error)
             launch(fn, pb, Buffers(kernel, pb, 0.0, lse, delta))
             emit(dict(rec, status="OK", compile_s=round(time.time() - t0, 2)))
         except Exception as e:  # noqa: BLE001
             emit(dict(rec, status="BUILD_ERROR", error=_short(e), compile_s=round(time.time() - t0, 2)))
-        print(f"compiled {c.build_id()} in {time.time() - t0:.1f}s", flush=True)
+        print(f"compiled {b.build_id} in {time.time() - t0:.1f}s", flush=True)
+
+
+def cell_record(group, layout, sq, sk, name, pass_name, b):
+    """A record's common fields; `b` is the cell's Build or `(status, error)`."""
+    rec = base_record(group, layout, sq, sk, name, pass_name)
+    rec.update(policy_pick=name == "policy")
+    if isinstance(b, Build):
+        rec.update(knobs=asdict(b.knobs), build=b.build_id)
+    return rec
 
 
 def run_check(group, cands, seqlens, done):
@@ -721,6 +784,7 @@ def run_check(group, cands, seqlens, done):
                 if not pending:
                     continue
                 t_cell = time.time()
+                at = cell_builds(cands, sq, sk)
                 pb = Problem(group,
                              layout,
                              sq,
@@ -734,25 +798,25 @@ def run_check(group, cands, seqlens, done):
                 if not is_fwd:
                     lse_in, delta_in = bwd_inputs(pb)
                 for c in pending:
-                    rec = base_record(group, layout, sq, sk, c.name, "check")
-                    rec.update(knobs=c.knob_dict(), policy_pick=c.name == "policy")
-                    if c.status is not None:
-                        emit(dict(rec, status=c.status, error=c.error))
+                    b = at[c.name]
+                    rec = cell_record(group, layout, sq, sk, c.name, "check", b)
+                    if not isinstance(b, Build):
+                        emit(dict(rec, status=b[0], error=b[1]))
                         continue
                     t0 = time.time()
                     key = json.dumps(space.record_key(rec))
                     try:
-                        fn = get_fn(group, c)
+                        fn = get_fn(b)
                         if fn is None:
-                            emit(dict(rec, status="BUILD_ERROR", error=c.build_error))
+                            emit(dict(rec, status="BUILD_ERROR", error=b.build_error))
                             continue
                         buf = Buffers(kernel, pb, float("nan"), lse_in, delta_in)
                         marker("BEGIN", key)
                         launch(fn, pb, buf)
                         torch.cuda.synchronize()
                         marker("END", key)
-                        if c.stats is None:
-                            c.stats = compiled_stats(fn)
+                        if b.stats is None:
+                            b.stats = compiled_stats(fn)
                         if is_fwd:
                             res = judge_fwd(pb, buf.o, buf.lse)
                         elif kernel == "dq":
@@ -769,7 +833,7 @@ def run_check(group, cands, seqlens, done):
                         if status == "FAULT":
                             os._exit(3)  # the context is gone; skip teardown, which can hang
                         continue
-                    emit(dict(rec, **res, stats=c.stats, run_s=round(time.time() - t0, 3)))
+                    emit(dict(rec, **res, stats=b.stats, run_s=round(time.time() - t0, 3)))
                 print(f"check {layout} {sq}x{sk} {time.time() - t_cell:.1f}s", flush=True)
                 del pb
                 torch.cuda.empty_cache()
@@ -815,12 +879,13 @@ def run_time(group, cands, seqlens, long_cells, done, check_status):
     is_fwd = kernel == "fwd"
     long_set = {tuple(c) for c in long_cells}
     for sq, sk in time_cells(seqlens, long_cells):
-        # The long cells time the policy only: continuity, not a search.
-        pool = [c for c in cands if c.name == "policy"] if (sq, sk) in long_set else cands
+        # The long cells time the policy (and `before`) only: continuity, not a search.
+        pool = [c for c in cands if c.name in ("policy", "before")] if (sq, sk) in long_set else cands
         pending = [c for c in pool if space.record_key(base_record(group, "dense", sq, sk, c.name, "time")) not in done]
         if not pending:
             continue
         t_cell = time.time()
+        at = cell_builds(pool, sq, sk)
         B, H, pairs = choose_shape(group, sq, sk)
         flops = 2.0 * space.GEMMS[kernel] * B * H * pairs * group["hd"]
         pb = Problem(group, "dense", sq, sk, H, B, need_bwd=not is_fwd, seed=1)
@@ -833,25 +898,23 @@ def run_time(group, cands, seqlens, long_cells, done, check_status):
         # and nothing reads them.
         buf = Buffers(kernel, pb, 0.0, lse, delta)
         calls, recs = {}, {}
+        builds = {}
         for c in pending:
-            rec = base_record(group, "dense", sq, sk, c.name, "time")
-            rec.update(knobs=c.knob_dict(),
-                       policy_pick=c.name == "policy",
-                       B=B,
-                       H=H,
-                       flops=flops,
-                       live_pairs=pairs)
-            if c.status is not None:
-                emit(dict(rec, status=c.status, error=c.error))
+            b = at[c.name]
+            rec = cell_record(group, "dense", sq, sk, c.name, "time", b)
+            rec.update(B=B, H=H, flops=flops, live_pairs=pairs)
+            if not isinstance(b, Build):
+                emit(dict(rec, status=b[0], error=b[1]))
                 continue
             if check_status.get((sq, sk, c.name)) == "FAULT":
                 emit(dict(rec, status="SKIPPED", error="FAULT in the check pass at this cell"))
                 continue
-            fn = get_fn(group, c)
+            fn = get_fn(b)
             if fn is None:
-                emit(dict(rec, status="BUILD_ERROR", error=c.build_error))
+                emit(dict(rec, status="BUILD_ERROR", error=b.build_error))
                 continue
             recs[c.name] = rec
+            builds[c.name] = b
             calls[c.name] = (lambda fn=fn: launch(fn, pb, buf))
         # Warm up each candidate; a host-side refusal surfaces here.
         single = {}
@@ -895,9 +958,9 @@ def run_time(group, cands, seqlens, long_cells, done, check_status):
             for n in names:
                 med = statistics.median(samples[n])
                 sp = (max(samples[n]) - min(samples[n])) / med if med else 0.0
-                c = next(x for x in cands if x.name == n)
-                if c.stats is None:
-                    c.stats = compiled_stats(c.fn)
+                b = builds[n]
+                if b.stats is None:
+                    b.stats = compiled_stats(b.fn)
                 emit(dict(recs[n],
                           status="OK",
                           us=med * 1e6,
@@ -905,7 +968,7 @@ def run_time(group, cands, seqlens, long_cells, done, check_status):
                           per_sample=per,
                           rounds=TIME_ROUNDS,
                           spread=sp,
-                          stats=c.stats,
+                          stats=b.stats,
                           check_status=check_status.get((sq, sk, n))))
         print(f"time {sq}x{sk} B={B} H={H} {time.time() - t_cell:.1f}s", flush=True)
         del pb, calls, buf
@@ -913,7 +976,7 @@ def run_time(group, cands, seqlens, long_cells, done, check_status):
 
 
 def main():
-    global OUT
+    global OUT, KERNEL
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--group", required=True, help="JSON object: kernel, hd, dtype, mask, feature")
     p.add_argument("--pass_name", choices=space.PASSES, required=True)
@@ -924,19 +987,31 @@ def main():
                    default=json.dumps(space.LONG_CELLS),
                    help="time pass: JSON list of [sq, sk] cells timed for the policy only")
     p.add_argument("--policy_only", action="store_true", help="no alternative candidates")
+    p.add_argument("--before",
+                   default=None,
+                   help="JSON file {group tag: knob dict}: a `before` candidate with every knob pinned "
+                   "(`coverage_sweep.py --before`)")
     p.add_argument("--crashed_builds", default="[]", help="JSON list of build ids that crashed this worker")
     args = p.parse_args()
     OUT = args.out
     group = json.loads(args.group)
+    KERNEL = group["kernel"]
     torch.cuda.init()
     done = space.done_keys(args.out_dir)
-    cands = candidates(group, with_alternatives=not args.policy_only)
+    before = None
+    if args.before:
+        with open(args.before) as f:
+            before = json.load(f).get(space.group_tag(group))
+    cands = candidates(group, with_alternatives=not args.policy_only, before=before)
+    long_cells = json.loads(args.long_cells)
     crashed = set(json.loads(args.crashed_builds))
-    for c in cands:
-        if c.name in crashed and c.status is None:
-            c.status, c.error = "BUILD_ERROR", "the build crashed the worker process"
+    for sq, sk in time_cells(args.seqlens, long_cells):
+        for c in cands:
+            b = c.at(sq, sk)
+            if isinstance(b, Build) and b.build_id in crashed:
+                b.build_error = "the build crashed the worker process"
     if args.pass_name == "compile":
-        run_compile(group, cands, done)
+        run_compile(group, cands, args.seqlens, long_cells, done)
     elif args.pass_name == "check":
         run_check(group, cands, args.seqlens, done)
     else:
@@ -945,7 +1020,7 @@ def main():
             if (r.get("pass") == "check" and r.get("layout") == "dense"
                     and all(r.get(k) == group[k] for k in ("kernel", "hd", "dtype", "mask", "feature"))):
                 check_status[(r["sq"], r["sk"], r["candidate"])] = r["status"]
-        run_time(group, cands, args.seqlens, json.loads(args.long_cells), done, check_status)
+        run_time(group, cands, args.seqlens, long_cells, done, check_status)
 
 
 if __name__ == "__main__":

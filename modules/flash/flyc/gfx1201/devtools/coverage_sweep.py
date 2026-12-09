@@ -165,7 +165,8 @@ def run_group(group, pass_name, args, env, out_path, log_dir):
                 *map(str, args.seqlens),
                 "--long_cells",
                 json.dumps(args.long_cells),
-                *(["--policy_only"] if args.policy_only else [])]
+                *(["--policy_only"] if args.policy_only else []),
+                *(["--before", args.before] if args.before else [])]
         if args.lease and pass_name != "compile":
             argv = [sys.executable, args.lease, "--gpu", str(args.gpu), "--", *argv]
         t0 = time.time()
@@ -211,7 +212,7 @@ def main():
     p.add_argument("--kernels", nargs="+", choices=space.KERNELS, default=list(space.KERNELS))
     p.add_argument("--head_dims", type=int, nargs="+", default=list(space.HEAD_DIMS))
     p.add_argument("--dtypes", nargs="+", choices=space.DTYPES, default=list(space.DTYPES))
-    p.add_argument("--masks", nargs="+", choices=space.MASKS, default=list(space.MASKS))
+    p.add_argument("--masks", nargs="+", choices=space.MASKS + space.EXTRA_MASKS, default=list(space.MASKS))
     p.add_argument("--features", nargs="+", choices=space.FEATURES, default=list(space.FEATURES))
     p.add_argument("--seqlens", type=int, nargs="+", default=list(space.SEQLENS))
     p.add_argument("--long_cells",
@@ -219,6 +220,10 @@ def main():
                    default=[list(c) for c in space.LONG_CELLS],
                    help="JSON list of [sq, sk] cells the time pass adds, policy only")
     p.add_argument("--policy_only", action="store_true", help="no alternative candidates")
+    p.add_argument("--before",
+                   default=None,
+                   help="JSON file {group tag: knob dict}, an earlier tree's policy per group: timed "
+                   "interleaved with the policy as candidate `before` (every knob pinned)")
     p.add_argument("--phases", nargs="+", choices=space.PASSES, default=list(space.PASSES))
     p.add_argument("--compile_jobs", type=int, default=12, help="parallel workers in the compile phase")
     p.add_argument("--stall_timeout", type=int, default=600, help="seconds without output before a hang is declared")
@@ -230,6 +235,8 @@ def main():
         if not os.environ.get(var):
             sys.exit(f"{var} is unset (see --help)")
     args.out_dir = os.path.abspath(os.path.expanduser(args.out_dir))
+    if args.before:
+        args.before = os.path.abspath(os.path.expanduser(args.before))
     os.makedirs(args.out_dir, exist_ok=True)
     log_dir = os.path.join(args.out_dir, "logs")
     os.makedirs(log_dir, exist_ok=True)
