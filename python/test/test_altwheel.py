@@ -101,3 +101,140 @@ def test_root_default_falls_back_to_main_venv(tmp_path, monkeypatch):
 def test_root_rejects_bare_pin(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match='pep508:'):
         _load(tmp_path, monkeypatch, {'default': 'triton==3.9.0'})
+
+
+# --- PEP 508 requirements: parse_requirement / parse_git_requirement / CLI ---
+# Every case runs with `packaging` and with the stdlib fallback
+# (ALTWHEEL_FORCE_FALLBACK=1, used by hosts without python3-packaging).
+
+SHA = '0123456789abcdef0123456789abcdef01234567'
+SHA2 = 'fedcba9876543210fedcba9876543210fedcba98'
+GH = 'https://github.com/ROCm/triton'
+
+
+@pytest.fixture(params=['packaging', 'fallback'])
+def parser_mode(request, monkeypatch):
+    if request.param == 'fallback':
+        monkeypatch.setenv('ALTWHEEL_FORCE_FALLBACK', '1')
+    else:
+        if altwheel.Requirement is None:
+            pytest.skip('packaging is not installed')
+        monkeypatch.delenv('ALTWHEEL_FORCE_FALLBACK', raising=False)
+    return request.param
+
+
+# (text, origin, ref, sha) for every valid git requirement
+GIT_VALID = [
+    (f'triton @ git+{GH}@aotriton-hyperjump', GH, 'aotriton-hyperjump', None),
+    (f'triton @ git+{GH}@aotriton-hyperjump#{SHA}', GH, 'aotriton-hyperjump', SHA),
+    (f'triton @ git+{GH}@{SHA}', GH, SHA, SHA),
+    (f'triton @ git+{GH}@{SHA}#{SHA.upper()}', GH, SHA, SHA),
+    (f'flydsl @ git+https://github.com/ROCm/FlyDSL@v0.4.2', 'https://github.com/ROCm/FlyDSL', 'v0.4.2', None),
+    (f'llvm @ git+https://github.com/ROCm/llvm-project@aotriton/0.16b/dev#{SHA}',
+     'https://github.com/ROCm/llvm-project', 'aotriton/0.16b/dev', SHA),
+    (f'triton @ git+ssh://git@github.com/ROCm/triton@main', 'ssh://git@github.com/ROCm/triton', 'main', None),
+    (f'triton @ git+file:///srv/mirror/triton@v3.9.0', 'file:///srv/mirror/triton', 'v3.9.0', None),
+    (f'triton @ git+{GH}@main ; python_version >= "3.10"', GH, 'main', None),
+]
+
+GIT_INVALID = [
+    ('triton @ git+git@github.com:ROCm/triton@main', 'scp-style'),
+    (f'triton @ git+{GH}', 'no ref'),
+    ('triton @ git+ssh://git@github.com/ROCm/triton', 'no ref'),
+    (f'triton @ git+{GH}@', 'empty ref'),
+    (f'triton @ git+{GH}@main#abc123', '40-digit'),
+    (f'triton @ git+{GH}@{SHA}#{SHA2}', 'different'),
+    (f'git+{GH}@main', 'invalid PEP 508'),
+    ('triton==3.9.0', 'not a git requirement'),
+    ('triton @ file:///w/triton-3.9.0-cp313-cp313-linux_x86_64.whl', 'not a git requirement'),
+]
+
+
+@pytest.mark.parametrize('text, origin, ref, sha', GIT_VALID)
+def test_git_requirement(parser_mode, text, origin, ref, sha):
+    req = altwheel.parse_git_requirement(text)
+    assert (req.origin, req.ref, req.sha) == (origin, ref, sha)
+    assert req.name == text.split()[0]
+
+
+@pytest.mark.parametrize('text, message', GIT_INVALID)
+def test_git_requirement_errors(parser_mode, text, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        altwheel.parse_git_requirement(text)
+
+
+# (text, name, url, specifier, marker)
+REQ_VALID = [
+    ('triton', 'triton', None, None, None),
+    ('triton==3.9.0', 'triton', None, '==3.9.0', None),
+    ('triton >= 3.9', 'triton', None, '>=3.9', None),
+    ('triton==3.9.0; python_version >= "3.10"', 'triton', None, '==3.9.0', 'python_version >= "3.10"'),
+    ('torch[device-gfx942]==2.12.0+rocm7.14.1', 'torch', None, '==2.12.0+rocm7.14.1', None),
+    ('triton @ file:///w/triton-3.9.0-cp313-cp313-linux_x86_64.whl',
+     'triton', 'file:///w/triton-3.9.0-cp313-cp313-linux_x86_64.whl', None, None),
+    ('triton @ https://h/t.whl ; python_version >= "3.10"', 'triton', 'https://h/t.whl', None,
+     'python_version >= "3.10"'),
+]
+
+
+@pytest.mark.parametrize('text, name, url, specifier, marker', REQ_VALID)
+def test_requirement(parser_mode, text, name, url, specifier, marker):
+    req = altwheel.parse_requirement(text)
+    assert (req.name, req.url) == (name, url)
+    if url is not None or parser_mode == 'packaging':
+        assert req.marker == marker
+    if parser_mode == 'packaging':
+        assert req.specifier == specifier
+
+
+@pytest.mark.parametrize('text', ['', '   ', '/w/x.whl', '==3.9', 'triton @',
+                                  'tri ton', 'triton 3.9'])
+def test_requirement_errors(parser_mode, text):
+    with pytest.raises(ValueError, match='PEP 508'):
+        altwheel.parse_requirement(text)
+
+
+def test_fallback_leaves_index_specifier_to_pip(monkeypatch, capsys):
+    monkeypatch.setenv('ALTWHEEL_FORCE_FALLBACK', '1')
+    monkeypatch.setattr(altwheel, '_warned_loose', False)
+    req = altwheel.parse_requirement('triton>=3.9; python_version >= "3.10"')
+    assert not req.checked
+    assert 'left for pip' in capsys.readouterr().err
+    altwheel.parse_requirement('triton>=3.9')
+    assert capsys.readouterr().err == ''   # once per process
+    assert altwheel.parse_requirement('triton').checked
+
+
+def _script(*args, env=None):
+    """The CLI the way a build host runs it: a file, no aotriton importable."""
+    import os
+    path = Path(altwheel.__file__)
+    return subprocess.run([sys.executable, '-I', str(path), *map(str, args)],
+                          capture_output=True,
+                          text=True,
+                          cwd='/',
+                          env={**os.environ, **(env or {})})
+
+
+@pytest.mark.parametrize('env', [{}, {'ALTWHEEL_FORCE_FALLBACK': '1'}], ids=['packaging', 'fallback'])
+def test_requirement_cli(env):
+    req = f'triton @ git+{GH}@aotriton-hyperjump#{SHA}'
+    for field, expected in [('name', 'triton'), ('origin', GH), ('ref', 'aotriton-hyperjump'),
+                            ('sha', SHA), ('url', f'git+{GH}@aotriton-hyperjump#{SHA}')]:
+        out = _script('--requirement', req, '--field', field, env=env)
+        assert (out.returncode, out.stdout) == (0, expected), field
+    assert _script('--requirement', req, '--is_git', env=env).returncode == 0
+    assert _script('--requirement', 'triton==3.9.0', '--is_git', env=env).returncode == 1
+    assert _script('--requirement', 'triton==3.9.0', env=env).returncode == 0
+    # no sha: empty output, not an error
+    assert _script('--requirement', f'triton @ git+{GH}@main', '--field', 'sha', env=env).stdout == ''
+    bad = _script('--requirement', 'git@github.com:o/r@main', '--field', 'ref', env=env)
+    assert bad.returncode != 0 and 'not a git requirement' in bad.stderr
+    bad = _script('--requirement', '/w/x.whl', env=env)
+    assert bad.returncode != 0 and 'PEP 508' in bad.stderr
+
+
+def test_script_reads_config_without_yaml_import_at_load(tmp_path):
+    path = _config(tmp_path, {'default': WHL})
+    out = _script(path, '--venv', 'default')
+    assert (out.returncode, out.stdout) == (0, WHL)
