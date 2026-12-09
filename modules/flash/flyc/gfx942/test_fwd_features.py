@@ -20,9 +20,11 @@ from pathlib import Path
 import pytest
 
 from .jit_common import (  # noqa: F401
+    SCORE_LAYOUTS,
     bottom_right,
     check_fwd,
     fwd_reference,
+    score_tensor,
     np,
     philox_4x32_10,
     pytestmark,
@@ -99,9 +101,11 @@ def test_varlen(head_dim, layout, lse_layout):
         check_fwd(f"hd={head_dim} {layout} {lse_layout} seq{z}=({sq},{sk})", oz, lz, ref, ref_lse)
 
 
+@pytest.mark.parametrize("layout", SCORE_LAYOUTS)
 @pytest.mark.parametrize("head_dim", (64, 128, 192, 512))
-def test_varlen_bias(head_dim):
-    """Packed bias (1, H, sum(Sq), sum(Sk)): sequence z reads its own [q_off:, k_off:] block."""
+def test_varlen_bias(head_dim, layout):
+    """Per-sequence bias (num_seqs, H, max Sq, max Sk) (`flash.h`): sequence z reads slot z, rows and columns local.
+    BHSS is only the size: any strides but a contiguous Sk axis (`layout`)."""
     from .fwd import build_fmha_fwd_gfx942_by_head_dim
 
     h = 2
@@ -114,7 +118,7 @@ def test_varlen_bias(head_dim):
     q = torch.randn(1, h, tq, head_dim, device="cuda", dtype=DTYPE)
     k = torch.randn(1, h, tk, head_dim, device="cuda", dtype=DTYPE)
     v = torch.randn_like(k)
-    bias = torch.randn(1, h, tq, tk, device="cuda", dtype=DTYPE)
+    bias = score_tensor(layout, len(SEQS), h, max(lq), max(lk), DTYPE)
     varlen = abi.varlen_compact(cu_q, cu_k, max(lq), max(lk), lse_tokens=tq, lse_layout=abi.VARLEN_LSE_LAYOUT_HT)
     lse = torch.full((h, tq), float("nan"), device="cuda")
     out = torch.full_like(q, float("nan"))
@@ -123,8 +127,8 @@ def test_varlen_bias(head_dim):
     torch.cuda.synchronize()
     for z, (sq, sk) in enumerate(SEQS):
         qs, ks = slice(cu_q[z], cu_q[z + 1]), slice(cu_k[z], cu_k[z + 1])
-        ref, ref_lse = fwd_reference(q[0, :, qs], k[0, :, ks], v[0, :, ks], head_dim ** -0.5, bias=bias[0, :, qs, ks])
-        check_fwd(f"hd={head_dim} seq{z}=({sq},{sk})", out[0, :, qs], lse[:, qs], ref, ref_lse)
+        ref, ref_lse = fwd_reference(q[0, :, qs], k[0, :, ks], v[0, :, ks], head_dim ** -0.5, bias=bias[z, :, :sq, :sk])
+        check_fwd(f"hd={head_dim} {layout} seq{z}=({sq},{sk})", out[0, :, qs], lse[:, qs], ref, ref_lse)
 
 
 @pytest.mark.parametrize("shape", [(300, 777), (301, 1001), (1, 1001), (500, 500)])

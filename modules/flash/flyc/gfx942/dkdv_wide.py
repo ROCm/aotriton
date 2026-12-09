@@ -433,14 +433,13 @@ def build_fmha_bwd_dkdv_gfx942_wide(head_dim,
             side_dma_voff = (lane < fx.Index(BM)).select(fx.Int32(lane) * pitch_b, fx.Int32(OOB_VOFF))
 
             if const_expr(bias):
-                b_elems = (fx.Int64(q_batch) * stride_b_batch + fx.Int64(head_q) * stride_b_head
-                           + fx.Int64(q_row_off) * stride_b_seq_q)
-                b_span = smax(fx.Int64(sq_i32 - fx.Int32(1)) * stride_b_seq_q + fx.Int64(k_row_off + sk_i32),
-                              fx.Int64(0))
+                # Slot z, rows and columns local to the sequence (varlen bias contract, `flash.h`).
+                b_elems = fx.Int64(z_i32) * stride_b_batch + fx.Int64(head_q) * stride_b_head
+                b_span = smax(fx.Int64(sq_i32 - fx.Int32(1)) * stride_b_seq_q + fx.Int64(sk_i32), fx.Int64(0))
                 b_rsrc = rocdl.get_buffer_rsrc(buffer_ops.create_buffer_resource_from_addr(
                     fx.Int64(fx.ptrtoint(B)) + b_elems * fx.Int64(2), num_records_bytes=b_span * fx.Int64(2)))
                 b_rs_b = fx.Int32(stride_b_seq_q) * fx.Int32(2)
-                b_voff = [fx.Int32(gq * 4) * b_rs_b + (k_row_off + kvw + fx.Int32(16 * sub + lc)) * fx.Int32(2)
+                b_voff = [fx.Int32(gq * 4) * b_rs_b + (kvw + fx.Int32(16 * sub + lc)) * fx.Int32(2)
                           for sub in range(NSUB)]
 
             if const_expr(dropout):
