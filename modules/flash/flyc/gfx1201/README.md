@@ -415,6 +415,16 @@ outputs). Added here:
   `flex_gemm` bodies; use it for any change claimed not to move numerics.
 - `devtools/bench.py`: TFLOPS through the dispatcher, or one body
   (`--builder`); interleave old and new runs and take medians.
+- `devtools/coverage_sweep.py`: gfx950's coverage sweep for these kernels.
+  Per (kernel, head dim, dtype, mask, feature) and Sq x Sk cell, it checks the
+  policy's build and a few one-step alternatives (`coverage_worker.alternatives`)
+  against fp32, dense and packed varlen, then times them interleaved at fixed
+  FLOPs. One driver per GPU (`--gpu`, `--shard`, `--lease` for gpulease); a
+  faulting launch is recorded, not fatal, and a rerun resumes. The JIT disk
+  cache stays on, keyed by `FLYDSL_EXTRA_SOURCE_DIRS=modules/flash/flyc` and a
+  fresh `FLYDSL_RUNTIME_CACHE_DIR`. `coverage_summary.py` reports correctness
+  first, then per cell the policy's TFLOPS against the best candidate, the long
+  reference, and the roofline the cell's own intensity allows.
 
 Run from `modules/flash/flyc` with `AOTRITON_FLYDSL_KERNEL_ROOT` set; `conftest.py`
 turns FlyDSL's JIT cache off.
