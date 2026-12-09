@@ -21,7 +21,8 @@ The cases: `isa.py`'s build matrix (every head dim of the ladders, each
 feature in bf16 and f16, the knob arms), plus, per head dim, bottom-right
 causal, a numeric window under the bottom-right diagonal, and a compact
 varlen batch (plain, BHSS bias, dropout). Shapes are ragged (Sq 157, Sk 211:
-tails and rows without keys) with GQA (Hq 4, Hk 2), except under
+tails and rows without keys), plus tall and wide shapes (whole blocks that
+see nothing), with GQA (Hq 4, Hk 2), except under
 `strides_constexpr`, whose folded strides are a contiguous BHSD tensor with
 Sq == Sk and no GQA; dQ and dK/dV take random LSE and Delta, one LSE row
 +inf.
@@ -50,6 +51,9 @@ KERNELS = isa.KERNELS
 SQ, SK, H, HK = 157, 211, 4, 2
 SEQS = ((61, 97), (157, 13), (1, 211), (40, 40))
 WINDOW = (37, 11)
+# Tall and wide shapes: whole Q blocks (tall, bottom-right) and KV blocks
+# (wide, top-left or a window) that see nothing, past any BLOCK_M or BLOCK_N.
+TALL, WIDE = (700, 90), (90, 700)
 
 
 def cases(kernels):
@@ -65,6 +69,10 @@ def cases(kernels):
             out.append(dict(base, hd=hd, causal_type=0, varlen=True))
             out.append(dict(base, hd=hd, causal_type=0, varlen=True, bias=True))
             out.append(dict(base, hd=hd, causal_type=2, varlen=True, dropout=True))
+            out.append(dict(base, hd=hd, causal_type=2, shape=TALL))
+            out.append(dict(base, hd=hd, causal_type=3, window=WINDOW, shape=TALL))
+            out.append(dict(base, hd=hd, causal_type=1, shape=WIDE))
+            out.append(dict(base, hd=hd, causal_type=3, window=WINDOW, shape=WIDE))
     return out
 
 
@@ -74,6 +82,8 @@ def case_name(b):
         name += '_w{}.{}'.format(*b['window'])
     if b.get('varlen'):
         name += '_varlen'
+    if b.get('shape'):
+        name += '_s{}x{}'.format(*b['shape'])
     return name
 
 
@@ -138,7 +148,8 @@ def run_case(b, out):
         kw = dict(num_seqlens=nseq, varlen=varlen)
         z = nseq
     else:
-        batch, sq_t, sk_t, mq, mk = 2, SQ, SK, SQ, SK
+        sq, sk = b.get('shape') or (SQ, SK)
+        batch, sq_t, sk_t, mq, mk = 2, sq, sk, sq, sk
         if folded:
             sk_t = mk = SQ
         kw = dict(varlen=fmha.varlen_dense(principal_diagonal=fmha.VARLEN_PRINCIPAL_DIAGONAL_BOTTOM_RIGHT)
