@@ -30,6 +30,17 @@ Sq == Sk and no GQA; dQ and dK/dV take random LSE and Delta, one LSE row
 Use it to check a change that must not move numerics (a refactor, a port, a
 schedule change claimed exact). The compiled ISA of the two trees may differ;
 this compares what the kernels compute.
+
+`--heads H,HK` sets the head counts (default 4,2). `--pack G` and
+`--pack_reference G` compare GQA head packing within one tree: every forward
+(main body) and dQ case whose planned BLOCK_M B allows it runs packed
+(`q_heads_per_block` G at BLOCK_M B) under `--pack`, and unpacked at BLOCK_M
+B / G under `--pack_reference`; a case that allows neither runs as planned in
+both. Run both with the same `--heads` (a GQA ratio that G divides):
+
+    python ab.py run --out /tmp/pack --heads 16,2 --pack 8 --kernel fwd
+    python ab.py run --out /tmp/ref --heads 16,2 --pack_reference 8 --kernel fwd
+    python ab.py compare /tmp/ref /tmp/pack
 """
 
 import argparse
@@ -87,7 +98,36 @@ def case_name(b):
     return name
 
 
-def run_case(b, out):
+def pack_overrides(dispatcher, meta, knobs, given, runtime, g):
+    """`(packed, reference)` overrides for GQA head packing at `g` heads, or
+    None where a case allows neither (another body, a BLOCK_M too small, a
+    pinned geometry, folded strides). Planned both ways, so both runs decide alike."""
+    import importlib
+
+    import tuning_fwd as root_fwd
+
+    if 'q_heads_per_block' not in knobs.__dataclass_fields__:
+        return None
+    given = dict(given or {})
+    if given.keys() & {'block_m', 'num_waves', 'q_heads_per_block'}:
+        return None
+    # A `strides_constexpr` case folds its strides as a contiguous BHSD tensor
+    # without GQA (`run_case`), which no packed build takes.
+    if given.get('strides_constexpr'):
+        return None
+    packed = dict(given, block_m=knobs.block_m, q_heads_per_block=g)
+    reference = dict(given, block_m=knobs.block_m // g)
+    for over in (packed, reference):
+        try:
+            m, k = dispatcher.plan('gfx1201', meta, overrides=over, **runtime)
+            if dispatcher is root_fwd and importlib.import_module('gfx1201.tuning_fwd').body(m, k) != 'main':
+                return None
+        except (ValueError, AssertionError):
+            return None
+    return packed, reference
+
+
+def run_case(b, out, pack=None):
     import torch
 
     import fmha_utils as fmha
@@ -118,10 +158,17 @@ def run_case(b, out):
     if b.get('window'):
         runtime.update(window_left=b['window'][0], window_right=b['window'][1])
     takes = inspect.signature(dispatcher.plan).parameters
+    runtime = {k: v for k, v in runtime.items() if k in takes}
+    plan_meta = meta
     meta, knobs = dispatcher.plan('gfx1201',
                                   meta,
                                   overrides=b.get('overrides') or None,
-                                  **{k: v for k, v in runtime.items() if k in takes})
+                                  **runtime)
+    if pack is not None and b['kernel'] != 'dkdv':
+        g, reference = pack
+        over = pack_overrides(dispatcher, plan_meta, knobs, b.get('overrides'), runtime, g)
+        if over is not None:
+            meta, knobs = dispatcher.plan('gfx1201', plan_meta, overrides=over[1 if reference else 0], **runtime)
     fn = dispatcher.builder('gfx1201', meta, knobs)
     dt = torch.bfloat16 if b['dtype'] == 'bf16' else torch.float16
     hk = H if folded else HK
@@ -213,7 +260,9 @@ def run_case(b, out):
     torch.save({n: t.cpu() for n, t in saved.items()}, os.path.join(out, case_name(b) + '.pt'))
 
 
-def worker(flyc, out, kernels, shard, nshards):
+def worker(flyc, out, kernels, shard, nshards, heads, pack):
+    global H, HK
+    H, HK = heads
     sys.path.insert(0, flyc)
     sys.path.append(os.environ['AOTRITON_FLYDSL_KERNEL_ROOT'])
     os.environ['FLYDSL_RUNTIME_ENABLE_CACHE'] = '0'
@@ -223,7 +272,7 @@ def worker(flyc, out, kernels, shard, nshards):
             continue
         print(case_name(b), flush=True)
         try:
-            run_case(b, out)
+            run_case(b, out, pack)
         except Exception:
             failed += 1
             print(f'FAILED {case_name(b)}', flush=True)
@@ -231,7 +280,7 @@ def worker(flyc, out, kernels, shard, nshards):
     sys.exit(1 if failed else 0)
 
 
-def run(flyc, out, kernels, gpus, per_gpu):
+def run(flyc, out, kernels, gpus, per_gpu, heads, pack):
     os.makedirs(out, exist_ok=True)
     jobs = len(gpus) * per_gpu
     procs = []
@@ -239,7 +288,8 @@ def run(flyc, out, kernels, gpus, per_gpu):
         env = dict(os.environ, HIP_VISIBLE_DEVICES=gpus[s % len(gpus)])
         log = open(os.path.join(out, f'worker{s}.log'), 'w')
         cmd = [sys.executable, __file__, 'worker', '--flyc', flyc, '--out', out,
-               '--kernels', json.dumps(kernels), '--shard', str(s), '--nshards', str(jobs)]
+               '--kernels', json.dumps(kernels), '--shard', str(s), '--nshards', str(jobs),
+               '--heads', ','.join(map(str, heads)), '--pack', json.dumps(pack)]
         procs.append(subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=flyc))
     rcs = [p.wait() for p in procs]
     n = len(cases(kernels))
@@ -289,21 +339,40 @@ def main():
     r.add_argument('--flyc', default=FLYC, help='the modules/flash/flyc directory whose kernels to build')
     r.add_argument('--gpus', default='0', help='HIP device ids, one worker set per id')
     r.add_argument('--per_gpu', type=int, default=4, help='worker processes per GPU')
+    r.add_argument('--heads', default=f'{H},{HK}', help='H,HK: query and KV head counts')
+    r.add_argument('--pack', type=int, default=None, help='GQA head packing: G query heads per block')
+    r.add_argument('--pack_reference',
+                   type=int,
+                   default=None,
+                   help='the unpacked reference of --pack G: BLOCK_M / G rows, one head')
     w = sub.add_parser('worker')
     w.add_argument('--flyc', required=True)
     w.add_argument('--out', required=True)
     w.add_argument('--kernels', required=True)
     w.add_argument('--shard', type=int, required=True)
     w.add_argument('--nshards', type=int, required=True)
+    w.add_argument('--heads', required=True)
+    w.add_argument('--pack', required=True)
     c = sub.add_parser('compare')
     c.add_argument('a')
     c.add_argument('b')
     a = p.parse_args()
     if a.cmd == 'worker':
-        worker(a.flyc, a.out, json.loads(a.kernels), a.shard, a.nshards)
+        pack = json.loads(a.pack)
+        worker(a.flyc,
+               a.out,
+               json.loads(a.kernels),
+               a.shard,
+               a.nshards,
+               tuple(int(x) for x in a.heads.split(',')),
+               tuple(pack) if pack else None)
     elif a.cmd == 'run':
         kernels = list(KERNELS if a.kernel == 'all' else (a.kernel,))
-        sys.exit(0 if run(os.path.abspath(a.flyc), a.out, kernels, a.gpus.split(','), a.per_gpu) else 1)
+        if a.pack and a.pack_reference:
+            sys.exit('--pack and --pack_reference are the two runs of one comparison: give one')
+        pack = (a.pack, False) if a.pack else (a.pack_reference, True) if a.pack_reference else None
+        heads = tuple(int(x) for x in a.heads.split(','))
+        sys.exit(0 if run(os.path.abspath(a.flyc), a.out, kernels, a.gpus.split(','), a.per_gpu, heads, pack) else 1)
     else:
         sys.exit(0 if compare(a.a, a.b) else 1)
 
