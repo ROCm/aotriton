@@ -5,28 +5,43 @@
 # a Triton commit to build from, or a pip requirement to fetch, not a wheel
 # file.
 #
+# Each entry is a PEP 508 requirement (parsed by python/altwheel.py, the one
+# parser shared with CMake), either a string or a map {pep508, pat_environ}:
+#
+#   triton @ git+<origin>@<ref>#<sha1>   build that commit from <origin>. <ref> is
+#                                        a branch, tag or commit, <sha1> (40 hex
+#                                        digits) the commit to build. The commit
+#                                        MUST be pinned: write it as the
+#                                        fragment, or as the ref itself
+#                                        (`@<sha1>`), because the wheel cache is
+#                                        keyed on it.
+#   triton==3.9.0, ...                   anything else is fetched by pip: a
+#                                        published wheel, or built from an sdist
+#                                        or a direct reference, into the same
+#                                        wheel cache as the built ones.
+#
 # This is NOT the format CMake's AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE reads
-# directly -- that's the resolved form (plain wheel paths), documented at
-# docs/AltWheelExample.yaml. common-altwheel.sh's altwheel_resolve_config
+# directly -- that's the resolved form (`triton @ file:///...whl`), documented
+# at docs/AltWheelExample.yaml. common-altwheel.sh's altwheel_resolve_config
 # rewrites a copy of this file into that form after building the wheels.
+#
+# Deprecated, still read with a warning: a bare 40-hex SHA, and the map
+# {hash, origin, pat_environ}.
 venvs:
-  # default: build from source with third_party/triton
-  # bare full git SHA1: build from the default Triton origin (ROCm/triton)
-  navi3x: 4280ed1111111111111111111111111111111111
-  vllm: 6b70e716aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-  # {hash, origin} form: build a commit from a Triton origin other than the
-  # default (e.g. a private fork). pat_environ names the environment variable
-  # holding a GitHub PAT for that origin; omit it if no PAT is needed.
+  # default: the commit pinned by third_party/triton (or by venvs.default, which
+  # must then be a git+ entry: it names the commit every build compiles with)
+  # a git+ entry, built from the origin it names:
+  navi3x: triton @ git+https://github.com/ROCm/triton@aotriton-hyperjump#4280ed1111111111111111111111111111111111
+  # the ref may be the commit itself:
+  vllm: triton @ git+https://github.com/ROCm/triton@6b70e716aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  # {pep508, pat_environ}: pat_environ names the environment variable holding a
+  # GitHub PAT for that origin (e.g. a private fork); omit it if no PAT is
+  # needed. Only valid for a git+ requirement.
   private_fork:
-    hash: 0123456789abcdef0123456789abcdef01234567
-    origin: https://github.com/some-org/private-triton
+    pep508: triton @ git+https://github.com/some-org/private-triton@my-branch#0123456789abcdef0123456789abcdef01234567
     pat_environ: GITHUB_TOKEN
-  # {pep508} form: a PEP 508 requirement, turned into a wheel with `pip wheel`
-  # (a published wheel, or built from an sdist or a direct reference) in the
-  # same wheel cache as the built ones.
-  # Not allowed for venvs.default.
-  pypi_triton:
-    pep508: triton==3.9.0
+  # not git+: turned into a wheel with `pip wheel`.
+  pypi_triton: triton==3.9.0
 rules:
   - gmatches:  # glob matches
       family: sparse_*

@@ -160,37 +160,45 @@ The `--yaml` flag is still optional. When provided, its `.venvs` hashes are
 built in addition to the embedded `third_party/triton` submodule (unless the
 YAML supplies `.venvs.default`, which replaces the submodule hash).
 
-A `.venvs` entry may give `hash`/`origin` as a `{hash, origin}` map instead of
-a bare hash string, to build from a commit that lives in a different Triton
-origin (e.g. a private fork). An optional third field, `pat_environ`, names
-an environment variable holding a GitHub PAT. See `.ci/AltWheelExample.yaml`
-for a full example of this (source) format -- CMake itself only ever reads
-the resolved form (plain wheel paths) documented at `docs/AltWheelExample.yaml`.
+Every `.venvs` entry is a PEP 508 requirement, a string or a map
+`{pep508, pat_environ}` (see `.ci/AltWheelExample.yaml` for the full source
+format; CMake itself only ever reads the resolved form, `triton @ file:///...whl`,
+documented at `docs/AltWheelExample.yaml`). Two shapes matter:
+
+* `triton @ git+<origin>@<ref>#<sha1>` builds that commit from `<origin>`, which
+  may be a fork other than the default Triton origin. `<ref>` is a branch, tag or
+  commit; the 40-digit `<sha1>` is mandatory, as the fragment or as the ref
+  itself, because the wheel cache is keyed on it.
+* Anything else, e.g. `triton==3.9.0`, names a requirement instead of a commit.
+  `pip wheel` turns it into a wheel in the same wheel cache as the built ones: it
+  takes a published wheel if there is one, and otherwise builds one from the sdist
+  or the direct reference the requirement names. It runs in the same
+  `aotriton:base-py<X.Y>` image as the source builds, so the wheel matches the
+  Python version, and the entry resolves to that wheel's path. Unlike a commit
+  entry, a source it builds from is fetched directly, not through the mirror.
+  It is not allowed for `.venvs.default`.
 
 ```yaml
 venvs:
   private_fork:
-    hash: <sha>
-    origin: https://github.com/some-org/private-triton
+    pep508: triton @ git+https://github.com/some-org/private-triton@my-branch#<sha1>
     pat_environ: GITHUB_TOKEN
+  pypi_triton: triton==3.9.0
 ```
 
-Some build processes expect the token under a specific variable name (e.g.
-`GITHUB_EMU_TOKEN`) rather than a fixed default; `pat_environ` lets you
-specify that name and passes it through as-is into the Triton build, so the
-same PAT authenticates both the git clone and any artifact downloads from
-private GitHub instances during the build. If `pat_environ` is omitted, no
-PAT is used.
+`pat_environ` names an environment variable holding a GitHub PAT for a `git+`
+origin. Some build processes expect the token under a specific variable name
+(e.g. `GITHUB_EMU_TOKEN`) rather than a fixed default; it is passed through
+as-is into the Triton build, so the same PAT authenticates both the git clone and
+any artifact downloads from private GitHub instances during the build. If
+`pat_environ` is omitted, no PAT is used.
 
-A `{pep508}` map names a pip requirement instead of a commit, e.g.
-`pep508: triton==3.9.0`. `pip wheel` turns it into a wheel in the same wheel
-cache as the built ones: it takes a published wheel if there is one, and
-otherwise builds one from the sdist or the direct reference
-(`triton @ git+https://...@<sha>`) the requirement names. It runs in the same
-`aotriton:base-py<X.Y>` image as the source builds, so the wheel matches the
-Python version, and the entry resolves to that wheel's path. Unlike a hash
-entry, a source it builds from is fetched directly, not through the mirror.
-It is not allowed for `.venvs.default`.
+The older spellings, a bare 40-digit hash and `{hash, origin, pat_environ}`, still
+read with a deprecation warning.
+
+The shell scripts read these entries with `python/altwheel.py`, run as a plain
+file (`python3 -I`), which needs no `aotriton` install and no `python3-packaging`
+(a stdlib parser takes over when `packaging` cannot be imported).
 
 To build wheels manually:
 ```bash

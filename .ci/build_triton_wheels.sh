@@ -39,6 +39,9 @@ SCRIPT_DIR="$(dirname "${BASH_SOURCE[0]}")"
 . "${SCRIPT_DIR}/common-docker-user.sh"
 . "${SCRIPT_DIR}/common-git-cache.sh"
 . "${SCRIPT_DIR}/common-altwheel.sh"
+if [[ -n "${ALTWHEEL_YAML}" ]]; then
+  altwheel_check_source "${ALTWHEEL_YAML}" || exit 1
+fi
 BASE_DOCKER_IMAGE="aotriton:base-py${PYVER}"
 # Build on demand, same "build if missing" idiom as aotriton:base itself.
 if [ -z "$(docker images -q ${BASE_DOCKER_IMAGE} 2>/dev/null)" ]; then
@@ -85,8 +88,9 @@ _resolve_hash_venv() {
   _HASH_PAT_CACHE[${hash}]=""
 }
 
-# A hash may live in a different origin than TRITON_GIT_ORIGIN (altwheel's
-# {hash, origin} map form) -- look it up, defaulting to TRITON_GIT_ORIGIN.
+# A hash may live in a different origin than TRITON_GIT_ORIGIN (the origin of
+# its `triton @ git+<origin>@...` entry) -- look it up, defaulting to
+# TRITON_GIT_ORIGIN.
 hash_origin() {
   _resolve_hash_venv "$1"
   echo "${_HASH_ORIGIN_CACHE[$1]}"
@@ -187,10 +191,10 @@ scl enable gcc-toolset-13 -- bash /tmp/runc-build-triton-wheel.sh \
 EOF
 done
 
-# Fetch each {pep508} entry into the same cache, with pip wheel: it takes a
-# published wheel when there is one, and otherwise builds one from source
-# (an sdist, or a direct reference such as git+https://...@<sha>), so no
-# detection is needed here. Same image, toolchain, version suffix and scratch
+# Fetch each entry that is not a git+ commit (a requirement such as
+# triton==3.9.0, or a direct reference to a wheel or sdist) into the same
+# cache, with pip wheel: it takes a published wheel when there is one, and
+# otherwise builds one from source, so no detection is needed here. Same image, toolchain, version suffix and scratch
 # space as the builds above, so pip picks the wheel for PYVER and the image's
 # platform, and a source build matches a hash build. --no-deps: only Triton
 # itself is cached; the final pip install resolves its dependencies.

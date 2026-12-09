@@ -2,63 +2,70 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-# Read altwheel YAML venvs.* entries: a bare hash string (old syntax), a
-# {hash, origin} map (new syntax, for a hash living in a different Triton
-# origin than the default), or a {pep508} map (a pip requirement, fetched
-# with pip wheel rather than built from the mirror). yq's if/then/else and try/catch don't reliably branch on
-# mixed scalar/map types across yq versions -- branch in bash on `tag`
-# instead, which is stable everywhere.
+# Read altwheel YAML venvs.* entries (the SOURCE format, .ci/AltWheelExample.yaml):
+# a PEP 508 string -- `triton @ git+<origin>@<ref>#<sha1>` to build a commit, or
+# any other requirement for `pip wheel` to fetch -- or a map {pep508, pat_environ}.
+# The deprecated bare hash and {hash, origin} still read.
+#
+# yq only turns an entry into JSON; python/altwheel.py is the one parser, so this
+# script and CMake/codegen cannot disagree on what an entry means. It runs as a
+# plain file (python3 -I): the host needs no aotriton install, and no
+# python3-packaging either (altwheel.py falls back to a stdlib parser).
 
-# Empty for a {pep508} entry, which names no commit.
-altwheel_venv_hash() {
-  local yaml="$1" path="$2"
-  local t
-  t=$(yq -r "${path} | tag" "$yaml" 2>/dev/null)
-  if [ "$t" = "!!map" ]; then
-    yq -r "${path}.hash // \"\"" "$yaml"
-  else
-    yq -r "${path} // \"\"" "$yaml"
-  fi
+_ALTWHEEL_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")/../python" && pwd)/altwheel.py"
+
+altwheel_py() {
+  python3 -I "${_ALTWHEEL_PY}" "$@"
 }
 
+# <field> of the entry at <yq path> in <yaml>: commit, origin, pat_environ or
+# requirement; empty when not applicable (or the entry is absent). Fails, with
+# the reason on stderr, for an invalid entry.
+altwheel_source_field() {
+  local yaml="$1" path="$2" field="$3" entry
+  entry="$(yq -o=json -I=0 "${path}" "${yaml}")" || return 1
+  altwheel_py --source_entry "${entry}" --field "${field}"
+}
+
+# Validate every venvs.* entry up front, so a bad one stops the script before any
+# docker work instead of surfacing from inside a $(...) that nobody checks.
+# Prints deprecation warnings. Callers: `altwheel_check_source "$yaml" || exit 1`.
+altwheel_check_source() {
+  local yaml="$1" key entry
+  for key in $(yq -r '.venvs | keys | .[]' "${yaml}"); do
+    entry="$(yq -o=json -I=0 ".venvs.${key}" "${yaml}")" || return 1
+    if ! altwheel_py --source_entry "${entry}" --field commit --warn >/dev/null; then
+      echo "Error: ${yaml}: venvs.${key} is not a valid altwheel entry." >&2
+      return 1
+    fi
+  done
+}
+
+# The commit of a git+ (or deprecated hash) entry; empty for any other entry.
+altwheel_venv_hash() {
+  altwheel_source_field "$1" "$2" commit
+}
+
+# The clone URL of a git+ (or deprecated {hash, origin}) entry; empty if the
+# entry names none (the caller's default origin applies).
 altwheel_venv_origin() {
-  local yaml="$1" path="$2"
-  local t
-  t=$(yq -r "${path} | tag" "$yaml" 2>/dev/null)
-  if [ "$t" = "!!map" ]; then
-    yq -r "${path}.origin // \"\"" "$yaml"
-  else
-    echo ""
-  fi
+  altwheel_source_field "$1" "$2" origin
 }
 
 # Optional: names the environment variable holding a GitHub PAT for this venv
 # entry's origin (see .ci/AltWheelExample.yaml). Empty if unset -- no PAT is
 # used during git clone or the Triton build in that case.
 altwheel_venv_pat_environ() {
-  local yaml="$1" path="$2"
-  local t
-  t=$(yq -r "${path} | tag" "$yaml" 2>/dev/null)
-  if [ "$t" = "!!map" ]; then
-    yq -r "${path}.pat_environ // \"\"" "$yaml"
-  else
-    echo ""
-  fi
+  altwheel_source_field "$1" "$2" pat_environ
 }
 
-# The pip requirement of a {pep508} entry, empty for every other entry.
+# The requirement of an entry that is NOT built from a commit, for `pip wheel`;
+# empty for a git+ entry (see altwheel_venv_hash).
 altwheel_venv_pep508() {
-  local yaml="$1" path="$2"
-  local t
-  t=$(yq -r "${path} | tag" "$yaml" 2>/dev/null)
-  if [ "$t" = "!!map" ]; then
-    yq -r "${path}.pep508 // \"\"" "$yaml"
-  else
-    echo ""
-  fi
+  altwheel_source_field "$1" "$2" requirement
 }
 
-# A {pep508} wheel is cached next to the built ones, under its own file name.
+# A wheel fetched for a non-git requirement is cached next to the built ones, under its own file name.
 # This index file, keyed on the requirement and Python version, records that
 # name: a requirement like triton>=3.9 does not determine it.
 altwheel_pep508_index() {
@@ -98,15 +105,24 @@ altwheel_resolve_wheel_path() {
   ls "${host_wheel_dir}"/triton-*+git${short}*"${abi}"*.whl 2>/dev/null | head -n1
 }
 
-# Rewrite every venvs.* entry of <yaml> IN PLACE into a plain wheel-path
-# string. AOTriton's own codegen (python/codegen/root.py's
-# _load_altwheel_config) requires this -- it calls value.startswith(...)
-# unconditionally on every entry, so a {hash, origin} map crashes it. The
-# single source of truth for this: both .ci's release suite and .tune call
-# this instead of maintaining separate resolution logic.
+# The resolved-format entry for the wheel <host_wheel>, as it will be found at
+# <container_wheel_dir>.
+altwheel_wheel_requirement() {
+  local container_wheel_dir="$1" host_wheel="$2"
+  echo "triton @ file://${container_wheel_dir}/$(basename "${host_wheel}")"
+}
+
+# Rewrite every venvs.* entry of <yaml> IN PLACE into the resolved format
+# (docs/AltWheelExample.yaml): a requirement naming the built wheel,
+# `triton @ file://<container_wheel_dir>/<wheel>`. AOTriton's own codegen
+# (python/codegen/root.py's _load_altwheel_config) reads only that form -- a
+# source-format map or a git+ requirement would make pip build Triton from
+# source. The single source of truth for this: both .ci's release suite and
+# .tune call this instead of maintaining separate resolution logic.
 #
 # <host_wheel_dir>      directory to find built wheels in (see above)
-# <container_wheel_dir> path prefix to write into the yaml -- pass the same
+# <container_wheel_dir> ABSOLUTE path prefix to write into the yaml (it becomes a
+#                       file:// URL) -- pass the same
 #                       value as <host_wheel_dir> when the yaml is consumed
 #                       from the same path it was resolved from (.tune's
 #                       case); pass a container-internal mount point when
@@ -130,6 +146,12 @@ altwheel_resolve_config() {
   local yaml="$1" host_wheel_dir="$2" container_wheel_dir="$3" default_hash="$4" pyver="$5"
   local key hash req host_wheel
 
+  if [[ "${container_wheel_dir}" != /* ]]; then
+    echo "Error: altwheel_resolve_config: <container_wheel_dir> must be absolute (it becomes a file:// URL), got '${container_wheel_dir}'" >&2
+    return 1
+  fi
+  altwheel_check_source "${yaml}" || return 1
+
   local resolved_default_hash
   resolved_default_hash=$(altwheel_venv_hash "${yaml}" ".venvs.default")
   [ -z "${resolved_default_hash}" ] && resolved_default_hash="${default_hash}"
@@ -141,7 +163,7 @@ altwheel_resolve_config() {
   # Build one combined yq filter expression instead of a separate read-
   # modify-write `yq -i` pass per key -- N venv entries previously meant N
   # full-file rewrites; this applies all of them in a single pass.
-  local expr=".venvs.default = \"${container_wheel_dir}/$(basename "${host_wheel}")\""
+  local expr=".venvs.default = \"$(altwheel_wheel_requirement "${container_wheel_dir}" "${host_wheel}")\""
 
   for key in $(yq -r '.venvs | keys | .[]' "${yaml}"); do
     [ "${key}" = "default" ] && continue
@@ -149,10 +171,10 @@ altwheel_resolve_config() {
     if [ -n "${req}" ]; then
       host_wheel=$(altwheel_resolve_pep508_path "${host_wheel_dir}" "${req}" "${pyver}")
       if [ -z "${host_wheel}" ]; then
-        echo "Error: no fetched wheel found for altwheel venv '${key}' (pep508 ${req}, python ${pyver})" >&2
+        echo "Error: no fetched wheel found for altwheel venv '${key}' (requirement ${req}, python ${pyver})" >&2
         return 1
       fi
-      expr="${expr} | .venvs.${key} = \"${container_wheel_dir}/$(basename "${host_wheel}")\""
+      expr="${expr} | .venvs.${key} = \"$(altwheel_wheel_requirement "${container_wheel_dir}" "${host_wheel}")\""
       continue
     fi
     hash=$(altwheel_venv_hash "${yaml}" ".venvs.${key}")
@@ -161,7 +183,7 @@ altwheel_resolve_config() {
       echo "Error: no built wheel found for altwheel venv '${key}' (hash ${hash:0:8}, python ${pyver})" >&2
       return 1
     fi
-    expr="${expr} | .venvs.${key} = \"${container_wheel_dir}/$(basename "${host_wheel}")\""
+    expr="${expr} | .venvs.${key} = \"$(altwheel_wheel_requirement "${container_wheel_dir}" "${host_wheel}")\""
   done
 
   yq -i "${expr}" "${yaml}"
