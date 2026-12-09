@@ -154,9 +154,11 @@ def main():
     wins = collections.defaultdict(collections.Counter)
     detail = {}
     # The compute roof of a group: its own policy TFLOPS at its largest square
-    # cell, or the unmasked group's (same kernel, head dim, dtype, feature) if
-    # that is higher -- a window's long cell is bound by the window's own
-    # intensity, not by the kernel's compute rate.
+    # cell, or the unmasked (and featureless) group's of the same kernel, head
+    # dim and dtype if that is higher -- a window's long cell is bound by the
+    # window's own intensity, and a bias's long cell by the bias traffic (and,
+    # at a 4 KiB-multiple pitch, by its channel aliasing), not by the kernel's
+    # compute rate. The bias bytes are in the memory side.
     own_ref = {}
     for g, rs in by_group.items():
         sq_cells = [r for r in rs if r["sq"] == r["sk"] and r["candidate"] == "policy"]
@@ -165,7 +167,8 @@ def main():
 
     def compute_roof(g):
         unmasked = (g[0], g[1], g[2], "none", g[4])
-        return max(own_ref.get(g, 0.0), own_ref.get(unmasked, 0.0))
+        plain = (g[0], g[1], g[2], "none", "none")
+        return max(own_ref.get(g, 0.0), own_ref.get(unmasked, 0.0), own_ref.get(plain, 0.0))
 
     for g, rs in sorted(by_group.items()):
         cells = collections.defaultdict(dict)
@@ -214,7 +217,7 @@ def main():
         detail[g] = (cells, pol_tf, eff_best, eff_long, best_of, ref_cell, ref_tf, eff_att)
 
     print("\n" + "=" * 100 + "\n2. OVERVIEW (policy build; efficiency = policy TF / long reference TF)\n" + "=" * 100)
-    print("   long reference: the policy at the largest square cell, or the unmasked group's if higher")
+    print("   long reference: the policy at the largest square cell, or the unmasked featureless group's if higher")
     print(f"   short region: Sq <= {args.short} or Sk <= {args.short}. 'beaten': cells where the best correct "
           f"alternative is > {args.noise:.0%} faster; 'gain': geomean best/policy over the short region")
     print("   'short att': the same geomean against the attainable figure (see 3.)")
