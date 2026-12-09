@@ -5,11 +5,6 @@
 # FIXME: MUST Import torch before pyaotriton now. pyaotriton.so may resolve to
 # system RCCL which is incompatible with torch's RCCL
 import torch
-from pyaotriton import get_name_suffix
-assert get_name_suffix() != "tRiToN_tEsTeR", ("AOTriton is compiled with suffix 'tRiToN_tEsTeR'. "
-                                              "This is a signature for AOTriton built to test Triton compiler, "
-                                              "which has fewer functionals selected "
-                                              "and should not be used for general tests.")
 import pytest
 from _core_test_backward import (
     ALL_INT_HEADDIMS,

@@ -116,8 +116,8 @@ TARBALL_OUTPUT_DIR="$(realpath "${TARBALL_OUTPUT_DIR}")"
 require_writable "${TARBALL_OUTPUT_DIR}" || exit 1
 
 # The tarball name carries a distro slug (the aotriton:base-py* family is
-# AlmaLinux 8) because .ci/triton-patch/docker-script-build.sh's LLVM filenames
-# do, and one naming scheme beats two.
+# AlmaLinux 8) because the LLVM filenames Triton's own build downloads carry one,
+# and one naming scheme beats two.
 #
 # The slug is matched, not globbed: this path always builds in the AlmaLinux
 # image, so a same-SHA tarball from some other distro is a DIFFERENT artifact

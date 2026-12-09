@@ -17,7 +17,6 @@ NOTE: ALL SCRIPTS REQUIRE **BASH**.
 | build_triton_wheels.sh     | Build and cache Triton wheels from commit hashes          |
 | build_llvm_tarball.sh      | Build and cache an LLVM/MLIR tarball for FlyDSL            |
 | build_flydsl_wheel.sh      | Build and cache a FlyDSL compiler wheel against that LLVM  |
-| triton-tester-build.sh     | (Under redesign) Build AOTriton with a Triton mainline wheel   |
 
 ## Naming Scheme
 
@@ -277,8 +276,8 @@ is an error on `--runtime`.
 | tarball | `llvm-<sha12>-<distro>-x64.tar.gz` | the LLVM commit only -- **not** Python: FlyDSL rebuilds MLIR's bindings from the tarball's sources per interpreter |
 | wheel | `flydsl-<base>+git<sha8><version_suffix>.llvm<sha12>.p<patches>-cp<XY>-...whl` | FlyDSL commit, `--version_suffix`, LLVM commit, patch count, CPython ABI tag |
 
-* That tarball name is the shape `.ci/triton-patch/docker-script-build.sh` already
-  consumes, so one built here drops into `$HOME/.triton/llvm` unchanged.
+* That tarball name is the shape Triton's own LLVM download uses, so one built here
+  drops into `$HOME/.triton/llvm` unchanged.
 * Both pins can name a moving ref (`aotriton/0.16b/dev`, `v0.4.2`), so each is
   resolved to a SHA against the git mirror before the cache is consulted.
 * The ABI tag is in the wheel key because flydsl wheels are ABI specific and CMake
@@ -346,11 +345,3 @@ Case 3: Build Runtime Only
 ``` bash
 bash .ci/releasesuite-git-head.sh --runtime
 ```
-
-# AOTriton Tester for Triton Mainline
-
-> **Retired.** `triton-tester-run.sh` and `modules/flash/tests/triton_tester.py`
-> have been removed: the tester pinned the V2 API, which no longer exists.
-> `run-test.sh` covers the same ground against a build made with a mainline
-> Triton wheel.
-

@@ -64,8 +64,7 @@ fi
 # Distro slug in the tarball name. "almalinux" for the aotriton:base-py* image
 # family (AlmaLinux 8, glibc 2.28 -- the manylinux_2_28 baseline every AOTriton
 # artifact targets), matching the llvm-${HASH}-almalinux-x64.tar.gz filenames
-# .ci/triton-patch/docker-script-build.sh already downloads and unpacks. One
-# naming scheme, so a tarball built here drops into $HOME/.triton/llvm unchanged.
+# Triton's own LLVM download uses. One naming scheme, so a tarball built here drops into $HOME/.triton/llvm unchanged.
 DISTRO="${LLVM_TARBALL_DISTRO:-}"
 if [ -z "$DISTRO" ]; then
   # `|| true`, because this script runs under `set -e` and the `.` fails when
