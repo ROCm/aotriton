@@ -695,9 +695,8 @@ def plan(request: FmhaInputMetadata, overrides: BwdDqKnobs | None = None) -> Bwd
 # build, interleaved): 16 at Sq 256 lost 4% at Sk 8192, 96 at Sq 64 lost
 # 3-8% under the window from Sk 1024.
 #
-# Fewer waves keep paying at 32-128 for most widths (32: 1.20, 48: 1.15, 64:
-# 1.09, 128: 1.08, short Sq); those are not taken yet. Bias at 64, 128 and 256
-# gains nothing.
+# Fewer waves pay at the other widths too (`_SHORT_Q_NUM_WAVES_BY_SK`). Bias
+# at 64, 128 and 256 gains nothing.
 _SHORT_Q_NUM_WAVES: dict[tuple[int, bool], tuple[int, int]] = {
     (16, False): (128, 4),
     (16, True): (128, 4),
@@ -706,6 +705,96 @@ _SHORT_Q_NUM_WAVES: dict[tuple[int, bool], tuple[int, int]] = {
     (96, False): (64, 2),
     (96, True): (32, 2),
 }
+
+# The same lever at 32, 48, 64, 128 and 224, in tiers: (head_dim, causal) ->
+# ((largest max_seqlen_q, smallest max_seqlen_k, num_waves), ...), each tier
+# taking the calls past the previous tier's Sq bound. All tiers of a key pin
+# the same wave count, so a key adds one build however many tiers it has.
+#
+# Chosen on a sweep of the half and quarter wave counts (2026-12-10, bf16,
+# fixed B*H*pairs, Sq x Sk 16..8192), then kept on the before/after run
+# (policy against the per-functional build, every knob pinned, interleaved
+# per cell, FlyDSL 0.4.2). Geomean / worst cell of the rule's cells (causal:
+# bottom-right causal and a 128-wide window together; fp16 at 64 and 128,
+# causal_br only):
+#
+#   head_dim  causal  waves  rule                                  bf16        fp16
+#   32        no       8     Sq <= 64*: 4                          1.18  0.99    -
+#   32        yes      8     Sq <= 64*: 4                          1.16  0.99    -
+#   48        no       8     Sq <= 64*: 2                          1.12  0.99    -
+#   48        yes      8     Sq <= 64*: 2                          1.11  0.98    -
+#   64        no       8     Sq <= 64*: 4                          1.08  1.00    1.07  1.00
+#   64        yes      8     Sq <= 64*: 4                          1.05  0.99    1.04  0.99
+#   128       no       8     Sq <= 64*: 4                          1.08  0.99    1.07  0.99
+#   128       yes      8     Sq <= 64*: 4                          1.06  0.99    1.07  0.99
+#   224       no      16     Sq <= 64*: 4; Sq <= 128, Sk >= 128: 4 2.19  1.11    -
+#   224       yes     16     Sq <= 128: 4                          1.72  1.00    -
+#
+# *: Sq 33-64 only from Sk 32: at Sq 64 x Sk 16 the fewer waves lost 1-3%
+# at 48 and 64, and 12% at 224 non-causal. 224 non-causal at Sq 128 loses
+# below Sk 128 (0.92-0.96 in the sweep) and gains 1.2-1.9x from there.
+# 48 takes 2 waves, not 4: 4 lost 7-11% at Sq 32 x Sk 16-32. Fewer waves at
+# Sq 128 lose 2-8% at long Sk (32, 48, 64, 128) and are not taken.
+#
+# Numerics: per rule, the rule's build against the functional's own, bitwise
+# (B2 Hq4 Hk2, Sq 61 or 125 x Sk 211, bf16 and f16, padded and not, each
+# mask): 58 of 60 cases equal. Under bottom-right causal, 48 (bf16, unpadded)
+# differs in 1 element (1.2e-4) and 224 (f16, padded) in 12 (up to 4.9e-4),
+# deterministic: BLOCK_M moves Q tiles between the masked and full paths.
+_SHORT_Q_NUM_WAVES_BY_SK: dict[tuple[int, bool], tuple[tuple[int, int, int], ...]] = {
+    (32, False): ((32, 0, 4), (64, 32, 4)),
+    (32, True): ((32, 0, 4), (64, 32, 4)),
+    (48, False): ((32, 0, 2), (64, 32, 2)),
+    (48, True): ((32, 0, 2), (64, 32, 2)),
+    (64, False): ((32, 0, 4), (64, 32, 4)),
+    (64, True): ((32, 0, 4), (64, 32, 4)),
+    (128, False): ((32, 0, 4), (64, 32, 4)),
+    (128, True): ((32, 0, 4), (64, 32, 4)),
+    (224, False): ((32, 0, 4), (64, 32, 4), (128, 128, 4)),
+    (224, True): ((128, 0, 4),),
+}
+
+
+def _short_q_tiers(key, packing=None):
+    """`_SHORT_Q_NUM_WAVES_BY_SK[key]` as `ati.derives` rules, one per tier.
+
+    `packing` is the functional's `_GQA_PACKING` row. A packed call keeps the
+    functional's wave count (the packing tiers were measured at it, and fewer
+    waves would leave fewer rows per head than a wave's tile), and two rules
+    on one knob must not overlap. So the tiers are cut by GQA ratio: ratios
+    with no packing take them as they are; a packed ratio takes them only
+    above its largest packing bound, where its calls are no longer packed.
+    """
+    if not packing:
+        yield from _short_q_tier_rules(key, ())
+        return
+    ratios = sorted(packing)
+    # The GQA ratios no packing rule names, as intervals.
+    lo = 1
+    for r in ratios + [None]:
+        hi = None if r is None else r - 1
+        if hi is None or hi >= lo:
+            when = (ati.ge('gqa_group', lo),) + ((ati.le('gqa_group', hi),) if hi is not None else ())
+            yield from _short_q_tier_rules(key, when)
+        if r is not None:
+            lo = r + 1
+    for r in ratios:
+        floor = max(bound for bound, _ in packing[r])
+        yield from _short_q_tier_rules(key, (ati.eq('gqa_group', r),), floor)
+
+
+def _short_q_tier_rules(key, extra, packed_floor=0):
+    floor = 0
+    for bound, min_sk, waves in _SHORT_Q_NUM_WAVES_BY_SK.get(key, ()):
+        lo = max(floor, packed_floor)
+        if bound > lo:
+            when = [ati.le('max_seqlen_q', bound)]
+            if lo:
+                when.append(ati.gt('max_seqlen_q', lo))
+            if min_sk:
+                when.append(ati.ge('max_seqlen_k', min_sk))
+            yield ati.derives('num_waves', to=waves, when=tuple(when) + tuple(extra))
+        floor = bound
 
 
 # GQA head packing (`q_heads_per_block`) by `max_seqlen_q` and the GQA ratio:
@@ -764,11 +853,13 @@ def variants(meta: FmhaInputMetadata):
     """The per-call rules of `meta`'s functional."""
     if meta.bias or meta.dropout:
         return
-    rule = _SHORT_Q_NUM_WAVES.get((meta.block_dmodel, meta.causal))
+    key = (meta.block_dmodel, meta.causal)
+    rule = _SHORT_Q_NUM_WAVES.get(key)
     if rule:
         bound, waves = rule
         yield ati.derives('num_waves', to=waves, when=ati.le('max_seqlen_q', bound))
     packing = _GQA_PACKING.get((meta.block_dmodel, meta.causal))
+    yield from _short_q_tiers(key, packing)
     if packing:
         from .tuning_fwd import gqa_packing_rules
         yield from gqa_packing_rules(packing)
