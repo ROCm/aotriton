@@ -267,7 +267,7 @@ if(FLYDSL_LLVM_PIN AND NOT AOTRITON_NOIMAGE_MODE AND NOT AOTRITON_FLYDSL_PEP508)
     "names: that wheel is built against an LLVM known to miscompile register "
     "spills, and the result is wrong kernels rather than absent ones. Build a "
     "wheel against the pinned LLVM with\n"
-    "    bash .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl_commit <sha>\n"
+    "    bash .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl "flydsl @ git+<origin>@<sha>"\n"
     "and pass it as -DAOTRITON_FLYDSL_PEP508=<abs path to .whl> "
     "(.ci/build-test.sh: --flydsl_wheel). Once upstream LLVM is fixed and "
     "flydsl-compiler.txt moves to a wheel built against it, empty this file.")

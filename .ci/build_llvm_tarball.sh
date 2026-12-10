@@ -26,10 +26,13 @@ Usage: build_llvm_tarball.sh --tarball_output_dir <dir> [options]
 Options:
   --tarball_output_dir <dir>  Required. Tarball cache; a matching
                               llvm-<sha12>-<distro>-x64.tar.gz here is a hit.
-       --llvm_origin <url>    Override the git origin from
-                              third_party/flydsl-llvm.txt.
-       --llvm_commit <ref>    Override the ref from that file. Branch, tag or
-                              SHA; it is resolved to a SHA before caching.
+            --llvm <req>      Build this LLVM instead of the one
+                              third_party/flydsl-llvm.txt pins: a PEP 508
+                              requirement in the same format,
+                              llvm @ git+<origin>@<branch, tag or SHA>[#<sha1>]
+                              A ref is resolved to a SHA before caching.
+       --llvm_origin <url>    Deprecated: override only the origin of the pin.
+       --llvm_commit <ref>    Deprecated: override only the ref of the pin.
       --pat_environ <VAR>     Name (not value) of an environment variable
                               holding a GitHub PAT, for a private origin.
            --python <X.Y>     CPython for the build container. Default 3.12.
@@ -40,6 +43,7 @@ EOF
 }
 
 TARBALL_OUTPUT_DIR=""
+LLVM_REQ=""
 LLVM_ORIGIN=""
 LLVM_COMMIT=""
 PAT_ENVIRON=""
@@ -56,6 +60,7 @@ while [[ "$1" == --* ]]; do
   esac
   case "$1" in
     --tarball_output_dir) TARBALL_OUTPUT_DIR="$2"; shift 2 ;;
+    --llvm)               LLVM_REQ="$2"; shift 2 ;;
     --llvm_origin)        LLVM_ORIGIN="$2"; shift 2 ;;
     --llvm_commit)        LLVM_COMMIT="$2"; shift 2 ;;
     --pat_environ)        PAT_ENVIRON="$2"; shift 2 ;;
@@ -87,7 +92,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LLVM_PIN_FILE="${SCRIPT_DIR}/../third_party/flydsl-llvm.txt"
 
 
-if [[ -z "${LLVM_ORIGIN}" || -z "${LLVM_COMMIT}" ]]; then
+if [[ -n "${LLVM_REQ}" ]]; then
+  if [[ -n "${LLVM_ORIGIN}" || -n "${LLVM_COMMIT}" ]]; then
+    echo "Error: --llvm replaces --llvm_origin/--llvm_commit; do not give both." >&2
+    exit 1
+  fi
+  PIN_TEXT="$(parse_git_pin "${LLVM_REQ}" "--llvm")" || exit 1
+  LLVM_ORIGIN="$(printf '%s' "${PIN_TEXT}" | head -n 1)"
+  LLVM_ORIGIN="${LLVM_ORIGIN#git+}"
+  LLVM_COMMIT="$(printf '%s' "${PIN_TEXT}" | tail -n 1)"
+elif [[ -z "${LLVM_ORIGIN}" || -z "${LLVM_COMMIT}" ]]; then
   if [[ ! -f "${LLVM_PIN_FILE}" ]]; then
     echo "Error: ${LLVM_PIN_FILE} does not exist and --llvm_origin/--llvm_commit were not both given." >&2
     exit 1

@@ -5,16 +5,6 @@ if [ -z "$BASH_VERSION" ]; then
   exit 1
 fi
 
-if ! command -v yq &> /dev/null; then
-  cat <<EOF >&2
-Command 'yq' could not be found. Install it with
-dnf install yq
-or
-snap install yq
-EOF
-  exit 1
-fi
-
 function help() {
   cat <<EOF >&2
 Usage: releasesuite-git-head.sh [-h] [options..] <output directory>
@@ -39,24 +29,31 @@ Options:
         --origin <url>: Override the git HTTPS origin URL. Pass "auto" to use the
                         tracked remote URL (ssh/git URLs are rewritten to https).
                         (default: auto-detected from remote)
- --triton_origin <url>: Override the Triton git origin for wheel builds.
-                        Accepts a fork URL or a local checkout via file:///abs/path
-                        (default: https://github.com/ROCm/triton)
- --flydsl_commit <ref>: Build a FlyDSL compiler wheel from this ref (branch,
-                        tag or SHA) and build the GPU images against it,
+ --triton <requirement>:
+                        The Triton to build the GPU images with, instead of
+                        the one third_party/triton.txt pins (a --yaml
+                        venvs.default is overridden too). A PEP 508
+                        requirement; a git+ one must pin the commit:
+                          'triton @ git+<origin>@<ref>#<sha1>'
+                        <origin> may be a fork, or a local checkout via
+                        file:///abs/path.
+ --flydsl <requirement>:
+                        Build a FlyDSL compiler wheel from this PEP 508
+                        requirement and build the GPU images against it,
                         instead of installing the wheel
-                        third_party/flydsl-compiler.txt pins.
-                        Implied, with the ref taken from that same pin, when
+                        third_party/flydsl-compiler.txt pins:
+                          'flydsl @ git+<origin>@<branch, tag or SHA>'
+                        Implied, with that same pin as the requirement, when
                         third_party/flydsl-llvm.txt is non-empty: the released
                         wheel is then known to be built against a bad LLVM and
                         cmake refuses it, so the source build is the only one
                         that can finish. Costs an LLVM build on first use.
- --flydsl_origin <url>: Override the FlyDSL git origin. Same "fork URL or
-                        file:///abs/path" contract as --triton_origin
-                        (default: https://github.com/ROCm/FlyDSL)
  --llvm_tarball <path>: Use this prebuilt LLVM/MLIR tarball for the FlyDSL
                         wheel instead of building one from
                         third_party/flydsl-llvm.txt.
+ Deprecated: --triton_origin <url> (the pinned Triton commit from another
+ origin: use --triton), --flydsl_commit <ref> and --flydsl_origin <url> (use
+ --flydsl).
 By default both GPU images and runtimes are built.
 If either --image or --runtime is specified, the missing one will not be built.
 
@@ -69,7 +66,7 @@ EOF
   exit $1
 }
 
-TEMP=$(getopt -o hr: --longoptions image,runtime,asan,debug,arch:,yaml:,origin:,triton_origin:,flydsl_commit:,flydsl_origin:,llvm_tarball: -- "$@")
+TEMP=$(getopt -o hr: --longoptions image,runtime,asan,debug,arch:,yaml:,origin:,triton:,flydsl:,triton_origin:,flydsl_commit:,flydsl_origin:,llvm_tarball: -- "$@")
 
 if [ $? -ne 0 ]; then
   echo "Error: Invalid option." >&2
@@ -89,6 +86,8 @@ CMDLIST=()
 SUITE_DEFAULT_SELECTION=1
 SUITE_YAML=""
 SUITE_ORIGIN=""
+SUITE_TRITON=""
+SUITE_FLYDSL=""
 SUITE_TRITON_ORIGIN=""
 SUITE_FLYDSL_COMMIT=""
 SUITE_FLYDSL_ORIGIN=""
@@ -134,6 +133,14 @@ while true; do
     --origin)
       shift
       SUITE_ORIGIN="$1"
+      ;;
+    --triton)
+      shift
+      SUITE_TRITON="$1"
+      ;;
+    --flydsl)
+      shift
+      SUITE_FLYDSL="$1"
       ;;
     --triton_origin)
       shift
@@ -194,17 +201,46 @@ if [[ -n "${SUITE_YAML}" && ! -f "${SUITE_YAML}" ]]; then
   exit 1
 fi
 
-# --flydsl_commit is the switch; the other two only modify how it is honoured.
-# Silently ignoring them would be the wrong kind of quiet: someone who passed
-# --flydsl_origin meant to build FlyDSL from source, and a release that did not
-# is not obviously different from one that did until it is on hardware.
-if [ -z "${SUITE_FLYDSL_COMMIT}" ]; then
-  for _flag in --flydsl_origin:"${SUITE_FLYDSL_ORIGIN}" --llvm_tarball:"${SUITE_LLVM_TARBALL}"; do
-    if [ -n "${_flag#*:}" ]; then
-      echo "Error: ${_flag%%:*} has no effect without --flydsl_commit." >&2
-      help 1
-    fi
-  done
+SCRIPT_DIR="$(dirname "${BASH_SOURCE[0]}")"
+. "${SCRIPT_DIR}/common-pin.sh"
+
+# The deprecated spellings become the requirements they stand for.
+if [[ -n "${SUITE_FLYDSL_COMMIT}" || -n "${SUITE_FLYDSL_ORIGIN}" ]]; then
+  if [[ -n "${SUITE_FLYDSL}" ]]; then
+    echo "Error: --flydsl replaces --flydsl_commit/--flydsl_origin; do not give both." >&2
+    help 1
+  fi
+  if [[ -z "${SUITE_FLYDSL_COMMIT}" ]]; then
+    echo "Error: --flydsl_origin has no effect without --flydsl_commit." >&2
+    help 1
+  fi
+  echo "Warning: --flydsl_commit/--flydsl_origin are deprecated; use --flydsl 'flydsl @ git+<origin>@<ref>'." >&2
+  SUITE_FLYDSL="flydsl @ git+${SUITE_FLYDSL_ORIGIN:-https://github.com/ROCm/FlyDSL}@${SUITE_FLYDSL_COMMIT}"
+fi
+if [[ -n "${SUITE_TRITON_ORIGIN}" ]]; then
+  if [[ -n "${SUITE_TRITON}" ]]; then
+    echo "Error: --triton replaces --triton_origin; do not give both." >&2
+    help 1
+  fi
+  # The old meaning: the commit third_party/triton.txt pins, fetched from another origin.
+  _triton_pin="${SCRIPT_DIR}/../third_party/triton.txt"
+  if ! pin_is_git "${_triton_pin}"; then
+    echo "Error: --triton_origin needs a commit to fetch, but third_party/triton.txt pins a published Triton. Use --triton." >&2
+    exit 1
+  fi
+  SUITE_TRITON="triton @ git+${SUITE_TRITON_ORIGIN}@$(pin_requirement_field "${_triton_pin}" sha)" || exit 1
+  echo "Warning: --triton_origin is deprecated; use --triton '${SUITE_TRITON}'." >&2
+fi
+
+# --flydsl is the switch; --llvm_tarball only modifies how it is honoured.
+# Silently ignoring it would be the wrong kind of quiet: someone who passed it
+# meant to build FlyDSL from source, and a release that did not is not
+# obviously different from one that did until it is on hardware.
+if [ -z "${SUITE_FLYDSL}" ]; then
+  if [ -n "${SUITE_LLVM_TARBALL}" ]; then
+    echo "Error: --llvm_tarball has no effect without --flydsl." >&2
+    help 1
+  fi
 elif [ ${SUITE_SELECT_IMAGE} -le 0 ]; then
   # Same rule one level up, and it has to be stated because the FlyDSL block
   # below sits inside the image branch: a runtime-only build runs with
@@ -213,7 +249,7 @@ elif [ ${SUITE_SELECT_IMAGE} -le 0 ]; then
   # output is discarded -- or, worse, silently NOT building it and producing a
   # release the caller believes is FlyDSL-backed -- is the wrong kind of quiet,
   # exactly as above.
-  echo "Error: --flydsl_commit has no effect on a runtime-only build (--runtime)." >&2
+  echo "Error: --flydsl has no effect on a runtime-only build (--runtime)." >&2
   echo "       A runtime build compiles no GPU kernels, so no FlyDSL wheel is used." >&2
   help 1
 fi
@@ -278,17 +314,6 @@ WHEEL_CACHE_DIR="${CACHE_DIR}/wheels"
 mkdir -p "${WHEEL_CACHE_DIR}" "${CACHE_DIR}/pip"
 require_writable "${OUTPUT_DIR}" || exit 1
 
-# Determine Triton hashes to build (shared with .tune).
-# Command substitution, not process substitution: `readarray < <(...)` reports
-# readarray's status, so a failed resolution used to continue with an empty
-# list and only surface later, in build_triton_wheels.sh, as a missing hash.
-TRITON_HASHES_TEXT="$(bash "${SCRIPT_DIR}/resolve-triton-hashes.sh" "${SCRIPT_DIR}/.." "${SUITE_YAML}")" || {
-  echo "Error: could not resolve the Triton hashes to build${SUITE_YAML:+ from ${SUITE_YAML}}." >&2
-  exit 1
-}
-readarray -t TRITON_HASHES <<< "${TRITON_HASHES_TEXT}"
-DEFAULT_HASH="${TRITON_HASHES[0]}"
-
 # Triton wheels are only needed for image builds (GPU kernel images embed the wheel).
 # Runtime builds consume pre-built wheels from /cache/wheels via WHEEL_CFG.
 # Runtime-only ASAN builds skip wheel resolution entirely (WHEEL_CFG=NONE).
@@ -296,35 +321,26 @@ WHEEL_CFG="NONE"
 FLYDSL_WHEEL_CFG=""
 if [[ ${SUITE_SELECT_IMAGE} -gt 0 ]]; then
   TRITON_WHEEL_VERSION_SUFFIX="+aotriton${aotriton_major}.${aotriton_minor}"
-  TRITON_ORIGIN_ENV=()
-  if [[ -n "${SUITE_TRITON_ORIGIN}" ]]; then
-    TRITON_ORIGIN_ENV=(TRITON_GIT_ORIGIN="${SUITE_TRITON_ORIGIN}")
-  fi
   # Explicit, not build_triton_wheels.sh's own --python default, so this
   # script and the altwheel_resolve_config call below can't drift apart if
   # that default ever changes.
   RELEASE_PYVER="3.12"
-  env "${TRITON_ORIGIN_ENV[@]}" bash "${SCRIPT_DIR}/build_triton_wheels.sh" \
+  # The source yaml: --yaml, whose venvs.default is --triton or else the
+  # third_party/triton.txt pin when it names none. One yaml, one code path, from
+  # here to the resolved config the build reads.
+  altwheel_effective_yaml "${SCRIPT_DIR}/.." "${SUITE_YAML}" "${CACHE_DIR}/tmpconfig.yaml" "${SUITE_TRITON}" || {
+    echo "Error: could not work out the Triton to build${SUITE_YAML:+ from ${SUITE_YAML}}." >&2
+    exit 1
+  }
+  bash "${SCRIPT_DIR}/build_triton_wheels.sh" \
     --wheel_output_dir "${WHEEL_CACHE_DIR}" \
     --version_suffix "${TRITON_WHEEL_VERSION_SUFFIX}" \
     --python "${RELEASE_PYVER}" \
-    --altwheel_yaml "${SUITE_YAML}" \
-    "${TRITON_HASHES[@]}"
+    --altwheel_yaml "${CACHE_DIR}/tmpconfig.yaml" || exit 1
 
-  # Resolve wheel configuration for image builds.
-  if [[ -n "${SUITE_YAML}" ]]; then
-    cp "${SUITE_YAML}" "${CACHE_DIR}/tmpconfig.yaml"
-    altwheel_resolve_config "${CACHE_DIR}/tmpconfig.yaml" "${WHEEL_CACHE_DIR}" "/cache/wheels" "${DEFAULT_HASH}" "${RELEASE_PYVER}"
-    WHEEL_CFG="/cache/tmpconfig.yaml"
-  else
-    DEFAULT_SHORT="${DEFAULT_HASH:0:8}"
-    WHEEL_CFG=$(ls "${WHEEL_CACHE_DIR}"/triton-*+*${DEFAULT_SHORT}*.whl 2>/dev/null | head -1)
-    if [[ -z "${WHEEL_CFG}" ]]; then
-      echo "Error: no pre-built triton wheel found for ${DEFAULT_SHORT} in ${WHEEL_CACHE_DIR}" >&2
-      exit 1
-    fi
-    WHEEL_CFG="/cache/wheels/$(basename "${WHEEL_CFG}")"
-  fi
+  # Resolve wheel configuration for image builds, in place.
+  altwheel_resolve_config "${CACHE_DIR}/tmpconfig.yaml" "${WHEEL_CACHE_DIR}" "/cache/wheels" "${RELEASE_PYVER}" || exit 1
+  WHEEL_CFG="/cache/tmpconfig.yaml"
 
   # The FlyDSL compiler wheel, on the Triton wheels' terms: built here, cached
   # under <output>/.cache, handed to the build by path. Skipped unless asked,
@@ -334,28 +350,25 @@ if [[ ${SUITE_SELECT_IMAGE} -gt 0 ]]; then
   # disagrees with the build venv, so one version, one place.
 
   # A non-empty LLVM pin makes the source build mandatory: cmake refuses that
-  # wheel, so a release without --flydsl_commit would run until configure and
+  # wheel, so a release without --flydsl would run until configure and
   # die there. pin_line is build_llvm_tarball.sh's reader, which also rejects a
   # file that has grown a second pin.
   #
   FLYDSL_LLVM_PIN="$(pin_line "${SCRIPT_DIR}/../third_party/flydsl-llvm.txt")" || exit 1
-  if [[ -z "${SUITE_FLYDSL_COMMIT}" && -n "${FLYDSL_LLVM_PIN}" ]]; then
-    # The commit to build is the one flydsl-compiler.txt pins, read by the
-    # shared parser rather than a second regex -- the two used to disagree
-    # about what that file may contain, which is how a pin move breaks a
-    # release build in the one branch nobody exercises until release day.
-    FLYDSL_PIN_TEXT="$(parse_flydsl_pin "${SCRIPT_DIR}/../third_party/flydsl-compiler.txt")" || {
+  if [[ -z "${SUITE_FLYDSL}" && -n "${FLYDSL_LLVM_PIN}" ]]; then
+    # What to build is what flydsl-compiler.txt pins: the very requirement the
+    # released wheel was made from, now built here against the pinned LLVM.
+    SUITE_FLYDSL="$(pin_line "${SCRIPT_DIR}/../third_party/flydsl-compiler.txt")" || exit 1
+    if [[ -z "${SUITE_FLYDSL}" ]]; then
       echo "Error: third_party/flydsl-llvm.txt pins ${FLYDSL_LLVM_PIN}, so this" >&2
-      echo "release must build FlyDSL from source, but the commit to build cannot" >&2
-      echo "be read from third_party/flydsl-compiler.txt." >&2
-      echo "Pass --flydsl_commit <ref> explicitly." >&2
+      echo "release must build FlyDSL from source, but third_party/flydsl-compiler.txt is empty." >&2
+      echo "Pass --flydsl <requirement> explicitly." >&2
       exit 1
-    }
-    SUITE_FLYDSL_COMMIT="$(printf '%s' "${FLYDSL_PIN_TEXT}" | tail -n 1)"
+    fi
     echo "third_party/flydsl-llvm.txt is non-empty (${FLYDSL_LLVM_PIN})."
-    echo "Building FlyDSL ${SUITE_FLYDSL_COMMIT} from source; the pinned wheel cannot be used."
+    echo "Building ${SUITE_FLYDSL} from source; the pinned wheel cannot be used."
   fi
-  if [[ -n "${SUITE_FLYDSL_COMMIT}" ]]; then
+  if [[ -n "${SUITE_FLYDSL}" ]]; then
     FLYDSL_CACHE_DIR="${CACHE_DIR}/flydsl"
     # The LLVM tarball first, as a step of this script rather than a side
     # effect of the wheel build. It is an input both halves of a release can
@@ -381,15 +394,14 @@ if [[ ${SUITE_SELECT_IMAGE} -gt 0 ]]; then
     fi
     FLYDSL_ARGS=(
       --wheel_output_dir "${FLYDSL_CACHE_DIR}"
-      --flydsl_commit "${SUITE_FLYDSL_COMMIT}"
+      --flydsl "${SUITE_FLYDSL}"
       --python "${RELEASE_PYVER}"
       --version_suffix ".aotriton${aotriton_major}.${aotriton_minor}"
     )
-    [[ -n "${SUITE_FLYDSL_ORIGIN}" ]] && FLYDSL_ARGS+=(--flydsl_origin "${SUITE_FLYDSL_ORIGIN}")
     FLYDSL_ARGS+=(--llvm_tarball "${LLVM_TARBALL_HOST}")
     FLYDSL_WHEEL_HOST=$(bash "${SCRIPT_DIR}/build_flydsl_wheel.sh" "${FLYDSL_ARGS[@]}")
     if [[ -z "${FLYDSL_WHEEL_HOST}" ]]; then
-      echo "Error: build_flydsl_wheel.sh produced no wheel for ${SUITE_FLYDSL_COMMIT}." >&2
+      echo "Error: build_flydsl_wheel.sh produced no wheel for ${SUITE_FLYDSL}." >&2
       exit 1
     fi
     # CACHE_DIR is bind-mounted at /cache inside the build container, so the

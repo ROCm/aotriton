@@ -42,7 +42,7 @@ pin_requirement_field() {
     echo "Error: ${file} is empty; it must hold one PEP 508 requirement." >&2
     return 1
   fi
-  python3 -I "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field "${field}"
+  python3 "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field "${field}"
 }
 
 # Succeeds iff the requirement in <file> is a git+ direct reference, i.e. names
@@ -50,7 +50,7 @@ pin_requirement_field() {
 pin_is_git() {
   local pin
   pin="$(pin_line "$1")" || return 1
-  [[ -n "${pin}" ]] && python3 -I "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --is_git
+  [[ -n "${pin}" ]] && python3 "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --is_git
 }
 
 # One git pin, a PEP 508 direct reference: `<name> @ git+<scheme>://<url>@<ref>[#<sha1>]`:
@@ -78,12 +78,12 @@ pin_is_git() {
 # git@github.com:org/repo is rejected, not guessed at.
 parse_git_pin() {
   local pin="$1" src="$2" origin ref sha
-  if ! origin="$(python3 -I "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field origin 2>&1)"; then
+  if ! origin="$(python3 "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field origin 2>&1)"; then
     echo "Error: cannot use the pin in ${src}: ${origin}" >&2
     return 1
   fi
-  ref="$(python3 -I "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field ref)" || return 1
-  sha="$(python3 -I "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field sha)" || return 1
+  ref="$(python3 "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field ref)" || return 1
+  sha="$(python3 "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field sha)" || return 1
   printf '%s\n%s\n' "git+${origin}" "${sha:-${ref}}"
 }
 

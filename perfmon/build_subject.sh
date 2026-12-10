@@ -56,7 +56,7 @@
 #                     -DAOTRITON_USE_LOCAL_FLYDSL_WHEEL. Required while
 #                     third_party/flydsl-llvm.txt pins an LLVM (CMake refuses
 #                     otherwise): build one against that LLVM with
-#                     .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl_commit <sha>
+#                     .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl "flydsl @ git+<origin>@<sha>"
 #                     Releases ship images, so neither wheel applies to them.
 #                     PERFMON_HEAD_CMAKE_ARGS (more -D options for head) is
 #                     still honored, after these.
@@ -199,7 +199,7 @@ build_one_subject() {
        [[ "${HEAD_ARGS}" != *AOTRITON_USE_LOCAL_FLYDSL_WHEEL=* ]]; then
       echo "[build_subject] ERROR: third_party/flydsl-llvm.txt pins an LLVM, so head needs a FlyDSL" \
            "wheel built against it: pass --flydsl_wheel <abs .whl> (build one with" \
-           ".ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl_commit <sha>)." \
+           ".ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl "flydsl @ git+<origin>@<sha>")." \
            "A local Triton wheel (--triton_wheel; .ci/build_triton_wheels.sh) is needed too" \
            "unless the build can fetch one." >&2
       exit 1
