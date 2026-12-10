@@ -65,6 +65,10 @@ WINDOW = (37, 11)
 # Tall and wide shapes: whole Q blocks (tall, bottom-right) and KV blocks
 # (wide, top-left or a window) that see nothing, past any BLOCK_M or BLOCK_N.
 TALL, WIDE = (700, 90), (90, 700)
+# `unsafe_no_kv_clamp` promises seqlen_k % BLOCK_N == 0 (`tuning_fwd`); at SK
+# the kernel reads rows past K and V, whose contents vary from run to run, so
+# its cases take a seqlen_k that is a multiple of every BLOCK_N (<= 128).
+NO_CLAMP_SK = 256
 
 
 def cases(kernels):
@@ -84,6 +88,9 @@ def cases(kernels):
             out.append(dict(base, hd=hd, causal_type=3, window=WINDOW, shape=TALL))
             out.append(dict(base, hd=hd, causal_type=1, shape=WIDE))
             out.append(dict(base, hd=hd, causal_type=3, window=WINDOW, shape=WIDE))
+    for b in out:
+        if (b.get('overrides') or {}).get('unsafe_no_kv_clamp') and not b.get('shape'):
+            b['shape'] = (SQ, NO_CLAMP_SK)
     return out
 
 
