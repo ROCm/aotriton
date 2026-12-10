@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from aotriton import altwheel
+from aotriton.utils import compat_packages
 from aotriton.codegen.root import REL_PYTHON, RootGenerator
 
 WHL = '/w/triton-3.4.0-cp313-cp313-linux_x86_64.whl'
@@ -126,8 +127,8 @@ def test_root_rejects_bare_non_requirement(tmp_path, monkeypatch):
 
 
 # --- PEP 508 requirements: parse_requirement / parse_git_requirement / CLI ---
-# Every case runs with `packaging` and with the stdlib fallback
-# (ALTWHEEL_FORCE_FALLBACK=1, used by hosts without python3-packaging).
+# Every case runs with `packaging` and with utils/compat_packages.py, the stand-in
+# for hosts without python3-packaging.
 
 SHA2 = 'fedcba9876543210fedcba9876543210fedcba98'
 
@@ -135,11 +136,10 @@ SHA2 = 'fedcba9876543210fedcba9876543210fedcba98'
 @pytest.fixture(params=['packaging', 'fallback'])
 def parser_mode(request, monkeypatch):
     if request.param == 'fallback':
-        monkeypatch.setenv('ALTWHEEL_FORCE_FALLBACK', '1')
-    else:
-        if altwheel.Requirement is None:
-            pytest.skip('packaging is not installed')
-        monkeypatch.delenv('ALTWHEEL_FORCE_FALLBACK', raising=False)
+        monkeypatch.setattr(altwheel, 'Requirement', compat_packages.Requirement)
+        monkeypatch.setattr(altwheel, 'InvalidRequirement', compat_packages.InvalidRequirement)
+    elif not altwheel.Requirement.__module__.startswith('packaging'):
+        pytest.skip('packaging is not installed')
     return request.param
 
 
@@ -215,49 +215,58 @@ def test_requirement_errors(parser_mode, text):
 
 
 def test_fallback_leaves_index_specifier_to_pip(monkeypatch, capsys):
-    monkeypatch.setenv('ALTWHEEL_FORCE_FALLBACK', '1')
-    monkeypatch.setattr(altwheel, '_warned_loose', False)
-    req = altwheel.parse_requirement('triton>=3.9; python_version >= "3.10"')
-    assert not req.checked
+    monkeypatch.setattr(compat_packages, '_warned', False)
+    compat_packages.Requirement('triton')
+    assert capsys.readouterr().err == ''    # nothing left unchecked
+    compat_packages.Requirement('triton>=3.9; python_version >= "3.10"')
     assert 'left for pip' in capsys.readouterr().err
-    altwheel.parse_requirement('triton>=3.9')
-    assert capsys.readouterr().err == ''   # once per process
-    assert altwheel.parse_requirement('triton').checked
+    compat_packages.Requirement('triton>=3.9')
+    assert capsys.readouterr().err == ''    # once per process
 
 
-def _script(*args, env=None):
-    """The CLI the way a build host runs it: a file, no aotriton importable."""
+_NO_PACKAGES = (
+    "import sys, runpy; "
+    "[sys.modules.__setitem__(m, None) for m in ('yaml', 'packaging', 'packaging.requirements')]; "
+    "sys.path.insert(0, sys.argv[1]); "                 # what running the file does: its directory first
+    "path = sys.argv[2]; sys.argv = sys.argv[2:]; "
+    "runpy.run_path(path, run_name='__main__')")
+
+
+def _script(*args, no_packages=False):
+    """The CLI the way a build host runs it: a plain file, no aotriton importable; with
+    no_packages, on a host that has neither packaging nor PyYAML."""
     import os
     path = Path(altwheel.__file__)
-    return subprocess.run([sys.executable, '-I', str(path), *map(str, args)],
-                          capture_output=True,
-                          text=True,
-                          cwd='/',
-                          env={**os.environ, **(env or {})})
+    cmd = ([sys.executable, '-c', _NO_PACKAGES, str(path.parent), str(path)] if no_packages
+           else [sys.executable, str(path)])
+    return subprocess.run([*cmd, *map(str, args)], capture_output=True, text=True, cwd='/',
+                          env={k: v for k, v in os.environ.items() if k != 'PYTHONPATH'})
 
 
-@pytest.mark.parametrize('env', [{}, {'ALTWHEEL_FORCE_FALLBACK': '1'}], ids=['packaging', 'fallback'])
-def test_requirement_cli(env):
+@pytest.mark.parametrize('no_packages', [False, True], ids=['packages', 'no_packages'])
+def test_requirement_cli(no_packages):
     req = f'triton @ git+{GH}@aotriton-hyperjump#{SHA}'
+    kw = dict(no_packages=no_packages)
     for field, expected in [('name', 'triton'), ('origin', GH), ('ref', 'aotriton-hyperjump'),
                             ('sha', SHA), ('url', f'git+{GH}@aotriton-hyperjump#{SHA}')]:
-        out = _script('--requirement', req, '--field', field, env=env)
-        assert (out.returncode, out.stdout) == (0, expected), field
-    assert _script('--requirement', req, '--is_git', env=env).returncode == 0
-    assert _script('--requirement', 'triton==3.9.0', '--is_git', env=env).returncode == 1
-    assert _script('--requirement', 'triton==3.9.0', env=env).returncode == 0
+        out = _script('--requirement', req, '--field', field, **kw)
+        assert (out.returncode, out.stdout) == (0, expected), (field, out.stderr)
+    assert _script('--requirement', req, '--is_git', **kw).returncode == 0
+    assert _script('--requirement', 'triton==3.9.0', '--is_git', **kw).returncode == 1
+    assert _script('--requirement', 'triton==3.9.0', **kw).returncode == 0
     # no sha: empty output, not an error
-    assert _script('--requirement', f'triton @ git+{GH}@main', '--field', 'sha', env=env).stdout == ''
-    bad = _script('--requirement', 'git@github.com:o/r@main', '--field', 'ref', env=env)
+    assert _script('--requirement', f'triton @ git+{GH}@main', '--field', 'sha', **kw).stdout == ''
+    bad = _script('--requirement', 'git@github.com:o/r@main', '--field', 'ref', **kw)
     assert bad.returncode != 0 and 'not a git requirement' in bad.stderr
-    bad = _script('--requirement', '/w/x.whl', env=env)
+    bad = _script('--requirement', '/w/x.whl', **kw)
     assert bad.returncode != 0 and 'PEP 508' in bad.stderr
 
 
-def test_script_reads_config_without_yaml_import_at_load(tmp_path):
-    path = _config(tmp_path, {'default': WHL})
-    out = _script(path, '--venv', 'default')
-    assert (out.returncode, out.stdout) == (0, WHL)
+@pytest.mark.parametrize('no_packages', [False, True], ids=['packages', 'no_packages'])
+def test_script_reads_config(tmp_path, no_packages):
+    path = _config(tmp_path, {'default': f'triton @ file://{WHL}'})
+    out = _script(path, '--venv', 'default', no_packages=no_packages)
+    assert (out.returncode, out.stdout) == (0, f'triton @ file://{WHL}'), out.stderr
 
 
 # --- the source format (.ci/AltWheelExample.yaml) ---
@@ -307,17 +316,3 @@ def test_source_entry_deprecations():
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         altwheel.parse_source_entry(f'triton @ git+{GH}@main#{SHA}')
-
-
-def test_source_entry_cli():
-    import json
-    entry = json.dumps({'pep508': f'triton @ git+{GH}@main#{SHA}', 'pat_environ': 'T'})
-    for field, expected in [('commit', SHA), ('origin', GH), ('pat_environ', 'T'), ('requirement', '')]:
-        out = _script('--source_entry', entry, '--field', field)
-        assert (out.returncode, out.stdout) == (0, expected), field
-    assert _script('--source_entry', 'null', '--field', 'commit').stdout == ''
-    bad = _script('--source_entry', json.dumps(f'triton @ git+{GH}@main'), '--field', 'commit')
-    assert bad.returncode != 0 and 'does not pin a commit' in bad.stderr
-    assert _script('--source_entry', 'not json', '--field', 'commit').returncode != 0
-    assert 'deprecated' not in _script('--source_entry', json.dumps(SHA), '--field', 'commit').stderr
-    assert 'deprecated' in _script('--source_entry', json.dumps(SHA), '--field', 'commit', '--warn').stderr

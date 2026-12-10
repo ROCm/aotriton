@@ -2,32 +2,44 @@
 # SPDX-License-Identifier: MIT
 
 """Parse the resolved altwheel config (docs/AltWheelExample.yaml), and the
-PEP 508 requirement strings that name a dependency's source.
+PEP 508 requirement strings that name a dependency's source; and, for the .ci/.tune
+shell scripts, read the SOURCE format (.ci/AltWheelExample.yaml): make its
+effective form, plan what to build, resolve it to wheel paths.
 
-The one parser of both: codegen/root.py imports it, CMakeLists.txt runs it as
+The one parser of all of it: codegen/root.py imports it, CMakeLists.txt runs it as
 `python -m aotriton.altwheel`, and the .ci/.tune shell scripts run this file
 directly (`python3 python/altwheel.py ...`) on hosts where `aotriton` is not
 installed. So the readers cannot disagree on what an entry means.
 
-Keep it ONE self-contained file: no relative imports, and nothing but the
-standard library at import time (PyYAML is imported inside load(), `packaging`
-in a try). Without `packaging` a stdlib fallback parses the same grammar; see
-parse_requirement().
+Where `packaging` or PyYAML is missing (build hosts), utils/compat_packages.py and
+utils/compat_yaml.py stand in for the part of their API used here; this file has one
+code path.
 """
 
 import argparse
-import json
-import os
+import hashlib
+import importlib
 import re
 import sys
 import warnings
 from dataclasses import dataclass
-from pathlib import PurePath
+from pathlib import Path, PurePath
+
+
+def _compat(name):
+    """utils/<name>.py, as `aotriton.utils.<name>` when installed, else as a plain
+    script run from python/ (whose directory is then sys.path[0])."""
+    return importlib.import_module(f'{__package__}.utils.{name}' if __package__ else f'utils.{name}')
+
 
 try:
     from packaging.requirements import Requirement, InvalidRequirement
-except ImportError:  # hosts without python3-packaging; see _parse_loose()
-    Requirement = None
+except ImportError:
+    Requirement, InvalidRequirement = (lambda m: (m.Requirement, m.InvalidRequirement))(_compat('compat_packages'))
+try:
+    import yaml
+except ImportError:
+    yaml = _compat('compat_yaml')
 
 PYTHON_PREFIX = 'python:'
 PEP508_PREFIX = 'pep508:'
@@ -52,9 +64,6 @@ class ParsedRequirement:
     url: str | None         # the direct reference after '@', if any
     specifier: str | None   # e.g. '==3.9.0'
     marker: str | None
-    # False when the fallback parser accepted a specifier/marker it does not
-    # understand and left it to pip.
-    checked: bool = True
 
 
 @dataclass(frozen=True)
@@ -70,57 +79,10 @@ class GitRequirement:
 
 
 _SHA_RE = re.compile(r'[0-9a-fA-F]{40}')
-_NAME = r'[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?'
-_LOOSE_RE = re.compile(rf'(?P<name>{_NAME})\s*(?P<extras>\[[^\]]*\])?\s*(?P<rest>.*)', re.S)
-_SPEC_START_RE = re.compile(r'\(?\s*(?:===|==|~=|!=|<=|>=|<|>)')
-_URL_START_RE = re.compile(r'[A-Za-z][^\s:/]*:')   # a scheme; git+git@h:o/r must reach the scp check
-_warned_loose = False
-
-
-def _use_packaging() -> bool:
-    return Requirement is not None and not os.environ.get('ALTWHEEL_FORCE_FALLBACK')
-
-
-def _parse_loose(text: str) -> ParsedRequirement:
-    """Fallback for hosts without `packaging`: a stdlib subset parser.
-
-    The direct-reference form (`name @ URL [; marker]`) is parsed exactly,
-    because origin/ref/sha come from the URL. An index requirement
-    (`name[extras] <op><version>,... [; marker]`) is only checked for its shape:
-    the name, and that a specifier starts with a comparison operator. The
-    specifier and the marker are passed on unvalidated for pip to judge when it
-    installs, and `checked` says so.
-    """
-    m = _LOOSE_RE.fullmatch(text.strip())
-    if m is None:
-        raise ValueError(f'invalid PEP 508 requirement {text!r}: expected a name')
-    rest = m['rest'].strip()
-    if rest.startswith('@'):
-        body = rest[1:].strip()
-        um = re.fullmatch(r'(\S+)\s*(?:;\s*(.*))?', body, re.S)
-        if um is None or _URL_START_RE.match(um[1]) is None:
-            raise ValueError(f'invalid PEP 508 requirement {text!r}: expected a URL after "@"')
-        return ParsedRequirement(m['name'], um[1], None, (um[2] or '').strip() or None)
-    spec, _, marker = rest.partition(';')
-    spec, marker = spec.strip(), marker.strip()
-    if spec and _SPEC_START_RE.match(spec) is None:
-        raise ValueError(f'invalid PEP 508 requirement {text!r}: expected a version '
-                         f'specifier or "@ URL" after the name')
-    global _warned_loose
-    if (spec or marker) and not _warned_loose:
-        # Once per process, and only when something was actually left unchecked.
-        _warned_loose = True
-        print('altwheel: the packaging module is not available; the specifier or marker of '
-              f'{text!r} is left for pip to validate', file=sys.stderr)
-    return ParsedRequirement(m['name'], None, spec or None, marker or None, checked=not (spec or marker))
-
-
 def parse_requirement(text: str) -> ParsedRequirement:
     """One PEP 508 requirement. Raises ValueError with the reason."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError(f'invalid PEP 508 requirement {text!r}: empty')
-    if not _use_packaging():
-        return _parse_loose(text)
     try:
         req = Requirement(text)
     except InvalidRequirement as e:
@@ -301,59 +263,166 @@ def parse_source_entry(raw, name=None) -> SourceEntry:
 
 
 def load(path) -> dict:
-    import yaml
     with open(path) as f:
-        return yaml.load(f, Loader=yaml.Loader) or {}
+        return yaml.safe_load(f) or {}
 
+
+# --- the source format as a whole: effective default, plan, resolve ---
+
+def abi_glob(pyver) -> str:
+    """Wheel file names embed the CPython ABI tag as cp<major><minor>: 3.12 -> cp312."""
+    return 'cp' + pyver.replace('.', '')
+
+
+def cached_wheel(wheel_dir, commit, pyver) -> str:
+    """The built wheel for <commit> AND <pyver>'s ABI in <wheel_dir>, or ''. The cache can
+    hold wheels for several Python versions: matching on the commit alone could pick an
+    ABI-incompatible one."""
+    hits = sorted(Path(wheel_dir).glob(f'triton-*+*{commit[:8]}*{abi_glob(pyver)}*.whl'))
+    return str(hits[0]) if hits else ''
+
+
+def requirement_index(wheel_dir, requirement, pyver) -> Path:
+    """Where the name of the wheel `pip wheel` fetched for <requirement> is recorded: a
+    requirement like triton>=3.9 does not determine the file name."""
+    digest = hashlib.sha256(f'{requirement}\n{pyver}\n'.encode()).hexdigest()[:16]
+    return Path(wheel_dir) / f'pep508-{digest}.txt'
+
+
+def fetched_wheel(wheel_dir, requirement, pyver) -> str:
+    index = requirement_index(wheel_dir, requirement, pyver)
+    if not index.is_file():
+        return ''
+    wheel = Path(wheel_dir) / index.read_text().strip()
+    return str(wheel) if wheel.is_file() else ''
+
+
+def read_source(path=None) -> dict:
+    """A source-format yaml (or an empty one) with a `venvs` mapping."""
+    d = load(path) if path else {}
+    if d.get('venvs') is None:
+        d['venvs'] = {}
+    if not isinstance(d['venvs'], dict):
+        raise ValueError(f'{path}: venvs must be a mapping')
+    return d
+
+
+def make_effective(d, override=None, fallback=None) -> dict:
+    """Give <d> a venvs.default, so no caller needs a second code path for "the default
+    Triton": <override>, else the yaml's own, else <fallback> (third_party/triton.txt's
+    requirement). Validates every entry."""
+    venvs = d['venvs']
+    if override:
+        venvs['default'] = override
+    elif venvs.get('default') is None:
+        if not fallback:
+            raise ValueError('no venvs.default, and no default requirement to fall back to')
+        venvs['default'] = fallback
+    for name, raw in venvs.items():
+        if not _NAME_RE.fullmatch(str(name)):
+            raise ValueError(f'altwheel venv name {name!r} must match {_NAME_RE.pattern}')
+        parse_source_entry(raw, name)
+    return d
+
+
+@dataclass(frozen=True)
+class PlanItem:
+    key: str
+    commit: str          # a git+ entry: the commit to build ...
+    origin: str          # ... from this clone URL ('' for the caller's default) ...
+    pat_environ: str     # ... with the PAT in this environment variable ('' for none)
+    requirement: str     # any other entry: what `pip wheel` fetches
+    wheel: str           # the cached wheel, '' if none
+    index: str           # for a requirement: the file recording the fetched wheel's name
+    todo: bool           # build/fetch it: not cached, and the first entry to ask for it
+
+
+def plan_source(d, wheel_dir, pyver) -> list[PlanItem]:
+    """What each venvs.* entry needs, in file order. One entry of several naming the same
+    commit (or requirement) is `todo`, not all of them."""
+    items, seen = [], set()
+    for key, raw in d['venvs'].items():
+        entry = parse_source_entry(raw, key)
+        if entry.commit:
+            wheel, index, identity = cached_wheel(wheel_dir, entry.commit, pyver), '', ('commit', entry.commit)
+        else:
+            wheel = fetched_wheel(wheel_dir, entry.requirement, pyver)
+            index = str(requirement_index(wheel_dir, entry.requirement, pyver))
+            identity = ('requirement', entry.requirement)
+        items.append(PlanItem(key, entry.commit, entry.origin, entry.pat_environ, entry.requirement,
+                              wheel, index, not wheel and identity not in seen))
+        seen.add(identity)
+    return items
+
+
+def resolve_source(d, wheel_dir, container_wheel_dir, pyver) -> dict:
+    """Rewrite every entry into the resolved format: `triton @ file://<container_wheel_dir>/<wheel>`.
+    codegen reads only that form; a git+ requirement would make pip build Triton from source."""
+    if not container_wheel_dir.startswith('/'):
+        raise ValueError(f'the wheel directory must be absolute (it becomes a file:// URL), got {container_wheel_dir!r}')
+    if 'default' not in d['venvs']:
+        raise ValueError('no venvs.default (see make_effective)')
+    for item in plan_source(d, wheel_dir, pyver):
+        if not item.wheel:
+            what = f'commit {item.commit[:8]}' if item.commit else f'requirement {item.requirement}'
+            raise ValueError(f'no wheel found for altwheel venv {item.key!r} ({what}, python {pyver}) in {wheel_dir}')
+        d['venvs'][item.key] = f'triton @ file://{container_wheel_dir.rstrip("/")}/{Path(item.wheel).name}'
+    return d
+
+
+# --- command line ---
 
 _REQUIREMENT_FIELDS = ['name', 'url', 'specifier', 'marker', 'origin', 'ref', 'sha']
 _VENV_FIELDS = ['mode', 'value']
-_SOURCE_FIELDS = ['commit', 'origin', 'pat_environ', 'requirement']
+# `--plan` prints one line per entry: PlanItem's fields, in order, joined by this
+# (non-whitespace, so `read` keeps empty fields) character; todo is 1 or 0.
+PLAN_SEPARATOR = '\x1f'
 
 
 def parse():
-    p = argparse.ArgumentParser(description='Read the resolved altwheel config, or one requirement. '
-                                            'Without --venv, print every venv name as a CMake list.')
+    p = argparse.ArgumentParser(description='Read the resolved altwheel config, one requirement, or the '
+                                            'source format. Without --venv, print every venv name as a CMake list.')
     p.add_argument('config', nargs='?', default=None, help='resolved altwheel YAML')
     p.add_argument('--venv', default=None, help='print one field of this venv entry')
     p.add_argument('--requirement', default=None,
                    help='a PEP 508 requirement instead of a config; without --field or '
                         '--is_git, only validate it')
-    p.add_argument('--source_entry', default=None,
-                   help='a venvs.<name> entry of the SOURCE format, as JSON (yq -o=json -I=0); '
-                        'needs --field commit, origin, pat_environ or requirement (empty if not '
-                        'applicable). Errors on an invalid entry.')
-    p.add_argument('--warn', action='store_true', help='with --source_entry: show deprecation warnings')
-    p.add_argument('--field', choices=sorted(set(_VENV_FIELDS + _REQUIREMENT_FIELDS + _SOURCE_FIELDS)), default=None,
+    p.add_argument('--field', choices=_VENV_FIELDS + _REQUIREMENT_FIELDS, default=None,
                    help='venv entry: mode or value (default value). requirement: name, url, '
                         'specifier, marker, or for a git+ one origin, ref, sha (empty if absent)')
     p.add_argument('--is_git', action='store_true',
                    help='with --requirement: exit status 0 iff it is a git+ direct reference')
+    p.add_argument('--make_effective', action='store_true',
+                   help='source format: write --out, a copy of --source (or an empty yaml) with venvs.default '
+                        'set to --override, else its own, else --fallback')
+    p.add_argument('--source', default=None, help='with --make_effective: the source yaml, if any')
+    p.add_argument('--out', default=None, help='with --make_effective: where to write')
+    p.add_argument('--override', default=None, help='with --make_effective: the default requirement to force')
+    p.add_argument('--fallback', default=None, help='with --make_effective: the default if the yaml has none')
+    p.add_argument('--plan', default=None, metavar='YAML',
+                   help='source format: print what each entry needs (see PlanItem), needs --wheel_dir and --python')
+    p.add_argument('--resolve', default=None, metavar='YAML',
+                   help='source format: rewrite YAML in place to the resolved format, needs --wheel_dir, '
+                        '--container_wheel_dir and --python')
+    p.add_argument('--wheel_dir', default=None, help='the wheel cache, as the caller sees it')
+    p.add_argument('--container_wheel_dir', default=None, help='the wheel cache, as the build will see it')
+    p.add_argument('--python', default=None, help='X.Y: the CPython the wheels must be built for')
     args = p.parse_args()
-    given = [x for x in (args.config, args.requirement, args.source_entry) if x is not None]
-    if len(given) != 1:
-        p.error('give exactly one of a config file, --requirement or --source_entry')
-    if args.source_entry is not None:
-        if args.field not in _SOURCE_FIELDS:
-            p.error(f'--source_entry needs --field {"/".join(_SOURCE_FIELDS)}')
-    elif args.field in ('commit', 'pat_environ', 'requirement') or args.warn:
-        p.error('--warn and the fields commit, pat_environ, requirement need --source_entry')
+    modes = [x for x in (args.config, args.requirement, args.plan, args.resolve) if x is not None]
+    modes += [args.make_effective] if args.make_effective else []
+    if len(modes) != 1:
+        p.error('give exactly one of a config file, --requirement, --make_effective, --plan or --resolve')
     if args.config is not None and (args.is_git or args.field in _REQUIREMENT_FIELDS):
         p.error('--is_git and the requirement fields need --requirement')
     if args.requirement is not None and (args.venv is not None or args.field in _VENV_FIELDS):
         p.error('--venv, mode and value need a config file')
+    if args.make_effective and not args.out:
+        p.error('--make_effective needs --out')
+    if args.plan is not None and not (args.wheel_dir and args.python):
+        p.error('--plan needs --wheel_dir and --python')
+    if args.resolve is not None and not (args.wheel_dir and args.container_wheel_dir and args.python):
+        p.error('--resolve needs --wheel_dir, --container_wheel_dir and --python')
     return args
-
-
-def _main_source_entry(args):
-    try:
-        raw = json.loads(args.source_entry)
-        with warnings.catch_warnings():
-            warnings.simplefilter('default' if args.warn else 'ignore')
-            entry = parse_source_entry(raw)
-    except (ValueError, TypeError) as e:   # json.JSONDecodeError is a ValueError
-        sys.exit(str(e))
-    print(getattr(entry, args.field), end='')
 
 
 def _main_requirement(args):
@@ -372,15 +441,34 @@ def _main_requirement(args):
     print(value or '', end='')
 
 
+def _main_source(args):
+    path = args.plan or args.resolve or args.source
+    try:
+        d = read_source(path)
+        if args.make_effective:
+            with open(args.out, 'w') as f:
+                yaml.safe_dump(make_effective(d, args.override, args.fallback), f, sort_keys=False)
+        elif args.plan is not None:
+            for item in plan_source(d, args.wheel_dir, args.python):
+                print(PLAN_SEPARATOR.join([item.key, item.commit, item.origin, item.pat_environ, item.requirement,
+                                           item.wheel, item.index, '1' if item.todo else '0']))
+        else:
+            with open(args.resolve, 'w') as f:
+                yaml.safe_dump(resolve_source(d, args.wheel_dir, args.container_wheel_dir, args.python), f,
+                               sort_keys=False)
+    except (ValueError, yaml.YAMLError, OSError) as e:
+        sys.exit(f'{path or args.out}: {e}')
+
+
 def main():
     args = parse()
+    warnings.simplefilter('default')
     if args.requirement is not None:
         _main_requirement(args)
         return
-    if args.source_entry is not None:
-        _main_source_entry(args)
+    if args.make_effective or args.plan is not None or args.resolve is not None:
+        _main_source(args)
         return
-    warnings.simplefilter('default')
     try:
         venvs = parse_venvs(load(args.config))
     except ValueError as e:
