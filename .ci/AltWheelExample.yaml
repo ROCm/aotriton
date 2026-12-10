@@ -25,8 +25,7 @@
 # at docs/AltWheelExample.yaml. common-altwheel.sh's altwheel_resolve_config
 # rewrites a copy of this file into that form after building the wheels.
 #
-# Deprecated, still read with a warning: a bare 40-hex SHA, and the map
-# {hash, origin, pat_environ}.
+# A bare commit hash is not an entry: write `triton @ git+<origin>@<sha1>`.
 venvs:
   # default: the commit pinned by third_party/triton.txt (or by venvs.default, which
   # must then be a git+ entry: it names the commit every build compiles with)

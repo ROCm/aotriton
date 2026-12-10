@@ -193,9 +193,6 @@ as-is into the Triton build, so the same PAT authenticates both the git clone an
 any artifact downloads from private GitHub instances during the build. If
 `pat_environ` is omitted, no PAT is used.
 
-The older spellings, a bare 40-digit hash and `{hash, origin, pat_environ}`, still
-read with a deprecation warning.
-
 The shell scripts read the yaml and these entries with `python/altwheel.py`, run
 as a plain file (`python3 python/altwheel.py`), which needs no `aotriton` install,
 no `yq`, and neither `python3-packaging` nor `python3-yaml`: when they cannot be
@@ -281,8 +278,7 @@ source build anyway, with the requirement `flydsl-compiler.txt` holds. `--llvm_t
 (reuse a tarball) is an error without `--flydsl`, and `--flydsl` is an error on
 `--runtime`. `--triton <requirement>` likewise replaces the Triton `third_party/triton.txt`
 pins (an origin that is a fork, or `file:///abs/path`, goes in the requirement:
-`'triton @ git+file:///abs/triton@<ref>#<sha1>'`). The former `--triton_origin`,
-`--flydsl_commit` and `--flydsl_origin` still work, with a deprecation warning.
+`'triton @ git+file:///abs/triton@<ref>#<sha1>'`).
 
 ### Cost, caching and what the caches are keyed on
 

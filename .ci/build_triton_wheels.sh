@@ -5,32 +5,61 @@ if [ -z "$BASH_VERSION" ]; then
   exit 1
 fi
 
+usage() {
+  cat <<'EOF' >&2
+Usage: build_triton_wheels.sh --wheel_output_dir <dir> --version_suffix <suffix> --altwheel_yaml <yaml> [--python <X.Y>]
+Options:
+  --wheel_output_dir <dir>  Wheel cache. A wheel already in it for the entry (and the
+                            CPython ABI) is a hit; nothing else is built.
+   --version_suffix <s>     Appended to the wheels' local version, e.g. "+aotriton0.16".
+       --altwheel_yaml <f>  Source yaml (.ci/AltWheelExample.yaml) whose venvs.default is
+                            set: every venvs.* entry gets a wheel. A `triton @ git+<origin>@<ref>#<sha1>`
+                            entry is built from that commit (through a git mirror in a
+                            docker volume); any other requirement, e.g. triton==3.9.0, is
+                            fetched with `pip wheel`. Make this file with
+                            altwheel_effective_yaml (common-altwheel.sh) or
+                            `python3 python/altwheel.py --make_effective`.
+        --python <X.Y>      CPython to build for. Default 3.12; part of the cache key.
+
+Example:
+  # The Triton third_party/triton.txt pins, plus the other entries of .ci/0.15b.yaml
+  python3 python/altwheel.py --make_effective --out /tmp/triton.yaml --source .ci/0.15b.yaml \
+    --fallback "$(grep -v '^#' third_party/triton.txt)"
+  bash .ci/build_triton_wheels.sh --wheel_output_dir ../wheels --version_suffix +aotriton0.16 \
+    --altwheel_yaml /tmp/triton.yaml
+
+releasesuite-git-head.sh and .tune/host/prebuild_wheel.sh do this for you. Resolve the
+result for AOTriton with altwheel_resolve_config (common-altwheel.sh).
+EOF
+  exit "${1:-1}"
+}
+
 if [[ "$#" -eq 0 ]]; then
-  echo "Usage: build_triton_wheels.sh --wheel_output_dir <dir> --version_suffix <suffix> [--python <X.Y>] --altwheel_yaml <yaml>" >&2
-  exit 1
+  usage
 fi
 
 WHEEL_OUTPUT_DIR=""
 TRITON_WHEEL_VERSION_SUFFIX=""
 PYVER="3.12"
 ALTWHEEL_YAML=""
-while [[ "$1" == --* ]]; do
+while [[ "$1" == -* ]]; do
   case "$1" in
     --wheel_output_dir) WHEEL_OUTPUT_DIR="$2"; shift 2 ;;
     --version_suffix)   TRITON_WHEEL_VERSION_SUFFIX="$2"; shift 2 ;;
     --python)           PYVER="$2"; shift 2 ;;
     --altwheel_yaml)    ALTWHEEL_YAML="$2"; shift 2 ;;
-    *) echo "Unknown option: $1" >&2; exit 1 ;;
+    -h|--help)          usage 0 ;;
+    *) echo "Unknown option: $1" >&2; usage ;;
   esac
 done
 if [[ -z "${WHEEL_OUTPUT_DIR}" ]]; then
-  echo "Error: --wheel_output_dir is required." >&2; exit 1
+  echo "Error: --wheel_output_dir is required." >&2; usage
 fi
 if [[ -z "${TRITON_WHEEL_VERSION_SUFFIX}" ]]; then
-  echo "Error: --version_suffix is required." >&2; exit 1
+  echo "Error: --version_suffix is required." >&2; usage
 fi
 if [[ -z "${ALTWHEEL_YAML}" ]]; then
-  echo "Error: --altwheel_yaml is required (altwheel_effective_yaml in common-altwheel.sh makes one that names the default Triton)." >&2; exit 1
+  echo "Error: --altwheel_yaml is required." >&2; usage
 fi
 
 SCRIPT_DIR="$(dirname "${BASH_SOURCE[0]}")"

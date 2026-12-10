@@ -51,22 +51,40 @@ Options:
  --llvm_tarball <path>: Use this prebuilt LLVM/MLIR tarball for the FlyDSL
                         wheel instead of building one from
                         third_party/flydsl-llvm.txt.
- Deprecated: --triton_origin <url> (the pinned Triton commit from another
- origin: use --triton), --flydsl_commit <ref> and --flydsl_origin <url> (use
- --flydsl).
 By default both GPU images and runtimes are built.
 If either --image or --runtime is specified, the missing one will not be built.
 
 The YAML configuration file follows the format shown in .ci/AltWheelExample.yaml.
 The build process will
-1. Build Triton wheels from the SHA1
-2. Replace SHA1 with actual wheel path and use the replaced yaml file to build
-   AOTriton
+1. Work out the Triton to build: --triton, else the yaml's venvs.default, else
+   third_party/triton.txt; plus every other venvs.* entry of the yaml
+2. Build (or fetch) a wheel for each, then rewrite the yaml to point at them
+   and use that yaml to build AOTriton
+
+Examples:
+  # What the repo pins: Triton from third_party/triton.txt, FlyDSL from
+  # third_party/flydsl-compiler.txt (built from source if flydsl-llvm.txt is set)
+  bash .ci/releasesuite-git-head.sh --image \$HOME/release/0.16b
+
+  # Per-arch Triton from a yaml (see .ci/0.15b.yaml), for one ROCm
+  bash .ci/releasesuite-git-head.sh --image --yaml .ci/0.15b.yaml -r 7.2.4 \$HOME/release/0.15b
+
+  # Triton from a fork or a local checkout (the commit must be pinned)
+  bash .ci/releasesuite-git-head.sh --image \\
+    --triton 'triton @ git+file:///home/me/triton@my-branch#<40-digit sha1>' \$HOME/release/try
+
+  # FlyDSL from a tag of another repository, with a prebuilt LLVM
+  bash .ci/releasesuite-git-head.sh --image \\
+    --flydsl 'flydsl @ git+https://github.com/me/FlyDSL@v0.4.2' \\
+    --llvm_tarball \$HOME/llvm-tarballs/llvm-<sha12>-almalinux-x64.tar.gz \$HOME/release/try
+
+  # C++ runtimes only, one arch, debug container left running
+  bash .ci/releasesuite-git-head.sh --runtime --arch gfx942 -r 7.14.1 --debug \$HOME/release/rt
 EOF
   exit $1
 }
 
-TEMP=$(getopt -o hr: --longoptions image,runtime,asan,debug,arch:,yaml:,origin:,triton:,flydsl:,triton_origin:,flydsl_commit:,flydsl_origin:,llvm_tarball: -- "$@")
+TEMP=$(getopt -o hr: --longoptions image,runtime,asan,debug,arch:,yaml:,origin:,triton:,flydsl:,llvm_tarball: -- "$@")
 
 if [ $? -ne 0 ]; then
   echo "Error: Invalid option." >&2
@@ -88,9 +106,6 @@ SUITE_YAML=""
 SUITE_ORIGIN=""
 SUITE_TRITON=""
 SUITE_FLYDSL=""
-SUITE_TRITON_ORIGIN=""
-SUITE_FLYDSL_COMMIT=""
-SUITE_FLYDSL_ORIGIN=""
 SUITE_LLVM_TARBALL=""
 SUITE_DEBUG=0
 SUITE_ASAN=0
@@ -142,18 +157,6 @@ while true; do
       shift
       SUITE_FLYDSL="$1"
       ;;
-    --triton_origin)
-      shift
-      SUITE_TRITON_ORIGIN="$1"
-      ;;
-    --flydsl_commit)
-      shift
-      SUITE_FLYDSL_COMMIT="$1"
-      ;;
-    --flydsl_origin)
-      shift
-      SUITE_FLYDSL_ORIGIN="$1"
-      ;;
     --llvm_tarball)
       shift
       SUITE_LLVM_TARBALL="$1"
@@ -190,8 +193,8 @@ if [ ${SUITE_DEBUG} -gt 0 ] && [ ${#CMDLIST[@]} -ne 1 ]; then
 fi
 
 # --yaml is a path, read by several steps below. A name that is not a file
-# makes the first of them, the Triton hash resolution, fail; caught here, the
-# error names the actual mistake instead of an empty hash list.
+# makes the first of them fail; caught here, the
+# error names the actual mistake instead of a failure further down.
 if [[ -n "${SUITE_YAML}" && ! -f "${SUITE_YAML}" ]]; then
   echo "Error: --yaml ${SUITE_YAML}: no such file." >&2
   _suite_yaml_hint="$(dirname "${BASH_SOURCE[0]}")/${SUITE_YAML}.yaml"
@@ -199,37 +202,6 @@ if [[ -n "${SUITE_YAML}" && ! -f "${SUITE_YAML}" ]]; then
     echo "       Did you mean --yaml ${_suite_yaml_hint}?" >&2
   fi
   exit 1
-fi
-
-SCRIPT_DIR="$(dirname "${BASH_SOURCE[0]}")"
-. "${SCRIPT_DIR}/common-pin.sh"
-
-# The deprecated spellings become the requirements they stand for.
-if [[ -n "${SUITE_FLYDSL_COMMIT}" || -n "${SUITE_FLYDSL_ORIGIN}" ]]; then
-  if [[ -n "${SUITE_FLYDSL}" ]]; then
-    echo "Error: --flydsl replaces --flydsl_commit/--flydsl_origin; do not give both." >&2
-    help 1
-  fi
-  if [[ -z "${SUITE_FLYDSL_COMMIT}" ]]; then
-    echo "Error: --flydsl_origin has no effect without --flydsl_commit." >&2
-    help 1
-  fi
-  echo "Warning: --flydsl_commit/--flydsl_origin are deprecated; use --flydsl 'flydsl @ git+<origin>@<ref>'." >&2
-  SUITE_FLYDSL="flydsl @ git+${SUITE_FLYDSL_ORIGIN:-https://github.com/ROCm/FlyDSL}@${SUITE_FLYDSL_COMMIT}"
-fi
-if [[ -n "${SUITE_TRITON_ORIGIN}" ]]; then
-  if [[ -n "${SUITE_TRITON}" ]]; then
-    echo "Error: --triton replaces --triton_origin; do not give both." >&2
-    help 1
-  fi
-  # The old meaning: the commit third_party/triton.txt pins, fetched from another origin.
-  _triton_pin="${SCRIPT_DIR}/../third_party/triton.txt"
-  if ! pin_is_git "${_triton_pin}"; then
-    echo "Error: --triton_origin needs a commit to fetch, but third_party/triton.txt pins a published Triton. Use --triton." >&2
-    exit 1
-  fi
-  SUITE_TRITON="triton @ git+${SUITE_TRITON_ORIGIN}@$(pin_requirement_field "${_triton_pin}" sha)" || exit 1
-  echo "Warning: --triton_origin is deprecated; use --triton '${SUITE_TRITON}'." >&2
 fi
 
 # --flydsl is the switch; --llvm_tarball only modifies how it is honoured.

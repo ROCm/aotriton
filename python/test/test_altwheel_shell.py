@@ -88,7 +88,6 @@ ENTRIES = {
     'bysha': f'triton @ git+https://example.org/t@{SHA2}',
     'fork': {'pep508': f'triton @ git+https://example.org/p@main#{SHA}', 'pat_environ': 'MY_PAT'},
     'index': 'triton==3.9.0',
-    'oldhash': SHA2,
 }
 F = '\x1f'
 
@@ -123,10 +122,11 @@ def test_effective_rejects_a_bad_entry(host, tmp_path):
     assert r.returncode != 0 and 'does not pin a commit' in r.stderr and "'b'" in r.stderr
 
 
-def test_effective_warns_about_the_old_forms(host, tmp_path):
-    src = _write(tmp_path, {'default': ENTRIES['oldhash']})
-    r = host(f'altwheel_effective_yaml {ROOT} {src} {tmp_path}/eff.yaml')
-    assert r.returncode == 0 and 'deprecated' in r.stderr
+def test_effective_rejects_the_old_forms(host, tmp_path):
+    for entry in (SHA2, {'hash': SHA2, 'origin': GH}):
+        src = _write(tmp_path, {'default': entry})
+        r = host(f'altwheel_effective_yaml {ROOT} {src} {tmp_path}/eff.yaml')
+        assert r.returncode != 0 and ('bare commit hash' in r.stderr or 'expected the keys' in r.stderr)
 
 
 # --- plan ---
@@ -358,10 +358,9 @@ def _script(args, env):
 
 @pytest.mark.parametrize('args, message', [
     (['--llvm_tarball', '/x'], '--llvm_tarball has no effect without --flydsl'),
-    (['--flydsl_origin', 'https://o'], '--flydsl_origin has no effect without --flydsl_commit'),
-    (['--flydsl', 'flydsl @ git+https://o/r@v1', '--flydsl_commit', 'v1'], 'replaces --flydsl_commit'),
-    (['--triton', PIN, '--triton_origin', 'https://o'], 'replaces --triton_origin'),
     (['--runtime', '--flydsl', 'flydsl @ git+https://o/r@v1'], 'no effect on a runtime-only build'),
+    (['--triton_origin', 'https://o'], 'Invalid option'),            # gone: a requirement names the origin
+    (['--flydsl_commit', 'v1'], 'Invalid option'),
 ])
 def test_releasesuite_option_errors(host, tmp_path, args, message):
     r = _script([str(CI / 'releasesuite-git-head.sh'), *args, str(tmp_path / 'out')], host.env)
@@ -371,16 +370,22 @@ def test_releasesuite_option_errors(host, tmp_path, args, message):
 def test_releasesuite_help_documents_the_requirements(host):
     r = _script([str(CI / 'releasesuite-git-head.sh'), '-h'], host.env)
     assert '--triton <requirement>' in r.stderr and '--flydsl <requirement>' in r.stderr
-    assert 'Deprecated: --triton_origin' in r.stderr
+    assert 'Examples:' in r.stderr and "--triton 'triton @ git+" in r.stderr
+    assert 'triton_origin' not in r.stderr and 'flydsl_commit' not in r.stderr
 
 
 @pytest.mark.parametrize('script, args, message', [
     ('build_flydsl_wheel.sh', ['--wheel_output_dir', '/tmp/w'], '--flydsl is required'),
-    ('build_flydsl_wheel.sh', ['--wheel_output_dir', '/tmp/w', '--flydsl', 'flydsl @ git+https://o/r@v1',
-                               '--flydsl_commit', 'v1', '--llvm_tarball', '/x'], 'do not give both'),
-    ('build_llvm_tarball.sh', ['--tarball_output_dir', '/tmp/t', '--llvm', 'llvm @ git+https://o/r@v1',
-                               '--llvm_commit', 'v1'], 'do not give both'),
+    ('build_flydsl_wheel.sh', ['--wheel_output_dir', '/tmp/w', '--flydsl_commit', 'v1'], 'Unknown option'),
+    ('build_llvm_tarball.sh', ['--tarball_output_dir', '/tmp/t', '--llvm_commit', 'v1'], 'Unknown option'),
+    ('build_llvm_tarball.sh', ['--tarball_output_dir', '/tmp/t', '--llvm', 'git+https://o/r@v1'], 'cannot use the pin'),
 ])
 def test_flydsl_llvm_script_option_errors(host, script, args, message):
     r = _script([str(CI / script), *args], host.env)
     assert r.returncode != 0 and message in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize('script', ['build_flydsl_wheel.sh', 'build_llvm_tarball.sh', 'build_triton_wheels.sh'])
+def test_script_help_has_examples(host, script):
+    r = _script([str(CI / script), '-h'], host.env)
+    assert r.returncode == 0 and 'Examples:' in r.stderr or 'Example:' in r.stderr, r.stderr

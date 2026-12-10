@@ -21,7 +21,6 @@ import hashlib
 import importlib
 import re
 import sys
-import warnings
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 
@@ -42,7 +41,6 @@ except ImportError:
     yaml = _compat('compat_yaml')
 
 PYTHON_PREFIX = 'python:'
-PEP508_PREFIX = 'pep508:'
 
 # Names become directories (altvenvs/<name>) and a CMake list.
 _NAME_RE = re.compile(r'[A-Za-z0-9_.+-]+')
@@ -133,17 +131,9 @@ def parse_git_requirement(text: str) -> GitRequirement:
     return GitRequirement(req.name, origin, ref, sha)
 
 
-def _deprecated(message):
-    warnings.warn(message, DeprecationWarning, stacklevel=3)
-
-
 def parse_entry(name, raw) -> VenvEntry:
-    """One venvs.<name> entry of the resolved config.
-
-    `python:<interpreter>`, or a PEP 508 requirement. Pre-PEP 508 spellings
-    still read, with a DeprecationWarning: a bare `<path>.whl` and the
-    `pep508:<requirement>` prefix.
-    """
+    """One venvs.<name> entry of the resolved config: `python:<interpreter>`, or a
+    PEP 508 requirement (a built wheel is `triton @ file:///abs/x.whl`)."""
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
         raise ValueError(f'altwheel venv name {name!r} must match {_NAME_RE.pattern}')
     if not isinstance(raw, str):
@@ -155,27 +145,17 @@ def parse_entry(name, raw) -> VenvEntry:
             raise ValueError(f'altwheel venv {name!r}: {PYTHON_PREFIX} needs an absolute '
                              f'interpreter path, got {python!r}')
         return VenvEntry(name, 'python', python)
-    legacy_prefix = raw.startswith(PEP508_PREFIX)
-    text = raw[len(PEP508_PREFIX):].strip() if legacy_prefix else raw.strip()
+    text = raw.strip()
     try:
         req = parse_requirement(text)
     except ValueError as e:
-        if not legacy_prefix and text.endswith('.whl'):
-            _deprecated(f'altwheel venv {name!r}: a bare wheel path is deprecated, write '
-                        f'"triton @ file://<absolute path>"')
-            return VenvEntry(name, 'requirement', text)
-        if legacy_prefix:
-            raise ValueError(f'altwheel venv {name!r}: {e}') from e
         raise ValueError(f'altwheel venv {name!r}: expected a PEP 508 requirement '
                          f'(e.g. "triton @ file:///abs/x.whl" or "triton==3.9.0") or '
                          f'"{PYTHON_PREFIX}<interpreter>", got {raw!r}: {e}') from e
-    if legacy_prefix:
-        _deprecated(f'altwheel venv {name!r}: the "{PEP508_PREFIX}" prefix is deprecated, '
-                    f'write the requirement bare')
-    elif req.url is None and text.endswith('.whl'):
-        # A wheel file name is also a valid requirement name: a path, not a pin.
-        _deprecated(f'altwheel venv {name!r}: a bare wheel path is deprecated, write '
-                    f'"triton @ file://<absolute path>"')
+    if req.url is None and text.endswith('.whl'):
+        # A wheel file name is also a valid requirement name, but it is a path, not a pin.
+        raise ValueError(f'altwheel venv {name!r}: {text!r} is a wheel file, not a requirement; '
+                         f'write "triton @ file:///<absolute path>"')
     if req.url is not None and req.url.startswith('file:') and not req.url.startswith(('file:///', 'file://localhost/')):
         raise ValueError(f'altwheel venv {name!r}: a file: URL needs an absolute path '
                          f'(file:///...), got {req.url!r}')
@@ -189,7 +169,7 @@ def parse_venvs(d: dict) -> dict[str, VenvEntry]:
 
 # --- the source format (.ci/AltWheelExample.yaml), read before any wheel exists ---
 
-_SOURCE_KEYS = ('pep508', 'pat_environ', 'hash', 'origin')
+_SOURCE_KEYS = ('pep508', 'pat_environ')
 
 
 @dataclass(frozen=True)
@@ -212,9 +192,7 @@ def parse_source_entry(raw, name=None) -> SourceEntry:
     - a PEP 508 string: `triton @ git+<origin>@<ref>#<sha1>` (built from that
       commit) or any other requirement (`triton==3.9.0`, fetched by pip);
     - a map `{pep508: <requirement>, pat_environ: <ENV VAR>}`; pat_environ names
-      the variable holding a GitHub PAT for a git+ origin;
-    - deprecated, still read: a bare 40-digit commit hash, and the map
-      `{hash, origin, pat_environ}`.
+      the variable holding a GitHub PAT for a git+ origin.
 
     A git+ entry must pin the commit (`@<sha1>` or `#<sha1>`): the wheel cache
     is keyed on it, so it has to be known before the mirror is touched.
@@ -224,42 +202,33 @@ def parse_source_entry(raw, name=None) -> SourceEntry:
     where = f'altwheel venv {name!r}' if name else 'altwheel source entry'
     if isinstance(raw, str):
         raw = {'pep508': raw}
-        if _SHA_RE.fullmatch(raw['pep508'].strip()):
-            raw = {'hash': raw['pep508'].strip()}
     if not isinstance(raw, dict):
         raise ValueError(f'{where}: expected a requirement string or a map, got {raw!r}')
     unknown = sorted(set(raw) - set(_SOURCE_KEYS))
-    if unknown:
-        raise ValueError(f'{where}: unknown key(s) {unknown}; expected {list(_SOURCE_KEYS)}')
+    if unknown or 'pep508' not in raw:
+        raise ValueError(f'{where}: expected the keys {list(_SOURCE_KEYS)}, got {sorted(raw)}')
     pat_environ = raw.get('pat_environ') or ''
-    if 'pep508' in raw:
-        if 'hash' in raw or 'origin' in raw:
-            raise ValueError(f'{where}: "pep508" cannot be combined with "hash"/"origin"; '
-                             f'the requirement carries both')
-        text = raw['pep508']
-        try:
-            req = parse_requirement(text)
-            is_git = req.url is not None and req.url.startswith('git+')
-            git = parse_git_requirement(text) if is_git else None
-        except ValueError as e:
-            raise ValueError(f'{where}: {e}') from e
-        if git is None:
-            if pat_environ:
-                raise ValueError(f'{where}: pat_environ only applies to a git+ requirement, '
-                                 f'not {text!r}')
-            return SourceEntry(requirement=text.strip())
-        if git.sha is None:
-            raise ValueError(f'{where}: {text!r} does not pin a commit. Write '
-                             f'"{git.name} @ git+{git.origin}@{git.ref}#<40-digit sha1>"; the wheel '
-                             f'cache is keyed on the commit')
-        return SourceEntry(commit=git.sha, origin=git.origin, pat_environ=pat_environ)
-    commit = raw.get('hash') or ''
-    if not isinstance(commit, str) or not commit or re.search(r'\s', commit):
-        raise ValueError(f'{where}: expected "pep508", or the deprecated "hash"')
-    origin = raw.get('origin') or ''
-    _deprecated(f'{where}: "hash"/"origin" is deprecated, write '
-                f'"triton @ git+{origin or "<origin>"}@{commit}"')
-    return SourceEntry(commit=commit, origin=origin, pat_environ=pat_environ)
+    text = raw['pep508']
+    if isinstance(text, str) and _SHA_RE.fullmatch(text.strip()):
+        # Also a valid requirement NAME, which would silently become `pip wheel <sha>`.
+        raise ValueError(f'{where}: a bare commit hash is not a requirement; write '
+                         f'"triton @ git+<origin>@{text.strip()}"')
+    try:
+        req = parse_requirement(text)
+        is_git = req.url is not None and req.url.startswith('git+')
+        git = parse_git_requirement(text) if is_git else None
+    except ValueError as e:
+        raise ValueError(f'{where}: {e}') from e
+    if git is None:
+        if pat_environ:
+            raise ValueError(f'{where}: pat_environ only applies to a git+ requirement, '
+                             f'not {text!r}')
+        return SourceEntry(requirement=text.strip())
+    if git.sha is None:
+        raise ValueError(f'{where}: {text!r} does not pin a commit. Write '
+                         f'"{git.name} @ git+{git.origin}@{git.ref}#<40-digit sha1>"; the wheel '
+                         f'cache is keyed on the commit')
+    return SourceEntry(commit=git.sha, origin=git.origin, pat_environ=pat_environ)
 
 
 def load(path) -> dict:
@@ -462,7 +431,6 @@ def _main_source(args):
 
 def main():
     args = parse()
-    warnings.simplefilter('default')
     if args.requirement is not None:
         _main_requirement(args)
         return

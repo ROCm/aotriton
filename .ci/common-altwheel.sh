@@ -37,7 +37,7 @@ altwheel_abi_glob() {
 #   3. the requirement third_party/triton.txt pins.
 #
 # <aotriton_root> is the source tree (for third_party/triton.txt). Validates every
-# entry and prints deprecation warnings; fails with the reason on stderr.
+# entry; fails with the reason on stderr.
 altwheel_effective_yaml() {
   local aotriton_root="$1" src_yaml="$2" out_yaml="$3" override="${4:-}" fallback
   fallback="$(pin_line "${aotriton_root}/third_party/triton.txt")" || return 1

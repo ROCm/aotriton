@@ -37,21 +37,11 @@ def test_entry_forms(raw, mode, value):
     assert (entry.mode, entry.value) == (mode, value)
 
 
-@pytest.mark.parametrize('raw, value', [
-    (WHL, WHL),
-    ('rel/triton-3.4.0-cp313-cp313-linux_x86_64.whl', 'rel/triton-3.4.0-cp313-cp313-linux_x86_64.whl'),
-    ('triton-3.4.0-cp313-cp313-linux_x86_64.whl', 'triton-3.4.0-cp313-cp313-linux_x86_64.whl'),
-    ('pep508:triton>=3.9', 'triton>=3.9'),
-    (f'pep508:{MARKER}', MARKER),
-])
-def test_entry_deprecated_forms(raw, value):
-    with pytest.warns(DeprecationWarning, match='deprecated'):
-        entry = altwheel.parse_entry('v', raw)
-    assert (entry.mode, entry.value) == ('requirement', value)
-
-
 @pytest.mark.parametrize('name, raw, message', [
     ('v', '/w/triton.tar.gz', 'PEP 508'),
+    ('v', WHL, 'PEP 508'),                                          # a bare wheel path
+    ('v', 'triton-3.4.0-cp313-cp313-linux_x86_64.whl', 'wheel file'),
+    ('v', 'pep508:triton>=3.9', 'PEP 508'),                         # the old prefix
     ('v', 'python:bin/python', 'absolute'),
     ('v', 'pep508:/w/x.whl', 'PEP 508'),
     ('v', 'pep508:', 'PEP 508'),
@@ -287,9 +277,6 @@ def _source(raw):
     ({'pep508': 'triton==3.9.0'}, ('', '', '', 'triton==3.9.0')),
     ('triton @ file:///w/triton-3.9.0-cp313-cp313-linux_x86_64.whl',
      ('', '', '', 'triton @ file:///w/triton-3.9.0-cp313-cp313-linux_x86_64.whl')),
-    # deprecated spellings
-    (SHA, (SHA, '', '', '')),
-    ({'hash': SHA, 'origin': GH, 'pat_environ': 'T'}, (SHA, GH, 'T', '')),
 ])
 def test_source_entry(raw, expected):
     assert _source(raw) == expected
@@ -298,21 +285,13 @@ def test_source_entry(raw, expected):
 @pytest.mark.parametrize('raw, message', [
     (f'triton @ git+{GH}@main', 'does not pin a commit'),
     ({'pep508': 'triton==3.9.0', 'pat_environ': 'T'}, 'only applies to a git+'),
-    ({'pep508': 'triton==3.9.0', 'hash': SHA}, 'cannot be combined'),
-    ({'pep508': 'triton==3.9.0', 'typo': 1}, 'unknown key'),
-    ({'origin': GH}, 'expected "pep508"'),
+    ({'pep508': 'triton==3.9.0', 'typo': 1}, 'expected the keys'),
+    ({'origin': GH}, 'expected the keys'),
+    ({'hash': SHA, 'origin': GH}, 'expected the keys'),            # the old map
+    (SHA, 'bare commit hash'),                                      # the old string
     ({'pep508': '/w/x.whl'}, 'PEP 508'),
     (['a'], 'expected a requirement string or a map'),
 ])
 def test_source_entry_errors(raw, message):
     with pytest.raises(ValueError, match=re.escape(message)):
         altwheel.parse_source_entry(raw)
-
-
-def test_source_entry_deprecations():
-    for raw in (SHA, {'hash': SHA, 'origin': GH}):
-        with pytest.warns(DeprecationWarning, match='deprecated'):
-            altwheel.parse_source_entry(raw)
-    with warnings.catch_warnings():
-        warnings.simplefilter('error')
-        altwheel.parse_source_entry(f'triton @ git+{GH}@main#{SHA}')

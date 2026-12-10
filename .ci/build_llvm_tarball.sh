@@ -31,25 +31,32 @@ Options:
                               requirement in the same format,
                               llvm @ git+<origin>@<branch, tag or SHA>[#<sha1>]
                               A ref is resolved to a SHA before caching.
-       --llvm_origin <url>    Deprecated: override only the origin of the pin.
-       --llvm_commit <ref>    Deprecated: override only the ref of the pin.
       --pat_environ <VAR>     Name (not value) of an environment variable
                               holding a GitHub PAT, for a private origin.
            --python <X.Y>     CPython for the build container. Default 3.12.
               --jobs <N>      Parallel build jobs. Default: nproc/2 inside the
                               container.
+
+Examples:
+  # The LLVM third_party/flydsl-llvm.txt pins (an error while that file is empty)
+  bash .ci/build_llvm_tarball.sh --tarball_output_dir ../llvm-tarballs
+
+  # A specific LLVM, for another CPython
+  bash .ci/build_llvm_tarball.sh --tarball_output_dir ../llvm-tarballs --python 3.13 \
+    --llvm 'llvm @ git+https://github.com/ROCm/llvm-project@aotriton/0.16b/dev'
+
+The tarball's path is the only thing printed on stdout; build_flydsl_wheel.sh takes
+it as --llvm_tarball.
 EOF
   exit "${1:-1}"
 }
 
 TARBALL_OUTPUT_DIR=""
 LLVM_REQ=""
-LLVM_ORIGIN=""
-LLVM_COMMIT=""
 PAT_ENVIRON=""
 PYVER="3.12"
 JOBS=""
-while [[ "$1" == --* ]]; do
+while [[ "$1" == -* ]]; do
   # `shift 2` with one argument left FAILS WITHOUT SHIFTING, so $1 never changes
   # and a trailing valued flag spins this loop forever at 100% CPU with no
   # output. .ci/run-test.sh guards its own -k the same way and for the same
@@ -61,8 +68,6 @@ while [[ "$1" == --* ]]; do
   case "$1" in
     --tarball_output_dir) TARBALL_OUTPUT_DIR="$2"; shift 2 ;;
     --llvm)               LLVM_REQ="$2"; shift 2 ;;
-    --llvm_origin)        LLVM_ORIGIN="$2"; shift 2 ;;
-    --llvm_commit)        LLVM_COMMIT="$2"; shift 2 ;;
     --pat_environ)        PAT_ENVIRON="$2"; shift 2 ;;
     --python)             PYVER="$2"; shift 2 ;;
     --jobs)               JOBS="$2"; shift 2 ;;
@@ -92,38 +97,26 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LLVM_PIN_FILE="${SCRIPT_DIR}/../third_party/flydsl-llvm.txt"
 
 
-if [[ -n "${LLVM_REQ}" ]]; then
-  if [[ -n "${LLVM_ORIGIN}" || -n "${LLVM_COMMIT}" ]]; then
-    echo "Error: --llvm replaces --llvm_origin/--llvm_commit; do not give both." >&2
-    exit 1
-  fi
-  PIN_TEXT="$(parse_git_pin "${LLVM_REQ}" "--llvm")" || exit 1
-  LLVM_ORIGIN="$(printf '%s' "${PIN_TEXT}" | head -n 1)"
-  LLVM_ORIGIN="${LLVM_ORIGIN#git+}"
-  LLVM_COMMIT="$(printf '%s' "${PIN_TEXT}" | tail -n 1)"
-elif [[ -z "${LLVM_ORIGIN}" || -z "${LLVM_COMMIT}" ]]; then
-  if [[ ! -f "${LLVM_PIN_FILE}" ]]; then
-    echo "Error: ${LLVM_PIN_FILE} does not exist and --llvm_origin/--llvm_commit were not both given." >&2
-    exit 1
-  fi
-  # Command substitution, not process substitution: a parse failure has to
-  # propagate here, and `readarray < <(...)` reports the status of readarray.
-  PIN_TEXT="$(parse_llvm_pin "${LLVM_PIN_FILE}")" || exit 1
-  PIN=()
-  [[ -n "${PIN_TEXT}" ]] && readarray -t PIN <<< "${PIN_TEXT}"
-  if [[ "${#PIN[@]}" -eq 0 ]]; then
-    # Not a failure of this script so much as a question about why it was
-    # called: an empty pin is the steady state, and it means the released
-    # FlyDSL wheel is fine and nobody needs an hour of LLVM.
+if [[ -z "${LLVM_REQ}" ]]; then
+  # Command substitution, not process substitution: a failure has to propagate
+  # here. An empty pin is the steady state, and it means the released FlyDSL wheel
+  # is fine and nobody needs an hour of LLVM -- a question about why this was
+  # called, more than a failure of this script.
+  LLVM_REQ="$(pin_line "${LLVM_PIN_FILE}")" || exit 1
+  if [[ -z "${LLVM_REQ}" ]]; then
     echo "Error: ${LLVM_PIN_FILE} is empty -- upstream LLVM is believed good," >&2
     echo "so there is nothing to build here. Install the wheel pinned by" >&2
-    echo "third_party/flydsl-compiler.txt instead, or pass --llvm_origin and" >&2
-    echo "--llvm_commit explicitly to build a specific LLVM anyway." >&2
+    echo "third_party/flydsl-compiler.txt instead, or pass --llvm explicitly to" >&2
+    echo "build a specific LLVM anyway." >&2
     exit 1
   fi
-  LLVM_ORIGIN="${LLVM_ORIGIN:-${PIN[0]#git+}}"
-  LLVM_COMMIT="${LLVM_COMMIT:-${PIN[1]}}"
 fi
+# The origin, and the commit to build: the #sha1 if the requirement has one, else its
+# ref (a branch or tag, resolved to a SHA below).
+PIN_TEXT="$(parse_git_pin "${LLVM_REQ}" "${LLVM_PIN_FILE}")" || exit 1
+LLVM_ORIGIN="$(printf '%s' "${PIN_TEXT}" | head -n 1)"
+LLVM_ORIGIN="${LLVM_ORIGIN#git+}"
+LLVM_COMMIT="$(printf '%s' "${PIN_TEXT}" | tail -n 1)"
 
 mkdir -p "${TARBALL_OUTPUT_DIR}"
 TARBALL_OUTPUT_DIR="$(realpath "${TARBALL_OUTPUT_DIR}")"

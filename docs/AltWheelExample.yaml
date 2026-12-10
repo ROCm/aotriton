@@ -15,8 +15,7 @@
 #                           `import triton`. For a venv managed outside the
 #                           build.
 #
-# Deprecated, still read with a warning: a bare `<path>.whl` and the
-# `pep508:<requirement>` prefix.
+# A bare `<path>.whl` is not an entry: write `triton @ file:///<absolute path>`.
 #
 # CMake requires venvs.default. Unless it is "python:", its Triton is also
 # installed into the main build venv. It compiles every Triton kernel no rule
