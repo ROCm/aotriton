@@ -124,6 +124,25 @@ this map: it comes from the WMMA atom (next section).
 stays in SGPRs), and KV rows are clamped in bounds (`utils.make_addr_pair`)
 rather than predicated. `unsafe_no_kv_clamp` drops the clamp.
 
+**Padded head dims** (`padded_head`: the call's head dim below the rung). The
+head-dim column axis is `utils.HeadCols`. Loads of Q, K, V, dO zero the
+columns past the head dim; an access starting past it is clamped to
+`ceil8(hdim) - 8` (in bounds under the 8xD contract) and what it reads is
+zeroed or lands in output columns no store writes; a store skips a chunk past
+it. A padded build should cost its masks and nothing more. Four forms each
+made LLVM keep values live across the KV loop (hd 192 forward: 99 spilled
+VGPRs against 12 unpadded; dQ 160: 93 against 1), and are avoided:
+
+- a redirect `col < hdim ? col : 0` folded into the 64-bit offsets it feeds,
+  the compare sunk into the loop per load: the clamp is a 32-bit `min`;
+- a store guard `col < hdim`, merged with element 0 of Q's mask on the same
+  column, so one column per output tile lived across the loop: the guard is
+  the lane's first column against a scalar bound per tile;
+- mask elements `col + j < hdim`, a lane value each: `col < hdim - j`;
+- a prefetch zeroed at the load, its zeroed copy carried beside the loads in
+  flight: `gemm_prefetch` loads raw and `gemm_stage(..., prefetched=True)`
+  zeroes as it stores, per dword (keep, keep the low half, zero).
+
 **The tile runner** (`flex_gemm.run_tiles`). Without a band: full tiles, then
 the masked tail. With a band: full tiles first, then one masked loop over the
 left run and the right run through a piecewise index: two emitted bodies, not

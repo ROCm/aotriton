@@ -547,15 +547,17 @@ class HeadCols(MaskedAxis):
         return Vec.from_elements([_idx < _extent - fx.Int32(j) for j in range_constexpr(width)], fx.Boolean)
 
     def discard(self, vec, idx, width):
-        """`MaskedAxis.discard` per dword: a pair of 16-bit elements is kept
-        whole, kept low half only (`& 0xFFFF`) or zeroed, by two selects on
-        the lane masks of its two elements. The same bits as the per-element
-        select, which the backend spells as a shift per high half and a
-        16-bit select per element into a new register (the loaded and the
-        zeroed vector both live while a tile's loads land); the bit-mask form
-        (`bitmask`) keeps 4 mask VGPRs per column live across the loop. Measured
-        over the census, this form spills least (hd 384/512 dQ: 18 -> 10,
-        31 -> 21 spilled VGPRs against the per-element select)."""
+        """`MaskedAxis.discard` per dword: a pair of 16-bit elements is zeroed
+        if its low element is out (`lo_ok`), then its high half cleared if
+        that one is (`& 0xFFFF`): two selects on the elements' lane masks,
+        each consuming the last, so the backend reuses the loaded register.
+        The same bits as the per-element select, which the backend spells as
+        a shift per high half and a 16-bit select per element into new
+        registers (the loaded and the zeroed vectors both live while a
+        tile's loads land); the bit-mask form (`bitmask`) keeps 4 mask VGPRs
+        per column live across the loop. The other order (the low half first,
+        then the pair) spilled 87, 16 and 29 VGPRs at hd 160, 384 and 512 dQ
+        causal; this one 0, 21 and 21."""
         if not self.active:
             return vec
         if self.elem_dtype is None or self.elem_dtype.width != 16 or width % 2:
@@ -568,8 +570,8 @@ class HeadCols(MaskedAxis):
             w = fx.Int32(words[d])
             lo_ok = _idx < _extent - fx.Int32(2 * d)
             hi_ok = _idx < _extent - fx.Int32(2 * d + 1)
-            lo = lo_ok.select(w & fx.Int32(0xFFFF), fx.Int32(0))
-            out.append(fx.Int32(hi_ok.select(w, lo)))
+            kept = fx.Int32(lo_ok.select(w, fx.Int32(0)))
+            out.append(fx.Int32(hi_ok.select(kept, kept & fx.Int32(0xFFFF))))
         return Vec.from_elements(out, fx.Int32).bitcast(self.elem_dtype).ir_value()
 
     def chunk_valid(self, col, base=None):
