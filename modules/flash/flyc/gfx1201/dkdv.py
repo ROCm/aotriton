@@ -355,8 +355,8 @@ def build_dkdv_narrow_module_primary(meta, knobs):
         ctx.sm_log2e = fastmath.mul(sm_scale, fx.Float32(softmax_bwd.LOG2E))
 
         # Padded head: a column is valid iff < hdim. Unpadded builds emit no masking.
-        qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
-        vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
+        qk_cols = utils.HeadCols(hdim_qk, active=tr.padded, elem_dtype=elem)
+        vo_cols = utils.HeadCols(hdim_vo, active=tr.padded, elem_dtype=elem)
 
         # K, V, dK, dV: this KV head's.
         _addr_kw_k = dict(seqlen_k=seqlen_k_v, seq_last=k_seq_last, hoist=tr.addr_hoist, clamp=True)

@@ -62,8 +62,8 @@ from . import softmax
 from . import tensor_io
 from . import utils
 from .flex_gemm import (
-    gemm_load,
     gemm_load_plan,
+    gemm_prefetch,
     gemm_read_plan,
     gemm_stage,
     gemm_stream,
@@ -451,8 +451,8 @@ def build_fwd_main_module_primary(meta, knobs):
 
         # Padded head: a column is valid iff < hdim (QK columns: hdim_qk; V/O:
         # hdim_vo). Unpadded builds emit no masking.
-        qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
-        vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
+        qk_cols = utils.HeadCols(hdim_qk, active=tr.padded, elem_dtype=elem)
+        vo_cols = utils.HeadCols(hdim_vo, active=tr.padded, elem_dtype=elem)
 
         # How K and V^T are read: their address split and load instruction,
         # `start -> (row, col) -> vector`.
@@ -537,8 +537,8 @@ def build_fwd_main_module_primary(meta, knobs):
         _zeros = [Vec.filled(flex_gemm.VEC, 0.0, elem).ir_value() for _ in range(_nk + flex_gemm.n_load(pv))]
 
         def load_first():
-            return (gemm_load(qk, k_load_plan, qk_cols, fetch_k(_first_col))
-                    + gemm_load(pv, v_load_plan, vo_cols, fetch_vt(_first_col), tr.d_offset))
+            return (gemm_prefetch(qk, k_load_plan, qk_cols, fetch_k(_first_col))
+                    + gemm_prefetch(pv, v_load_plan, vo_cols, fetch_vt(_first_col), tr.d_offset))
 
         _first = ctx.first_tile(load_first, _live, _zeros)
         ctx.k_regs = _first[:_nk]
@@ -559,9 +559,9 @@ def build_fwd_main_module_primary(meta, knobs):
             if const_expr(kv_next is None):
                 kv_next = kv_start + fx.Index(block_n)
             # K(j) -> LDS, then K(j+1)'s loads, in flight over QK and softmax.
-            gemm_stage(qk, k_load_plan, qk_cols, lds_kv, ctx.k_regs)
+            gemm_stage(qk, k_load_plan, qk_cols, lds_kv, ctx.k_regs, prefetched=True)
             gpu.barrier()
-            ctx.k_regs = gemm_load(qk, k_load_plan, qk_cols, fetch_k(kv_next))
+            ctx.k_regs = gemm_prefetch(qk, k_load_plan, qk_cols, fetch_k(kv_next))
             # QK(j): one K read feeds every row sub-tile's WMMA.
             s_accs = gemm_stream(qk, k_read_plan, qk_cols, lds_kv, q_packs)
             s_accs = softmax.reduce(ctx, s_accs)
@@ -590,9 +590,9 @@ def build_fwd_main_module_primary(meta, knobs):
             p_packs = [softmax.packs(ctx, p) for p in p_vals]
             # V(j) -> LDS, then V(j+1)'s loads, in flight over PV (not only over
             # the back edge).
-            gemm_stage(pv, v_load_plan, vo_cols, lds_kv, ctx.v_regs)
+            gemm_stage(pv, v_load_plan, vo_cols, lds_kv, ctx.v_regs, prefetched=True)
             gpu.barrier()
-            ctx.v_regs = gemm_load(pv, v_load_plan, vo_cols, fetch_vt(kv_next), tr.d_offset)
+            ctx.v_regs = gemm_prefetch(pv, v_load_plan, vo_cols, fetch_vt(kv_next), tr.d_offset)
             # PV(j): one V^T read feeds every row sub-tile's WMMA.
             ctx.o = gemm_stream(pv, vt_read_plan, vo_cols, lds_kv, p_packs, ctx.o)
 

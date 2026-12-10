@@ -391,8 +391,8 @@ def build_fwd_narrow_module_primary(meta, knobs):
 
         # Padded head: a column is valid iff < hdim (QK columns: hdim_qk; V/O:
         # hdim_vo). Unpadded builds emit no masking.
-        qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
-        vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
+        qk_cols = utils.HeadCols(hdim_qk, active=tr.padded, elem_dtype=elem)
+        vo_cols = utils.HeadCols(hdim_vo, active=tr.padded, elem_dtype=elem)
 
         # How K and V are read: their address split and load instruction,
         # `start -> (row, col) -> vector`.

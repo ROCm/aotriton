@@ -92,6 +92,7 @@ from .flex_gemm import (
     gemm_load,
     gemm_load_plan,
     gemm_load_stage,
+    gemm_prefetch,
     gemm_read_plan,
     gemm_stage,
     gemm_tb_step,
@@ -400,8 +401,8 @@ def build_dkdv_team_module_primary(meta, knobs):
         ctx.sm_log2e = fastmath.mul(sm_scale, fx.Float32(softmax_bwd.LOG2E))
 
         # Padded head: a column is valid iff < hdim. Unpadded builds emit no masking.
-        qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
-        vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
+        qk_cols = utils.HeadCols(hdim_qk, active=tr.padded, elem_dtype=elem)
+        vo_cols = utils.HeadCols(hdim_vo, active=tr.padded, elem_dtype=elem)
 
         # dK, dV: this KV head's.
         _addr_kw_k = dict(seqlen_k=seqlen_k_v, seq_last=k_seq_last, hoist=tr.addr_hoist, clamp=True)
@@ -450,7 +451,7 @@ def build_dkdv_team_module_primary(meta, knobs):
         if const_expr(tr.padded):
             # V's columns end at hdim_vo, not hdim_qk: dO is live up to it.
             _my_hdim = fx.Int32(hdim_qk) if _role0 else fx.Int32(hdim_vo)
-            my_ap = utils.Aperture(fmha.MaskedAxis(fx.Index(_my_hdim), elem_dtype=elem), rows=kv_rows)
+            my_ap = utils.Aperture(utils.HeadCols(_my_hdim, elem_dtype=elem), rows=kv_rows)
         else:
             my_ap = k_ap
 
@@ -615,11 +616,11 @@ def build_dkdv_team_module_primary(meta, knobs):
             fetch_q, fetch_do, fetch_qt, fetch_dot, rows = q_reads(q_head(group))
             row0 = _first_row_i32 + block * fx.Int32(block_m)
             start = fx.Index(row0)
-            vecs = gemm_load(role_gemm, q_plan, qk_cols, fetch_q(start))
-            vecs = vecs + gemm_load(do_gemm, do_plan, vo_cols, fetch_do(start))
+            vecs = gemm_prefetch(role_gemm, q_plan, qk_cols, fetch_q(start))
+            vecs = vecs + gemm_prefetch(do_gemm, do_plan, vo_cols, fetch_do(start))
             if const_expr(tr.transposed == "tile"):
-                vecs = vecs + gemm_load(dk_gemm, qt_plan, qk_cols, fetch_qt(start))
-                vecs = vecs + gemm_load(dv_gemm, dot_plan, vo_cols, fetch_dot(start))
+                vecs = vecs + gemm_prefetch(dk_gemm, qt_plan, qk_cols, fetch_qt(start))
+                vecs = vecs + gemm_prefetch(dv_gemm, dot_plan, vo_cols, fetch_dot(start))
             return vecs + softmax_bwd.load_rows(l_ptr, delta_ptr, tid, row0, seqlen_q_i32, rows(), block_m=block_m)
 
         def stage_block(vecs):
@@ -629,11 +630,11 @@ def build_dkdv_team_module_primary(meta, knobs):
             for n in _pf_counts:
                 parts.append(vecs[i:i + n])
                 i += n
-            gemm_stage(role_gemm, q_plan, qk_cols, lds_qdo, parts[0])
-            gemm_stage(do_gemm, do_plan, vo_cols, lds_qdo, parts[1])
+            gemm_stage(role_gemm, q_plan, qk_cols, lds_qdo, parts[0], prefetched=True)
+            gemm_stage(do_gemm, do_plan, vo_cols, lds_qdo, parts[1], prefetched=True)
             if const_expr(tr.transposed == "tile"):
-                gemm_stage(dk_gemm, qt_plan, qk_cols, lds_qdo, parts[2])
-                gemm_stage(dv_gemm, dot_plan, vo_cols, lds_qdo, parts[3])
+                gemm_stage(dk_gemm, qt_plan, qk_cols, lds_qdo, parts[2], prefetched=True)
+                gemm_stage(dv_gemm, dot_plan, vo_cols, lds_qdo, parts[3], prefetched=True)
             softmax_bwd.publish_rows(ctx.lds_byte_base, ctx.rowq_byte0, tid, vecs[i:], block_m=block_m)
 
         def iteration(group, block, next_group=None, next_block=None):

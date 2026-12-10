@@ -55,7 +55,7 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import arith, const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
-from fmha_utils import bitcast_i32
+from fmha_utils import MaskedAxis, bitcast_i32
 
 __all__ = [
     "wave_lanes",
@@ -69,6 +69,7 @@ __all__ = [
     "bf16_trunc_pack_v8",
     "bf16_round_nonan_pack_v8",
     "FastMath",
+    "HeadCols",
     "Aperture",
     "stage",
     "publish",
@@ -501,6 +502,100 @@ class FastMath:
         return arith.maxnumf(a, b, fastmath=self.flags)
 
 
+class HeadCols(MaskedAxis):
+    """The head-dim column axis of a padded build: `MaskedAxis` with its
+    redirect as a clamp.
+
+    An access past the extent goes to `ceil8(extent) - 8` instead of column
+    0: `min(col, ceil8(extent) - 8)`, in 32 bits. It is in bounds (the 8xD
+    contract gives a row ceil8(hdim) columns), and an access starting below
+    the extent is never moved by it (its column is a multiple of 8, so at most
+    `ceil8(extent) - 8`). What a redirected access reads is zeroed (`discard`)
+    or lands in output columns at or past ceil8(extent), which no store
+    writes.
+
+    Why a clamp: `MaskedAxis.safe`'s select, `col < hdim ? col : 0`, is
+    folded by LLVM into the addresses it feeds (`row * pitch + select(...)`
+    becomes a select of two offsets), and the compare is sunk into the KV
+    loop with its 64-bit column kept live, per load. At hd 192 that is
+    about 4 VGPRs for each of the forward's 7 KV loads: the padded build spilt
+    99 VGPRs against 12. A min is not distributed over the add.
+
+    The validity compares are 32-bit as well (`valid`); the extent is a
+    head dim, far from 2**31.
+    """
+
+    __slots__ = ("last_vec",)
+
+    def __init__(self, extent, active=True, elem_dtype=None, bitmask=False):
+        super().__init__(fx.Index(extent), active=active, elem_dtype=elem_dtype, bitmask=bitmask)
+        self.last_vec = None
+        if active:
+            # ceil8(extent) - 8: the last whole vector of a row.
+            self.last_vec = ((fx.Int32(extent) + fx.Int32(7)) & fx.Int32(-8)) - fx.Int32(8)
+
+    def valid(self, idx):
+        return fx.Int32(idx) < fx.Int32(self.extent)
+
+    def mask(self, idx, width):
+        """`MaskedAxis.mask`, element j as `idx < extent - j`: a scalar bound
+        per element against the one lane value, where `idx + j < extent`
+        materialises a lane value per element (8 VGPRs per resident operand
+        while its loads are in flight)."""
+        _idx = fx.Int32(idx)
+        _extent = fx.Int32(self.extent)
+        return Vec.from_elements([_idx < _extent - fx.Int32(j) for j in range_constexpr(width)], fx.Boolean)
+
+    def discard(self, vec, idx, width):
+        """`MaskedAxis.discard` per dword: a pair of 16-bit elements is kept
+        whole, kept low half only (`& 0xFFFF`) or zeroed, by two selects on
+        the lane masks of its two elements. The same bits as the per-element
+        select, which the backend spells as a shift per high half and a
+        16-bit select per element into a new register (the loaded and the
+        zeroed vector both live while a tile's loads land); the bit-mask form
+        (`bitmask`) keeps 4 mask VGPRs per column live across the loop. Measured
+        over the census, this form spills least (hd 384/512 dQ: 18 -> 10,
+        31 -> 21 spilled VGPRs against the per-element select)."""
+        if not self.active:
+            return vec
+        if self.elem_dtype is None or self.elem_dtype.width != 16 or width % 2:
+            return super().discard(vec, idx, width)
+        _idx = fx.Int32(idx)
+        _extent = fx.Int32(self.extent)
+        words = Vec(vec).bitcast(fx.Int32)
+        out = []
+        for d in range_constexpr(width // 2):
+            w = fx.Int32(words[d])
+            lo_ok = _idx < _extent - fx.Int32(2 * d)
+            hi_ok = _idx < _extent - fx.Int32(2 * d + 1)
+            lo = lo_ok.select(w & fx.Int32(0xFFFF), fx.Int32(0))
+            out.append(fx.Int32(hi_ok.select(w, lo)))
+        return Vec.from_elements(out, fx.Int32).bitcast(self.elem_dtype).ir_value()
+
+    def chunk_valid(self, col, base=None):
+        """Does the 8-wide chunk at `col` (a multiple of 8) hold a column
+        below the extent? The same answer as `valid(col)`, asked as `col <=
+        ceil8(extent) - 8`, or, given `base` (the lane's first output
+        column, `col - base` a constant), as `base <= ceil8(extent) - 8 -
+        (col - base)`: a scalar bound per output tile against one lane value.
+
+        Not `valid(col)`: that is also element 0 of the resident operand's
+        mask on the same column (Q's, at the forward's O and dQ's stores), so
+        LLVM merges the two, and each output tile's column (or its flag) stays
+        live across the KV loop: 12 VGPRs at hd 192."""
+        if base is None:
+            return fx.Int32(col) <= self.last_vec
+        _base = fx.Int32(base)
+        return _base <= self.last_vec - (fx.Int32(col) - _base)
+
+    def safe(self, idx, addressed=None):
+        assert addressed is None, "HeadCols is a column axis: the tested and the addressed index agree"
+        if not self.active:
+            return idx
+        _i = fx.Int32(idx)
+        return fx.Index(fx.Int32((_i < self.last_vec).select(_i, self.last_vec)))
+
+
 class Aperture:
     """The bounded region of one tensor this kernel may touch, and where it
     lands on chip.
@@ -668,11 +763,16 @@ def stage(aperture, lds_ptr, read, base_row, col, block_rows):
     _over_batches(aperture, base_row, block_rows, body)
 
 
-def publish(aperture, lds_ptr, vecs, base_row, col, block_rows):
-    """Registers -> LDS: the store half, for a tile already in flight."""
+def publish(aperture, lds_ptr, vecs, base_row, col, block_rows, zero_slack=False):
+    """Registers -> LDS: the store half, for a tile already in flight.
+    `zero_slack`: `vecs` were read unmasked (`read_batches_unmasked`), and
+    their columns past the extent are zeroed here, as they are stored."""
 
     def body(batch, row):
-        aperture.to_lds(lds_ptr, vecs[batch], row, col, aperture.vec_width)
+        vec = vecs[batch]
+        if const_expr(zero_slack):
+            vec = aperture.cols.discard(vec, col, aperture.vec_width)
+        aperture.to_lds(lds_ptr, vec, row, col, aperture.vec_width)
 
     _over_batches(aperture, base_row, block_rows, body)
 
@@ -715,11 +815,13 @@ def read_batches(aperture, read, base_row, col):
 def read_batches_unmasked(aperture, read, base_row, col):
     """`read_batches` without the column zeroing. Addresses are still safe.
 
-    For a tensor whose out-of-range columns reach nothing. That is V and only
-    V here: its garbage lands in O columns past `hdim_vo`, which the epilogue
-    store drops, so zeroing it would be work with no reader -- and the
-    configs that would pay are exactly the small padded ones (7-in-16,
-    8-in-16, 40-in-48) where V is row-major.
+    For a tensor whose out-of-range columns reach nothing. That is the narrow
+    forward's V: its garbage lands in O columns past `hdim_vo`, which the
+    epilogue store drops, so zeroing it would be work with no reader -- and
+    the configs that would pay are exactly the small padded ones (7-in-16,
+    8-in-16, 40-in-48) where V is row-major. And a prefetch
+    (`flex_gemm.gemm_prefetch`), whose columns `publish(..., zero_slack=True)`
+    zeroes as it stores them.
 
     Named rather than a `mask_cols=False` argument, so the unusual case has to
     be spelled out at the call site instead of hiding in a keyword.
@@ -872,7 +974,7 @@ def publish_transposed(aperture, tiling, lds_ptr, vecs):
 
 
 @flyc.jit
-def write_v8(aperture, write, row, col, val):
+def write_v8(aperture, write, row, col, val, base=None):
     """Store one 8-wide chunk at (row, col), skipped if `col` is past `hdim`.
 
     Whole-chunk skipping rather than per-element masking, and that is exact
@@ -892,7 +994,7 @@ def write_v8(aperture, write, row, col, val):
     if const_expr(not aperture.cols.active):
         write(row, col, val)
     else:
-        if aperture.cols.valid(col):
+        if aperture.cols.chunk_valid(col, base):
             write(row, col, val)
 
 

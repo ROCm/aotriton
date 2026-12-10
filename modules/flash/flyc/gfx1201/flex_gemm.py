@@ -552,6 +552,18 @@ def gemm_load(t, plan, cols, fetch, col=0):
     return utils.read_batches(ap, fetch, plan[0], plan[1])
 
 
+def gemm_prefetch(t, plan, cols, fetch, col=0):
+    """`gemm_load` for vectors that cross the back edge (a binding prefetch):
+    `RowA` columns past the head dim are not zeroed here but where they are
+    stored, `gemm_stage(..., prefetched=True)`. Zeroed at the load, the loop
+    carried the zeroed copies and the loads in flight beside them: 45 more
+    spilled VGPRs at hd 512 (the sharded forward's K). `TrLoadA`: `gemm_load`."""
+    ap = aperture(t, cols)
+    if isinstance(t.a, TrLoadA):
+        return utils.read_transposed(ap, plan.tiling, fetch, col)
+    return utils.read_batches_unmasked(ap, fetch, plan[0], plan[1])
+
+
 def gemm_zero_rows(t, plan, cols, vecs):
     """`TrLoadA`: `gemm_load`'s vectors with those of A^T rows (source columns)
     at or past `cols`' extent zeroed. A lane's v8 runs along the tile at one
@@ -568,11 +580,13 @@ def gemm_zero_rows(t, plan, cols, vecs):
     return out
 
 
-def gemm_stage(t, plan, cols, lds, vecs):
+def gemm_stage(t, plan, cols, lds, vecs, *, prefetched=False):
     """VGPRs -> LDS, guarded where the tiling overshoots the tile. `TrLoadA`:
     each block's v8 is the lane's A operand, so the store is the A copy run
     backwards, into the block's view (or, without `store_by_copy`, a v8
-    store at the copy's coordinates)."""
+    store at the copy's coordinates). `prefetched`: `vecs` came from
+    `gemm_prefetch`, and `RowA` columns past the head dim are zeroed as they
+    are stored."""
     ap = aperture(t, cols)
     if isinstance(t.a, TrLoadA):
         if plan.store_by_copy:
@@ -580,7 +594,7 @@ def gemm_stage(t, plan, cols, lds, vecs):
         else:
             utils.publish_transposed(ap, plan.tiling, lds, vecs)
         return
-    utils.publish(ap, lds, vecs, plan[0], plan[1], fx.Index(t.a.rows))
+    utils.publish(ap, lds, vecs, plan[0], plan[1], fx.Index(t.a.rows), zero_slack=prefetched)
 
 
 @flyc.jit
@@ -629,12 +643,15 @@ def store_acc(fm, accs, scale_v, ok, ap, write, row, d_cols, *, elem, d_offset=0
 
 
 def _store_tiles(fm, accs, scale_v, ap, write, row, d_cols, elem, d_offset):
+    # The guard compares the lane's first column with a bound per tile.
+    base = d_cols[0]
     for o in range_constexpr(len(accs)):
         v16 = Vec(fm.mul(accs[o], scale_v)).to(elem).ir_value()
         d = d_cols[o]
         if const_expr(d_offset):
             d = fx.Index(d_offset) + d
-        utils.write_v8(ap, write, row, d, v16)
+            base = fx.Index(d_offset) + d_cols[0]
+        utils.write_v8(ap, write, row, d, v16, base)
 
 
 # ---------------------------------------------------------------- Ctx
@@ -911,10 +928,10 @@ def _store_kv_grads(fm, dk, dv, sm_scale, dk_out, dv_out, row, dk_cols, dv_cols,
     scale_v = Vec.from_elements([fx.Float32(sm_scale)], fx.Float32).broadcast_to(8).ir_value()
     for o in range_constexpr(len(dk)):
         v16 = Vec(fm.mul(dk[o], scale_v)).to(elem).ir_value()
-        utils.write_v8(dk_out[0], dk_out[1], row, fx.Index(dk_cols[o]), v16)
+        utils.write_v8(dk_out[0], dk_out[1], row, fx.Index(dk_cols[o]), v16, fx.Index(dk_cols[0]))
     for o in range_constexpr(len(dv)):
         v16 = Vec(dv[o]).to(elem).ir_value()
-        utils.write_v8(dv_out[0], dv_out[1], row, fx.Index(dv_cols[o]), v16)
+        utils.write_v8(dv_out[0], dv_out[1], row, fx.Index(dv_cols[o]), v16, fx.Index(dv_cols[0]))
 
 
 def _block_step(ctx, iteration, it, carried, per_group, total, with_next):

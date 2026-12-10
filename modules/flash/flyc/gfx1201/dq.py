@@ -80,6 +80,7 @@ from .flex_gemm import (
     gemm_load,
     gemm_load_plan,
     gemm_load_stage,
+    gemm_prefetch,
     gemm_read_plan,
     gemm_stage,
     gemm_stream,
@@ -460,8 +461,8 @@ def build_dq_module_primary(meta, knobs):
 
         # Padded head: a column is valid iff < hdim (QK columns: hdim_qk; V/O:
         # hdim_vo). Unpadded builds emit no masking.
-        qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
-        vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
+        qk_cols = utils.HeadCols(hdim_qk, active=tr.padded, elem_dtype=elem)
+        vo_cols = utils.HeadCols(hdim_vo, active=tr.padded, elem_dtype=elem)
 
         # K^T's transposed-load plan (knob arm): which 16x16 block each wave loads.
         if const_expr(tr.kt_transposed):
@@ -617,8 +618,8 @@ def build_dq_module_primary(meta, knobs):
             # V's columns past the head dim are zeroed like K's: dP = dO.V^T
             # contracts over the head dim, so V's slack meets dO's.
             def load_first():
-                return (gemm_load(sg, k_load_plan, qk_cols, fetch_k(_first_col))
-                        + gemm_load(dpg, v_load_plan, vo_cols, fetch_v(_first_col)))
+                return (gemm_prefetch(sg, k_load_plan, qk_cols, fetch_k(_first_col))
+                        + gemm_prefetch(dpg, v_load_plan, vo_cols, fetch_v(_first_col)))
 
             _first = ctx.first_tile(load_first, _live, _zeros)
             ctx.k_regs = _first[:_nk]
@@ -664,10 +665,10 @@ def build_dq_module_primary(meta, knobs):
             if const_expr(tr.kv_prefetch_dist):
                 # K(j), V(j) from VGPRs; K(j+1), V(j+1) issued now, in flight
                 # over all three GEMMs.
-                gemm_stage(sg, k_load_plan, qk_cols, lds_kv, ctx.k_regs)
-                gemm_stage(dpg, v_load_plan, vo_cols, lds_kv, ctx.v_regs)
-                ctx.k_regs = gemm_load(sg, k_load_plan, qk_cols, fetch_k(kv_next))
-                ctx.v_regs = gemm_load(dpg, v_load_plan, vo_cols, fetch_v(kv_next))
+                gemm_stage(sg, k_load_plan, qk_cols, lds_kv, ctx.k_regs, prefetched=True)
+                gemm_stage(dpg, v_load_plan, vo_cols, lds_kv, ctx.v_regs, prefetched=True)
+                ctx.k_regs = gemm_prefetch(sg, k_load_plan, qk_cols, fetch_k(kv_next))
+                ctx.v_regs = gemm_prefetch(dpg, v_load_plan, vo_cols, fetch_v(kv_next))
             else:
                 gemm_load_stage(sg, k_load_plan, qk_cols, lds_kv, fetch_k(kv_start))
                 gemm_load_stage(dpg, v_load_plan, vo_cols, lds_kv, fetch_v(kv_start))
