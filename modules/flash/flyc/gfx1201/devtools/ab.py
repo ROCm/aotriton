@@ -69,10 +69,17 @@ TALL, WIDE = (700, 90), (90, 700)
 # the kernel reads rows past K and V, whose contents vary from run to run, so
 # its cases take a seqlen_k that is a multiple of every BLOCK_N (<= 128).
 NO_CLAMP_SK = 256
+# Padded head dims as callers pass them, besides the matrix's rung - 5 (whose
+# last vector straddles the head dim): multiples of 8 below the rung (whole
+# slack vectors) and of 4 (half a vector), as (head dim, the rung the policy
+# pads it to).
+PADDED_HEAD_DIMS = ((120, 128), (152, 160), (176, 192), (216, 224), (360, 384), (500, 512))
+DKDV_PADDED_HEAD_DIMS = PADDED_HEAD_DIMS + ((300, 320), (440, 448))
 
 
-def cases(kernels):
-    """Every case of `kernels`: `isa.matrix(kernel, 'full')` plus the extras."""
+def cases(kernels, only=None):
+    """Every case of `kernels`: `isa.matrix(kernel, 'full')` plus the extras;
+    with `only`, those whose name contains it."""
     out = []
     for kernel in kernels:
         out.extend(isa.matrix(kernel, 'full'))
@@ -88,14 +95,27 @@ def cases(kernels):
             out.append(dict(base, hd=hd, causal_type=3, window=WINDOW, shape=TALL))
             out.append(dict(base, hd=hd, causal_type=1, shape=WIDE))
             out.append(dict(base, hd=hd, causal_type=3, window=WINDOW, shape=WIDE))
+        padded = DKDV_PADDED_HEAD_DIMS if kernel == 'dkdv' else PADDED_HEAD_DIMS
+        for head_dim, hd in padded:
+            pad = dict(base, hd=hd, padded=True, head_dim=head_dim)
+            out.append(dict(pad, causal_type=0))
+            out.append(dict(pad, causal_type=2))
+            out.append(dict(pad, causal_type=3, window=WINDOW))
+            out.append(dict(pad, causal_type=0, varlen=True, bias=True))
+            out.append(dict(pad, causal_type=2, varlen=True, dropout=True))
+            out.append(dict(pad, dtype='f16', causal_type=1, shape=WIDE))
     for b in out:
         if (b.get('overrides') or {}).get('unsafe_no_kv_clamp') and not b.get('shape'):
             b['shape'] = (SQ, NO_CLAMP_SK)
+    if only:
+        out = [b for b in out if only in case_name(b)]
     return out
 
 
 def case_name(b):
     name = isa.build_name(b)
+    if b.get('head_dim'):
+        name += f"_h{b['head_dim']}"
     if b.get('window'):
         name += '_w{}.{}'.format(*b['window'])
     if b.get('varlen'):
@@ -142,7 +162,7 @@ def run_case(b, out, pack=None):
 
     dispatcher = __import__(f"tuning_{b['kernel']}")
     hd = b['hd']
-    head_dim = hd - 5 if b['padded'] else hd
+    head_dim = b.get('head_dim') or (hd - 5 if b['padded'] else hd)
     hdv = b.get('head_dim_v')
     head_dim_v = hdv if hdv and b['kernel'] == 'fwd' else (hdv - 5 if b['padded'] else hdv) if hdv else head_dim
     meta = FmhaInputMetadata(num_heads=H,
@@ -267,14 +287,14 @@ def run_case(b, out, pack=None):
     torch.save({n: t.cpu() for n, t in saved.items()}, os.path.join(out, case_name(b) + '.pt'))
 
 
-def worker(flyc, out, kernels, shard, nshards, heads, pack):
+def worker(flyc, out, kernels, shard, nshards, heads, pack, only):
     global H, HK
     H, HK = heads
     sys.path.insert(0, flyc)
     sys.path.append(os.environ['AOTRITON_FLYDSL_KERNEL_ROOT'])
     os.environ['FLYDSL_RUNTIME_ENABLE_CACHE'] = '0'
     failed = 0
-    for i, b in enumerate(cases(kernels)):
+    for i, b in enumerate(cases(kernels, only)):
         if i % nshards != shard:
             continue
         print(case_name(b), flush=True)
@@ -287,7 +307,7 @@ def worker(flyc, out, kernels, shard, nshards, heads, pack):
     sys.exit(1 if failed else 0)
 
 
-def run(flyc, out, kernels, gpus, per_gpu, heads, pack):
+def run(flyc, out, kernels, gpus, per_gpu, heads, pack, only):
     os.makedirs(out, exist_ok=True)
     jobs = len(gpus) * per_gpu
     procs = []
@@ -296,10 +316,10 @@ def run(flyc, out, kernels, gpus, per_gpu, heads, pack):
         log = open(os.path.join(out, f'worker{s}.log'), 'w')
         cmd = [sys.executable, __file__, 'worker', '--flyc', flyc, '--out', out,
                '--kernels', json.dumps(kernels), '--shard', str(s), '--nshards', str(jobs),
-               '--heads', ','.join(map(str, heads)), '--pack', json.dumps(pack)]
+               '--heads', ','.join(map(str, heads)), '--pack', json.dumps(pack), '--only', only or '']
         procs.append(subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=flyc))
     rcs = [p.wait() for p in procs]
-    n = len(cases(kernels))
+    n = len(cases(kernels, only))
     done = sum(1 for f in os.listdir(out) if f.endswith('.pt'))
     print(f'{done}/{n} cases saved to {out}' + ('' if not any(rcs) else ' (failures: see worker*.log)'))
     return not any(rcs)
@@ -352,6 +372,7 @@ def main():
                    type=int,
                    default=None,
                    help='the unpacked reference of --pack G: BLOCK_M / G rows, one head')
+    r.add_argument('--only', default=None, help='the cases whose name contains this (`_p1`: padded)')
     w = sub.add_parser('worker')
     w.add_argument('--flyc', required=True)
     w.add_argument('--out', required=True)
@@ -360,6 +381,7 @@ def main():
     w.add_argument('--nshards', type=int, required=True)
     w.add_argument('--heads', required=True)
     w.add_argument('--pack', required=True)
+    w.add_argument('--only', default='')
     c = sub.add_parser('compare')
     c.add_argument('a')
     c.add_argument('b')
@@ -372,14 +394,22 @@ def main():
                a.shard,
                a.nshards,
                tuple(int(x) for x in a.heads.split(',')),
-               tuple(pack) if pack else None)
+               tuple(pack) if pack else None,
+               a.only or None)
     elif a.cmd == 'run':
         kernels = list(KERNELS if a.kernel == 'all' else (a.kernel,))
         if a.pack and a.pack_reference:
             sys.exit('--pack and --pack_reference are the two runs of one comparison: give one')
         pack = (a.pack, False) if a.pack else (a.pack_reference, True) if a.pack_reference else None
         heads = tuple(int(x) for x in a.heads.split(','))
-        sys.exit(0 if run(os.path.abspath(a.flyc), a.out, kernels, a.gpus.split(','), a.per_gpu, heads, pack) else 1)
+        sys.exit(0 if run(os.path.abspath(a.flyc),
+                          a.out,
+                          kernels,
+                          a.gpus.split(','),
+                          a.per_gpu,
+                          heads,
+                          pack,
+                          a.only) else 1)
     else:
         sys.exit(0 if compare(a.a, a.b) else 1)
 
