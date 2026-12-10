@@ -57,8 +57,8 @@ ROCM_GPU_ARCH="gfx950"
 #                         `find_package(Python COMPONENTS Development.Module REQUIRED)`
 #                         for the nanobind extension, which needs the headers,
 #                         not just the interpreter.
-#   git                   build_triton_wheel.sh reads the third_party/triton
-#                         gitlink and, on a cache miss, clones Triton --
+#   git                   build_triton_wheel.sh, on a cache miss, clones the
+#                         Triton commit third_party/triton.txt pins --
 #                         `git: command not found` is where this last failed.
 #   cmake ninja-build build-essential
 #                         the Triton wheel build and .ci/build-tune.sh.

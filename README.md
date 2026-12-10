@@ -3,12 +3,12 @@
 ```
 pip install -r requirements.txt
 # Preferred since 0.12; build inside a container if possible to avoid https://github.com/ROCm/aotriton/issues/166
-pip wheel third_party/triton -w /tmp/triton_wheel/
+pip wheel -r third_party/triton.txt -w /tmp/triton_wheel/
 mkdir build
 cd build
 export PKG_CONFIG_PATH="${PKG_CONFIG_PATH}:${CONDA_PREFIX}/lib/pkgconfig"
 # See https://github.com/ROCm/FlyDSL for build instructions
-cmake .. -DCMAKE_INSTALL_PREFIX=./install_dir -DCMAKE_BUILD_TYPE=Release -DAOTRITON_GPU_BUILD_TIMEOUT=0 -DAOTRITON_TRITON_WHEEL_PEP508=/tmp/triton_wheel/<triton_wheel>.whl -DAOTRITON_USE_LOCAL_FLYDSL_WHEEL=<absolute path to flydsl>.whl -G Ninja
+cmake .. -DCMAKE_INSTALL_PREFIX=./install_dir -DCMAKE_BUILD_TYPE=Release -DAOTRITON_GPU_BUILD_TIMEOUT=0 -DAOTRITON_TRITON_WHEEL_PEP508=/tmp/triton_wheel/<triton_wheel>.whl -DAOTRITON_FLYDSL_PEP508=<absolute path to flydsl>.whl -G Ninja
 # Use ccmake to tweak options
 ninja install/strip  # Use `ninja install` to keep symbols
 ```

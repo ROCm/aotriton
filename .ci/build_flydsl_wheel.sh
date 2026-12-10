@@ -7,7 +7,7 @@
 # runc-build-flydsl-wheel.sh. Same shape as build_triton_wheels.sh.
 #
 # The product is a path handed to `.ci/build-test.sh --flydsl_wheel` (or to
-# cmake as -DAOTRITON_USE_LOCAL_FLYDSL_WHEEL). build-test.sh gains nothing from
+# cmake as -DAOTRITON_FLYDSL_PEP508). build-test.sh gains nothing from
 # this script and still just builds; orchestration lives in the caller, which
 # for a release is .ci/releasesuite-git-head.sh.
 #
@@ -20,7 +20,7 @@ fi
 
 usage() {
   cat <<'EOF' >&2
-Usage: build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl_commit <ref> [options]
+Usage: build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl <requirement> --llvm_tarball <path> [options]
 Options:
   --wheel_output_dir <dir>  Required. Wheel cache; a matching
                             flydsl-<ver>+git<sha8>*llvm<sha12>.p<n>-cp<XY>-*manylinux*.whl
@@ -29,9 +29,11 @@ Options:
                             the key: the pin names a moving branch, and a wheel
                             built against the wrong LLVM miscompiles rather than
                             fails.
-    --flydsl_commit <ref>   Required. Branch, tag or SHA in the FlyDSL
-                            compiler repo. Resolved to a SHA before caching.
-    --flydsl_origin <url>   Default https://github.com/ROCm/FlyDSL (public).
+        --flydsl <req>      Required. The FlyDSL compiler to build, a PEP 508
+                            requirement as in third_party/flydsl-compiler.txt:
+                            flydsl @ git+<origin>@<branch, tag or SHA>[#<sha1>]
+                            A ref is resolved to a SHA before caching. Pass the
+                            pin's own line to build what the release names.
      --llvm_tarball <path>  Required. The LLVM/MLIR tarball to build against,
                             named llvm-<sha12>-<...>.tar.gz so the wheel cache
                             can be keyed on it. Produce one with
@@ -53,20 +55,33 @@ Options:
                             Advisory only: FlyDSL's own build.sh passes an
                             explicit -j$(nproc), which beats it. Nothing here
                             builds LLVM.
+
+Examples:
+  # What the release names: the requirement third_party/flydsl-compiler.txt holds
+  tarball=$(bash .ci/build_llvm_tarball.sh --tarball_output_dir ../llvm-tarballs)
+  bash .ci/build_flydsl_wheel.sh --wheel_output_dir ../flydsl-wheels \
+    --flydsl "$(grep -v '^#' third_party/flydsl-compiler.txt)" --llvm_tarball "$tarball"
+
+  # A branch of a fork (resolved to a SHA before anything is cached)
+  bash .ci/build_flydsl_wheel.sh --wheel_output_dir ../flydsl-wheels \
+    --flydsl 'flydsl @ git+https://github.com/me/FlyDSL@my-branch' \
+    --llvm_tarball ../llvm-tarballs/llvm-<sha12>-almalinux-x64.tar.gz --python 3.13
+
+The wheel's path is the only thing printed on stdout; build-test.sh takes it as
+--flydsl_wheel.
 EOF
   exit "${1:-1}"
 }
 
 WHEEL_OUTPUT_DIR=""
-FLYDSL_COMMIT=""
-FLYDSL_ORIGIN=""
+FLYDSL_REQ=""
 LLVM_TARBALL=""
 VERSION_SUFFIX=""
 PAT_ENVIRON=""
 PYVER="3.12"
 ROCMVER="10.1.0"
 JOBS=""
-while [[ "$1" == --* ]]; do
+while [[ "$1" == -* ]]; do
   # `shift 2` with one argument left FAILS WITHOUT SHIFTING, so $1 never changes
   # and a trailing valued flag spins this loop forever at 100% CPU with no
   # output. .ci/run-test.sh guards its own -k the same way and for the same
@@ -77,8 +92,7 @@ while [[ "$1" == --* ]]; do
   esac
   case "$1" in
     --wheel_output_dir) WHEEL_OUTPUT_DIR="$2"; shift 2 ;;
-    --flydsl_commit)    FLYDSL_COMMIT="$2"; shift 2 ;;
-    --flydsl_origin)    FLYDSL_ORIGIN="$2"; shift 2 ;;
+    --flydsl)           FLYDSL_REQ="$2"; shift 2 ;;
     --llvm_tarball)     LLVM_TARBALL="$2"; shift 2 ;;
     --version_suffix)   VERSION_SUFFIX="$2"; shift 2 ;;
     --pat_environ)      PAT_ENVIRON="$2"; shift 2 ;;
@@ -92,8 +106,8 @@ done
 if [[ -z "${WHEEL_OUTPUT_DIR}" ]]; then
   echo "Error: --wheel_output_dir is required." >&2; usage
 fi
-if [[ -z "${FLYDSL_COMMIT}" ]]; then
-  echo "Error: --flydsl_commit is required." >&2; usage
+if [[ -z "${FLYDSL_REQ}" ]]; then
+  echo "Error: --flydsl is required." >&2; usage
 fi
 if [[ -z "${LLVM_TARBALL}" ]]; then
   echo "Error: --llvm_tarball is required. Build one with" >&2
@@ -114,7 +128,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # build input at all: its output reaches AOTriton vendored under
 # modules/<family>/flyc/, never by clone.
 FLYDSL_DEFAULT_ORIGIN="https://github.com/ROCm/FlyDSL"
-FLYDSL_ORIGIN="${FLYDSL_ORIGIN:-${FLYDSL_DEFAULT_ORIGIN}}"
+# The origin, and the commit to build: the #sha1 if the requirement has one,
+# else its ref (a branch or tag, resolved to a SHA below).
+FLYDSL_PIN_TEXT="$(parse_git_pin "${FLYDSL_REQ}" "--flydsl")" || exit 1
+FLYDSL_ORIGIN="$(printf '%s' "${FLYDSL_PIN_TEXT}" | head -n 1)"
+FLYDSL_ORIGIN="${FLYDSL_ORIGIN#git+}"
+FLYDSL_COMMIT="$(printf '%s' "${FLYDSL_PIN_TEXT}" | tail -n 1)"
 
 mkdir -p "${WHEEL_OUTPUT_DIR}"
 WHEEL_OUTPUT_DIR="$(realpath "${WHEEL_OUTPUT_DIR}")"

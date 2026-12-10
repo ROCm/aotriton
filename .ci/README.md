@@ -14,10 +14,9 @@ NOTE: ALL SCRIPTS REQUIRE **BASH**.
 | build-for-torch.sh         | Build AOTriton for PyTorch                                |
 | torch-build.sh             | Build PyTorch with AOTriton built by build-for-torch.sh   |
 | releasesuite-git-head.sh   | Build AOTriton release tarballs (calls build_triton_wheels.sh first) |
-| build_triton_wheels.sh     | Build and cache Triton wheels from commit hashes          |
+| build_triton_wheels.sh     | Build and cache Triton wheels from a source yaml          |
 | build_llvm_tarball.sh      | Build and cache an LLVM/MLIR tarball for FlyDSL            |
 | build_flydsl_wheel.sh      | Build and cache a FlyDSL compiler wheel against that LLVM  |
-| triton-tester-build.sh     | (Under redesign) Build AOTriton with a Triton mainline wheel   |
 
 ## Naming Scheme
 
@@ -158,47 +157,60 @@ ensure the requested commit hashes are reachable, then performs a shallow clone
 per hash into a tmpfs for the actual wheel build.
 
 The `--yaml` flag is still optional. When provided, its `.venvs` hashes are
-built in addition to the embedded `third_party/triton` submodule (unless the
-YAML supplies `.venvs.default`, which replaces the submodule hash).
+built in addition to the commit `third_party/triton.txt` pins (unless the
+YAML supplies `.venvs.default`, which replaces it).
 
-A `.venvs` entry may give `hash`/`origin` as a `{hash, origin}` map instead of
-a bare hash string, to build from a commit that lives in a different Triton
-origin (e.g. a private fork). An optional third field, `pat_environ`, names
-an environment variable holding a GitHub PAT. See `.ci/AltWheelExample.yaml`
-for a full example of this (source) format -- CMake itself only ever reads
-the resolved form (plain wheel paths) documented at `docs/AltWheelExample.yaml`.
+Every `.venvs` entry is a PEP 508 requirement, a string or a map
+`{pep508, pat_environ}` (see `.ci/AltWheelExample.yaml` for the full source
+format; CMake itself only ever reads the resolved form, `triton @ file:///...whl`,
+documented at `docs/AltWheelExample.yaml`). Two shapes matter:
+
+* `triton @ git+<origin>@<ref>#<sha1>` builds that commit from `<origin>`, which
+  may be a fork other than the default Triton origin. `<ref>` is a branch, tag or
+  commit; the 40-digit `<sha1>` is mandatory, as the fragment or as the ref
+  itself, because the wheel cache is keyed on it.
+* Anything else, e.g. `triton==3.9.0`, names a requirement instead of a commit.
+  `pip wheel` turns it into a wheel in the same wheel cache as the built ones: it
+  takes a published wheel if there is one, and otherwise builds one from the sdist
+  or the direct reference the requirement names. It runs in the same
+  `aotriton:base-py<X.Y>` image as the source builds, so the wheel matches the
+  Python version, and the entry resolves to that wheel's path. Unlike a commit
+  entry, a source it builds from is fetched directly, not through the mirror.
+  It is not allowed for `.venvs.default`.
 
 ```yaml
 venvs:
   private_fork:
-    hash: <sha>
-    origin: https://github.com/some-org/private-triton
+    pep508: triton @ git+https://github.com/some-org/private-triton@my-branch#<sha1>
     pat_environ: GITHUB_TOKEN
+  pypi_triton: triton==3.9.0
 ```
 
-Some build processes expect the token under a specific variable name (e.g.
-`GITHUB_EMU_TOKEN`) rather than a fixed default; `pat_environ` lets you
-specify that name and passes it through as-is into the Triton build, so the
-same PAT authenticates both the git clone and any artifact downloads from
-private GitHub instances during the build. If `pat_environ` is omitted, no
-PAT is used.
+`pat_environ` names an environment variable holding a GitHub PAT for a `git+`
+origin. Some build processes expect the token under a specific variable name
+(e.g. `GITHUB_EMU_TOKEN`) rather than a fixed default; it is passed through
+as-is into the Triton build, so the same PAT authenticates both the git clone and
+any artifact downloads from private GitHub instances during the build. If
+`pat_environ` is omitted, no PAT is used.
 
-A `{pep508}` map names a pip requirement instead of a commit, e.g.
-`pep508: triton==3.9.0`. `pip wheel` turns it into a wheel in the same wheel
-cache as the built ones: it takes a published wheel if there is one, and
-otherwise builds one from the sdist or the direct reference
-(`triton @ git+https://...@<sha>`) the requirement names. It runs in the same
-`aotriton:base-py<X.Y>` image as the source builds, so the wheel matches the
-Python version, and the entry resolves to that wheel's path. Unlike a hash
-entry, a source it builds from is fetched directly, not through the mirror.
-It is not allowed for `.venvs.default`.
+The shell scripts read the yaml and these entries with `python/altwheel.py`, run
+as a plain file (`python3 python/altwheel.py`), which needs no `aotriton` install,
+no `yq`, and neither `python3-packaging` nor `python3-yaml`: when they cannot be
+imported, `python/utils/compat_packages.py` and `python/utils/compat_yaml.py` stand
+in for the part of their API it uses. (The yaml stand-in reads a subset of YAML and
+refuses anything else, in which case install PyYAML.)
 
-To build wheels manually:
+To build wheels manually, from a source yaml that names the default Triton
+(`altwheel_effective_yaml` in `.ci/common-altwheel.sh` makes one: a copy of `--yaml`, or an
+empty one, with `venvs.default` set to `third_party/triton.txt` unless the yaml or
+`--triton` names another):
 ```bash
+python3 python/altwheel.py --make_effective --out /tmp/triton.yaml \
+  --fallback "$(grep -v '^#' third_party/triton.txt)" [--source <yaml>] [--override <requirement>]
 bash .ci/build_triton_wheels.sh \
   --wheel_output_dir <output_dir> \
   --version_suffix "+aotriton0.12" \
-  <hash1> [<hash2> ...]
+  --altwheel_yaml /tmp/triton.yaml
 ```
 
 ## FlyDSL Compiler Wheel From Source
@@ -214,7 +226,7 @@ third pin, independent of the other two, **expected to be empty almost always**
 | `flydsl-llvm.txt` | what a build does |
 |---|---|
 | empty | steady state: install the wheel `flydsl-compiler.txt` pins |
-| non-empty, local wheel supplied (`-DAOTRITON_USE_LOCAL_FLYDSL_WHEEL`) | proceed with that wheel |
+| non-empty, local wheel supplied (`-DAOTRITON_FLYDSL_PEP508`) | proceed with that wheel |
 | non-empty, no local wheel | **fail at configure time** (`CMakeLists.txt`); a runtime-only build (`AOTRITON_NOIMAGE_MODE`) is exempt, it compiles no kernels |
 
 Row three is deliberate: the bad LLVM miscompiles register spills, so kernels come
@@ -227,11 +239,11 @@ fixed.
 
 ```
 build_llvm_tarball.sh --tarball_output_dir <dir>
-                      [--llvm_origin <url>] [--llvm_commit <ref>]
+                      [--llvm <requirement>]
                       [--python <X.Y>] [--jobs <N>] [--pat_environ <VAR>]
 
-build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl_commit <ref>
-                      --llvm_tarball <path> [--flydsl_origin <url>]
+build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl <requirement>
+                      --llvm_tarball <path>
                       [--python <X.Y>] [--version_suffix <s>]
                       [--rocm <ver>] [--jobs <N>] [--pat_environ <VAR>]
 ```
@@ -239,17 +251,17 @@ build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl_commit <ref>
 Siblings, not caller and callee: the wheel build never builds LLVM, it is handed one
 (`--llvm_tarball` is required), so a tarball can serve other consumers. Each prints
 only its product's absolute path on stdout. `build_llvm_tarball.sh` defaults origin
-and ref from `flydsl-llvm.txt`, and errors when that file is empty unless both
-`--llvm_origin` and `--llvm_commit` are given. `--flydsl_commit` is a **git
-ref** (`flydsl-kernel.txt` holds one, `v0.4.2`), not a pip requirement
-(`flydsl-compiler.txt`, `flydsl @ git+https://github.com/ROCm/FlyDSL@<sha>`).
+and ref from `flydsl-llvm.txt`, and errors when that file is empty unless `--llvm
+<requirement>` (`llvm @ git+<origin>@<ref>`) is given. `--flydsl` is a PEP 508 requirement
+in the format of `flydsl-compiler.txt`, `flydsl @ git+https://github.com/ROCm/FlyDSL@<ref>`;
+a ref that moves is resolved to a SHA before anything is cached.
 
 ```bash
 tarball=$(bash .ci/build_llvm_tarball.sh \
   --tarball_output_dir ../llvm-tarballs --python 3.13)
 wheel=$(bash .ci/build_flydsl_wheel.sh \
   --wheel_output_dir ../flydsl-wheels \
-  --flydsl_commit "$(cat third_party/flydsl-kernel.txt)" \
+  --flydsl "$(grep -v '^#' third_party/flydsl-kernel.txt)" \
   --llvm_tarball "${tarball}" --python 3.13)
 bash .ci/build-test.sh gfx950 <triton wheel> --flydsl_wheel "${wheel}"
 ```
@@ -257,16 +269,16 @@ bash .ci/build-test.sh gfx950 <triton wheel> --flydsl_wheel "${wheel}"
 For a release, `releasesuite-git-head.sh` runs both, in that order:
 
 ```bash
-bash .ci/releasesuite-git-head.sh --image --flydsl_commit v0.4.2 \
+bash .ci/releasesuite-git-head.sh --image --flydsl 'flydsl @ git+https://github.com/ROCm/FlyDSL@v0.4.2' \
   $HOME/aotriton-gh-release/release/0.16b/hashed
 ```
 
-`--flydsl_commit` is optional there: a non-empty `flydsl-llvm.txt` selects the
-source build anyway, taking the commit from `flydsl-compiler.txt` (`parse_flydsl_pin` in
-`common-pin.sh`; a shape it does not know is an error, not a guess). `--flydsl_origin` (fork,
-or `file:///abs/path`, like `--triton_origin`) and `--llvm_tarball` (reuse a
-tarball) are errors without an explicit `--flydsl_commit`, and `--flydsl_commit`
-is an error on `--runtime`.
+`--flydsl` is optional there: a non-empty `flydsl-llvm.txt` selects the
+source build anyway, with the requirement `flydsl-compiler.txt` holds. `--llvm_tarball`
+(reuse a tarball) is an error without `--flydsl`, and `--flydsl` is an error on
+`--runtime`. `--triton <requirement>` likewise replaces the Triton `third_party/triton.txt`
+pins (an origin that is a fork, or `file:///abs/path`, goes in the requirement:
+`'triton @ git+file:///abs/triton@<ref>#<sha1>'`).
 
 ### Cost, caching and what the caches are keyed on
 
@@ -277,8 +289,8 @@ is an error on `--runtime`.
 | tarball | `llvm-<sha12>-<distro>-x64.tar.gz` | the LLVM commit only -- **not** Python: FlyDSL rebuilds MLIR's bindings from the tarball's sources per interpreter |
 | wheel | `flydsl-<base>+git<sha8><version_suffix>.llvm<sha12>.p<patches>-cp<XY>-...whl` | FlyDSL commit, `--version_suffix`, LLVM commit, patch count, CPython ABI tag |
 
-* That tarball name is the shape `.ci/triton-patch/docker-script-build.sh` already
-  consumes, so one built here drops into `$HOME/.triton/llvm` unchanged.
+* That tarball name is the shape Triton's own LLVM download uses, so one built here
+  drops into `$HOME/.triton/llvm` unchanged.
 * Both pins can name a moving ref (`aotriton/0.16b/dev`, `v0.4.2`), so each is
   resolved to a SHA against the git mirror before the cache is consulted.
 * The ABI tag is in the wheel key because flydsl wheels are ABI specific and CMake
@@ -346,11 +358,3 @@ Case 3: Build Runtime Only
 ``` bash
 bash .ci/releasesuite-git-head.sh --runtime
 ```
-
-# AOTriton Tester for Triton Mainline
-
-> **Retired.** `triton-tester-run.sh` and `modules/flash/tests/triton_tester.py`
-> have been removed: the tester pinned the V2 API, which no longer exists.
-> `run-test.sh` covers the same ground against a build made with a mainline
-> Triton wheel.
-

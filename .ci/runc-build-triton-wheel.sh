@@ -2,8 +2,8 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-# Build a Triton wheel from a fresh git checkout (never a submodule gitlink,
-# so Triton's setup.py can auto-detect "+git<hash8>"). Runs inside a
+# Build a Triton wheel from a fresh git checkout (never a checkout that is part
+# of another repository, so Triton's setup.py can auto-detect "+git<hash8>"). Runs inside a
 # container -- .ci/build_triton_wheels.sh's ephemeral one, or .tune's
 # worker container as its no-Docker fallback.
 #

@@ -33,7 +33,7 @@
 # Triton is not built: the build venv is created from the base interpreter, so
 # the active venv's site-packages (which hold triton) are put on PYTHONPATH and
 # AOTRITON_INHERIT_SYSTEM_SITE_TRITON=ON verifies the import. The compiler is
-# therefore the venv's Triton, not third_party/triton's pin: say so when a
+# therefore the venv's Triton, not third_party/triton.txt's pin: say so when a
 # result is published.
 
 set -euo pipefail
@@ -91,7 +91,7 @@ CMAKE_ARGS=(-DCMAKE_INSTALL_PREFIX="$INSTALL_DIR"
             -DAOTRITON_NAME_SUFFIX=123
             -DAOTRITON_BUILD_FOR_TUNING=ON
             -DAOTRITON_INHERIT_SYSTEM_SITE_TRITON=ON)
-[ -z "$FLYDSL_WHEEL" ] || CMAKE_ARGS+=(-DAOTRITON_USE_LOCAL_FLYDSL_WHEEL="$(realpath "$FLYDSL_WHEEL")")
+[ -z "$FLYDSL_WHEEL" ] || CMAKE_ARGS+=(-DAOTRITON_FLYDSL_PEP508="$(realpath "$FLYDSL_WHEEL")")
 [ -z "$EXTERNAL_DB" ] || CMAKE_ARGS+=(-DAOTRITON_EXTERNAL_TUNING_DATABASE="$(realpath "$EXTERNAL_DB")")
 set -x
 cd "$BUILD_DIR"

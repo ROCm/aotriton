@@ -1,0 +1,14 @@
+# The Triton this release compiles GPU kernels with: ONE PEP 508 requirement.
+#
+#   triton @ git+<origin>@<40-digit sha1>
+#   triton @ git+<origin>@<branch or tag>#<40-digit sha1>
+#       a Triton commit to build into a wheel (.ci/build_triton_wheels.sh, or
+#       `pip wheel -r third_party/triton.txt -w <dir>`). The sha1 is the commit and is
+#       mandatory, as the ref or as the fragment: the wheel cache is keyed on it, and a
+#       branch moves.
+#   triton==3.9.0
+#       a published Triton, which needs no build.
+#
+# CMake does not build Triton from source: give it a wheel
+# (-DAOTRITON_TRITON_WHEEL_PEP508=<wheel>), or have this file name a published one.
+triton @ git+https://github.com/ROCm/triton@aotriton/0.14/rc0#aa3cf1a1601f19ac254946bf891a7c002803b30a

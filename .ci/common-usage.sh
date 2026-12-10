@@ -37,7 +37,7 @@ Options (shared by every .ci/build-*.sh):
                               <dir>/<family>/database instead of the modules'
                               own, e.g. one exported from Tuner v3.5
   --flydsl_kernel_root <dir>  -DAOTRITON_FLYDSL_KERNEL_ROOT
-  --flydsl_wheel <whl>        -DAOTRITON_USE_LOCAL_FLYDSL_WHEEL
+  --flydsl_wheel <whl>        -DAOTRITON_FLYDSL_PEP508
   --altwheel_config <yaml>    -DAOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE
   --name_suffix <suffix>      -DAOTRITON_NAME_SUFFIX; '' for no suffix
   --mold / --no_mold          Force the mold linker on/off

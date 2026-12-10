@@ -97,19 +97,31 @@ stage_triton() {
     ALTWHEEL_YAML="$AOTRITON_ROOT/.ci/${version_dir}.yaml"
   fi
 
-  local HASHES
-  mapfile -t HASHES < <(bash "$AOTRITON_ROOT/.ci/resolve-triton-hashes.sh" "$AOTRITON_ROOT" "$ALTWHEEL_YAML")
+  # A pin naming a published Triton (triton==3.9.0) has no wheel to build, and
+  # build_triton_wheel.sh hands the requirement itself to the build.
+  if [ -z "$ALTWHEEL_YAML" ] && ! pin_is_git "$AOTRITON_ROOT/third_party/triton.txt"; then
+    echo "third_party/triton.txt pins a published Triton: no Triton wheel to pre-build."
+    return 0
+  fi
 
-  echo "Pre-building Triton wheel(s) for python ${PYVER}: ${HASHES[*]}"
+  # shellcheck disable=SC1091
+  . "$AOTRITON_ROOT/.ci/common-altwheel.sh"
+
+  # The source yaml: .ci/<version>.yaml, or none; either way with venvs.default
+  # set (to third_party/triton.txt's pin unless the yaml names one).
+  local EFFECTIVE_YAML="$WORKDIR/scratch/triton/effective_altwheel.yaml"
+  mkdir -p "$WORKDIR/scratch/triton"
+  altwheel_effective_yaml "$AOTRITON_ROOT" "$ALTWHEEL_YAML" "$EFFECTIVE_YAML" || exit 1
+
+  echo "Pre-building Triton wheel(s) for python ${PYVER} from ${EFFECTIVE_YAML}"
 
   bash "$AOTRITON_ROOT/.ci/build_triton_wheels.sh" \
     --wheel_output_dir "$WORKDIR/scratch/triton" \
     --version_suffix "+aotriton${aotriton_major}.${aotriton_minor}" \
     --python "$PYVER" \
-    --altwheel_yaml "$ALTWHEEL_YAML" \
-    "${HASHES[@]}"
+    --altwheel_yaml "$EFFECTIVE_YAML" || exit 1
 
-  # Resolve hashes -> wheel paths for build_arch.sh/testbld to pass as
+  # Resolve commits -> wheel paths for build_arch.sh/testbld to pass as
   # -DAOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE, via .ci/common-altwheel.sh's
   # altwheel_resolve_config (also used by .ci/releasesuite-git-head.sh). This
   # script runs on the HOST (remotebld's sibling pre-build step, before the
@@ -121,18 +133,13 @@ stage_triton() {
   # wheel paths written into the yaml must use that path, not $WORKDIR, or pip
   # inside the container looks for a file that only exists at that path on the
   # host.
+  #
+  # Only when there is a source yaml: without one the build takes the plain
+  # wheel build_triton_wheel.sh finds, as before.
   if [ -n "$ALTWHEEL_YAML" ]; then
-    if ! command -v yq &> /dev/null; then
-      echo "Error: 'yq' is required to resolve altwheel YAML $ALTWHEEL_YAML (dnf install yq / snap install yq)" >&2
-      exit 1
-    fi
-
-    # shellcheck disable=SC1091
-    . "$AOTRITON_ROOT/.ci/common-altwheel.sh"
-
     local RESOLVED_YAML="$WORKDIR/scratch/triton/resolved_altwheel.yaml"
-    cp "$ALTWHEEL_YAML" "$RESOLVED_YAML"
-    altwheel_resolve_config "$RESOLVED_YAML" "$WORKDIR/scratch/triton" "$AOTRITON_IMAGE_WORKDIR/scratch/triton" "${HASHES[0]}" "$PYVER"
+    cp "$EFFECTIVE_YAML" "$RESOLVED_YAML"
+    altwheel_resolve_config "$RESOLVED_YAML" "$WORKDIR/scratch/triton" "$AOTRITON_IMAGE_WORKDIR/scratch/triton" "$PYVER" || exit 1
 
     echo "Resolved altwheel config: $RESOLVED_YAML"
   fi
@@ -167,7 +174,9 @@ stage_flydsl_llvm() {
 # a private dependency (see its "The LLVM half is the CALLER's" note).
 stage_flydsl_wheel() {
   local ref tarball wheel
-  ref="$(flydsl_ref_from_pin "$AOTRITON_ROOT")" || exit 1
+  # The requirement the pin holds, as is: build_flydsl_wheel.sh reads origin,
+  # ref and commit from it.
+  ref="$(pin_line "$AOTRITON_ROOT/third_party/flydsl-compiler.txt")" || exit 1
 
   # The tarball THIS pin names, from the stamp the LLVM stage wrote, validated
   # against third_party/flydsl-llvm.txt's SHA. Not the newest on disk: a cache
@@ -186,7 +195,7 @@ stage_flydsl_wheel() {
   echo "Pre-building the FlyDSL wheel ${ref} for python ${PYVER} against $(basename "$tarball")"
   wheel="$(bash "$AOTRITON_ROOT/.ci/build_flydsl_wheel.sh" \
     --wheel_output_dir "$FLYDSL_WHEEL_DIR" \
-    --flydsl_commit "$ref" \
+    --flydsl "$ref" \
     --llvm_tarball "$tarball" \
     --python "$PYVER" \
     --version_suffix ".aotriton${aotriton_major}.${aotriton_minor}")"
