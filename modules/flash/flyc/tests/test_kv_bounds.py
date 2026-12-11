@@ -152,7 +152,12 @@ def _child_dq(case):
                              head_dim=head_dim,
                              dtype_str=dtype_str,
                              causal_type=0)
-    fn, _ = jit_arch.build(tuning_dq, ARCH, meta, DQ_VARIANTS[case["variant"]])
+    fn, _ = jit_arch.build(tuning_dq,
+                           ARCH,
+                           meta,
+                           DQ_VARIANTS[case["variant"]],
+                           max_seqlen_q=SEQLEN_Q,
+                           max_seqlen_k=sk)
     dtype = DTYPES[dtype_str]
     k, v, _hold = _guarded_kv(sk, head_dim, dtype, head_dim + sk)
     q = torch.randn(1, 1, SEQLEN_Q, head_dim, device="cuda", dtype=dtype)

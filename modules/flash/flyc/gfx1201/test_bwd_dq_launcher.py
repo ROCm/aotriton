@@ -50,7 +50,8 @@ def dq_fn():
                              head_dim=HEAD_DIM,
                              dtype_str="f16",
                              causal_type=3)
-    meta, knobs = tuning_dq.plan("gfx1201", meta)
+    # The calls below are 64 x 64; the per-call rules read the lengths.
+    meta, knobs = tuning_dq.plan("gfx1201", meta, max_seqlen_q=64, max_seqlen_k=64)
     return tuning_dq.builder("gfx1201", meta, knobs)
 
 
