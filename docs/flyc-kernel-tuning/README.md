@@ -40,7 +40,9 @@ layers:
    when=...)` rules over **runtime values**: some of the kernel's own `i32`
    arguments, declared with their integer ranges in the family's
    `RUNTIME_VALUES` (flash: `fmha_meta.py`, with `hdim_qk`, `max_seqlen_q`,
-   `max_seqlen_k`, `window_left`, `window_right`). `ati.derives` means a compile-time
+   `max_seqlen_k`, `window_left`, `window_right`, and `gqa_group`, the GQA ratio,
+   which is no kernel argument: C++ reads it through a context helper,
+   `flyc_gqa_group`). `ati.derives` means a compile-time
    override when stacked on a kernel, and a per-call rule when a tuning module
    yields it.
 

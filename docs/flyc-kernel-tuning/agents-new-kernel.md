@@ -46,8 +46,10 @@ AOTriton and giving it a tuned schedule. Rationale is in
   several rules with the same knob and value, each excluding the others' calls.
 - Runtime values: only names in the family's `RUNTIME_VALUES` (flash:
   `fmha_meta.py`; `hdim_qk`, `max_seqlen_q`, `max_seqlen_k`, `window_left`,
-  `window_right`). Each must be an `i32` `@ati.scalar` of every kernel that
-  reads it; adding one adds no build until a rule reads it.
+  `window_right`, `gqa_group`). Each must be an `i32` `@ati.scalar` of every
+  kernel that reads it, or, like `gqa_group` (the GQA ratio, no kernel
+  argument), wired to a C++ context helper (`flyc_gqa_group`); adding one adds
+  no build until a rule reads it.
 - Rules on the same knob must be disjoint; uncovered calls keep the
   per-functional value.
 - `aot_builds` runs `runtime_rules.verify`: overlapping or non-partitioning
