@@ -23,7 +23,7 @@ from dataclasses import asdict, fields
 
 import ati_bootstrap  # noqa: F401  (aotriton from this checkout)
 from aotriton.template_instantiation.ir import runtime_rules
-from fmha_meta import RUNTIME_VALUES
+from fmha_meta import CAUSAL_WINDOW_BOUNDS, RUNTIME_VALUES
 
 _ARCH_MODULES = {
     'gfx942': 'gfx942.tuning_fwd',
@@ -104,25 +104,44 @@ def aot_builds_in(table, arch, meta):
     return ((boxes, *one(overrides)) for boxes, overrides in found)
 
 
-def plan(arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_k=None):
+def plan(arch,
+         meta,
+         *,
+         overrides=None,
+         max_seqlen_q=None,
+         max_seqlen_k=None,
+         window_left=None,
+         window_right=None):
     """JIT: `(meta, knobs)` for calls with these runtime values.
 
     Rounds `meta`'s real head dims up the ladder (setting the tiles and
     `padded_head` AOT takes from the functional), then applies the rules
     matching the call: `hdim_qk` is `meta.head_dim`, the sequence lengths are
-    the call's maxima. `overrides` (dict or knobs) wins over the rules, so a
-    rule whose targets it pins is moot; any other rule reading a value not
-    passed raises.
+    the call's maxima, `window_left` / `window_right` the window bounds the
+    kernel receives (filled for causal types 0-2, whose bounds the type
+    fixes: `fmha_meta.CAUSAL_WINDOW_BOUNDS`). `overrides` (dict or knobs) wins
+    over the rules, so a rule whose targets it pins is moot; any other rule
+    reading a value not passed raises.
     """
     return plan_in(_ARCH_MODULES,
                    arch,
                    meta,
                    overrides=overrides,
                    max_seqlen_q=max_seqlen_q,
-                   max_seqlen_k=max_seqlen_k)
+                   max_seqlen_k=max_seqlen_k,
+                   window_left=window_left,
+                   window_right=window_right)
 
 
-def plan_in(table, arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_k=None):
+def plan_in(table,
+            arch,
+            meta,
+            *,
+            overrides=None,
+            max_seqlen_q=None,
+            max_seqlen_k=None,
+            window_left=None,
+            window_right=None):
     """`plan` for the kernel whose arch modules `table` names."""
     require_head_dim(meta)
     entry = arch_module(table, arch)
@@ -135,7 +154,18 @@ def plan_in(table, arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_
     user = {k: v for k, v in given.items() if v is not None}
     meta, _ = entry.entry_plan(meta, overrides=user or None)
     rules = [r for r in variants_in(table, arch, meta) if not runtime_rules.overrides(r).keys() <= user.keys()]
-    values = {'hdim_qk': meta.head_dim, 'max_seqlen_q': max_seqlen_q, 'max_seqlen_k': max_seqlen_k}
+    values = {
+        'hdim_qk': meta.head_dim,
+        'max_seqlen_q': max_seqlen_q,
+        'max_seqlen_k': max_seqlen_k,
+        'window_left': window_left,
+        'window_right': window_right,
+    }
+    # A call of causal type 0-2 hands the kernel bounds its type fixes.
+    if meta.causal_type in CAUSAL_WINDOW_BOUNDS:
+        for name, bound in zip(('window_left', 'window_right'), CAUSAL_WINDOW_BOUNDS[meta.causal_type]):
+            if values[name] is None:
+                values[name] = bound
     pins = runtime_rules.overrides_at(rules, values, RUNTIME_VALUES) | user
     return entry.entry_plan(meta, overrides=pins or None)
 

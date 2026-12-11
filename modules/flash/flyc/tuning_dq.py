@@ -30,7 +30,14 @@ def aot_builds(arch, meta):
     return aot_builds_in(_ARCH_MODULES, arch, meta)
 
 
-def plan(arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_k=None):
+def plan(arch,
+         meta,
+         *,
+         overrides=None,
+         max_seqlen_q=None,
+         max_seqlen_k=None,
+         window_left=None,
+         window_right=None):
     """JIT: `(meta, knobs)`, with `meta`'s real head dims rounded up the ladder
     and the per-call rules matching these runtime values applied (`tuning_fwd.plan`).
 
@@ -41,7 +48,9 @@ def plan(arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_k=None):
                    meta,
                    overrides=overrides,
                    max_seqlen_q=max_seqlen_q,
-                   max_seqlen_k=max_seqlen_k)
+                   max_seqlen_k=max_seqlen_k,
+                   window_left=window_left,
+                   window_right=window_right)
 
 
 def arches():

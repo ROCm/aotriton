@@ -85,8 +85,9 @@ def _regime(head_dim, head_dim_v, overrides):
 
 
 @functools.cache
-def _build(d, dv, dtype, causal_type, bias, dropout, num_heads, overrides=()):
-    """(launcher, regime) of the plan for real head dims (`d`, `dv`), `overrides` pinned."""
+def _build(d, dv, dtype, causal_type, bias, dropout, num_heads, overrides=(), **runtime):
+    """(launcher, regime) of the plan for real head dims (`d`, `dv`), `overrides`
+    pinned, for a call with these runtime values (`fmha.plan_runtime`)."""
     meta = FmhaInputMetadata(num_heads=num_heads,
                              block_dmodel=None,
                              head_dim=d,
@@ -95,7 +96,7 @@ def _build(d, dv, dtype, causal_type, bias, dropout, num_heads, overrides=()):
                              causal_type=causal_type,
                              bias=bias,
                              dropout=dropout)
-    meta, knobs = tuning_dkdv.plan("gfx1201", meta, overrides=dict(overrides) or None)
+    meta, knobs = tuning_dkdv.plan("gfx1201", meta, overrides=dict(overrides) or None, **runtime)
     if gfx1201_tuning_dkdv.body(knobs) == "narrow":
         regime = "narrow"
     else:
@@ -106,7 +107,11 @@ def _build(d, dv, dtype, causal_type, bias, dropout, num_heads, overrides=()):
 def _run(tag, key, regime, args, dk, dv, kwargs):
     """One launch of `key`'s build on NaN-filled dK and dV: the plan must have
     picked `regime`, and every owned element must be written."""
-    fn, got, _ = _build(*key)
+    runtime = fmha.plan_runtime(key[3],
+                                args[-1],
+                                kwargs.get("seqlen_k"),
+                                kwargs.get("window"))
+    fn, got, _ = _build(*key, **runtime)
     assert got == regime, f"{tag}: the plan builds the {got} regime, not {regime}"
     dk.fill_(float("nan"))
     dv.fill_(float("nan"))
@@ -424,8 +429,9 @@ def test_team_race():
         return _bits(dk).clone(), _bits(dv).clone()
 
     want = run(())
-    knobs = _build(hd, hd, "bf16", 0, False, False, h, (("block_m", 32),))[2]
-    assert knobs.block_m == 32 and _build(hd, hd, "bf16", 0, False, False, h, ())[2].block_m == 16
+    runtime = fmha.plan_runtime(0, s)
+    knobs = _build(hd, hd, "bf16", 0, False, False, h, (("block_m", 32),), **runtime)[2]
+    assert knobs.block_m == 32 and _build(hd, hd, "bf16", 0, False, False, h, (), **runtime)[2].block_m == 16
     for z in range(b):
         for i in range(h):
             ref_dk, ref_dv = refs[z * h + i]

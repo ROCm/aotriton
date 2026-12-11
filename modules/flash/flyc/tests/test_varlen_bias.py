@@ -138,8 +138,8 @@ def _expect(request, test, case, pass_name):
 
 @functools.cache
 def _build(pass_name, build, runtime=()):
-    """`runtime`: the call's `(name, value)` runtime values, for the forward's
-    per-call rules (a tuple, so the build cache can key on it)."""
+    """`runtime`: the call's `(name, value)` runtime values, for the per-call
+    rules (`abi.plan_runtime`; a tuple, so the build cache can key on it)."""
     head_dim, dtype_str = BUILDS[build]
     meta = FmhaInputMetadata(num_heads=NUM_HEADS,
                              num_kv_heads=NUM_KV_HEADS,
@@ -301,9 +301,10 @@ def _close(got, want, dtype_str, what, floor=1.0):
     assert err <= TOL[dtype_str] * scale, f"{what}: max abs error {err:.3e} against scale {scale:.3e}"
 
 
-def _forward_fn(build, pb):
+def _fn(pass_name, build, pb):
+    """`pass_name`'s build for `pb`'s call."""
     _, max_seqlen_q, kw = pb.call_args()
-    return _build("fwd", build, runtime=(("max_seqlen_q", max_seqlen_q), ("max_seqlen_k", kw["seqlen_k"])))
+    return _build(pass_name, build, runtime=tuple(abi.plan_runtime(CAUSAL_NONE, max_seqlen_q, kw["seqlen_k"]).items()))
 
 
 def _run_fwd(fn, pb, sm_scale, bias):
@@ -394,7 +395,7 @@ def test_bias(request, pass_name, build, case):
     label = f"{pass_name} {build} {case}"
 
     if pass_name == "fwd":
-        out, lse = _run_fwd(_forward_fn(build, pb), pb, sm_scale, pb.bias)
+        out, lse = _run_fwd(_fn("fwd", build, pb), pb, sm_scale, pb.bias)
         for z, ref in enumerate(refs):
             _close(pb.seq(out, z), ref.o, dtype_str, f"{label} seq {z} O")
             err = (pb.rows(lse, z).double() - ref.lse).abs().max().item()
@@ -402,7 +403,7 @@ def test_bias(request, pass_name, build, case):
         return
 
     lse, delta = _row_inputs(pb, refs)
-    fn = _build(pass_name, build)
+    fn = _fn(pass_name, build, pb)
     if pass_name == "dq":
         dbias = _dbias_like(pb)
         dq = _run_dq(fn, pb, sm_scale, pb.bias, dbias, lse, delta)
@@ -434,7 +435,7 @@ def test_db_shared_zero_stride_refused(request, layout, axis):
     leaf[axis] = 1
     dbias = _zeros_in(leaf, 2 * math.prod(full), pb.q.dtype).expand(full)
     with pytest.raises(ValueError, match=f"stride 0 on axis {axis}"):
-        _run_dq(_build("dq", build), pb, 1.0 / math.sqrt(head_dim), pb.bias, dbias, lse, delta)
+        _run_dq(_fn("dq", build, pb), pb, 1.0 / math.sqrt(head_dim), pb.bias, dbias, lse, delta)
 
 
 @pytest.mark.parametrize("pass_name", list(PASSES))
@@ -455,12 +456,12 @@ def test_bias_shape_refused(request, shape, pass_name):
     lse, delta = pb.row_tensor(0.0), pb.row_tensor(0.0)
     with pytest.raises(ValueError, match="num_seqs"):
         if pass_name == "fwd":
-            _run_fwd(_forward_fn(build, pb), pb, sm_scale, bad)
+            _run_fwd(_fn("fwd", build, pb), pb, sm_scale, bad)
         elif pass_name == "dq":
             room = 2 * pb.num_seqs * NUM_HEADS * pb.max_q * pb.max_k
-            _run_dq(_build("dq", build), pb, sm_scale, bad, _zeros_in(bad.shape, room, bad.dtype), lse, delta)
+            _run_dq(_fn("dq", build, pb), pb, sm_scale, bad, _zeros_in(bad.shape, room, bad.dtype), lse, delta)
         else:
-            _run_dkdv(_build("dkdv", build), pb, sm_scale, bad, lse, delta)
+            _run_dkdv(_fn("dkdv", build, pb), pb, sm_scale, bad, lse, delta)
 
 
 if __name__ == "__main__":

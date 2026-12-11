@@ -69,12 +69,12 @@ def main():
                              dtype_str=a.dtype,
                              causal_type=2 if a.causal else 0,
                              bias=a.bias)
-    # The forward's per-call rules read the lengths; the backward's take none.
-    runtime = dict(max_seqlen_q=a.seqlen, max_seqlen_k=sk) if a.kernel == 'fwd' else {}
+    # The per-call rules read the lengths.
     meta, knobs = dispatcher.plan(arch,
                                   meta,
                                   overrides=json.loads(a.overrides) if a.overrides else None,
-                                  **runtime)
+                                  max_seqlen_q=a.seqlen,
+                                  max_seqlen_k=sk)
     if a.overrides:
         print(knobs)
     if a.builder:

@@ -107,10 +107,15 @@ def _shape_id(s):
     return f"q{s[0]}_k{s[1]}"
 
 
+def _runtime(causal_type, max_seqlen_q, kw):
+    """The call's runtime values as `_build` keys them."""
+    return tuple(abi.plan_runtime(causal_type, max_seqlen_q, kw["seqlen_k"], kw.get("window")).items())
+
+
 @functools.cache
 def _build(pass_name, build, causal_type, bias, dropout, runtime=()):
     """`runtime`: the call's `(name, value)` runtime values, for the per-call
-    rules (a tuple, so the build cache can key on it)."""
+    rules (`abi.plan_runtime`; a tuple, so the build cache can key on it)."""
     head_dim, dtype_str = BUILDS[build]
     meta = FmhaInputMetadata(num_heads=NUM_HEADS,
                              block_dmodel=None,
@@ -357,7 +362,7 @@ def _run(pass_name, build, pb, causal_type, label):
                  causal_type,
                  bias,
                  pb.dropout,
-                 runtime=(("max_seqlen_q", max_seqlen_q), ("max_seqlen_k", kw["seqlen_k"])))
+                 runtime=_runtime(causal_type, max_seqlen_q, kw))
     keeps = _keep_masks(fwd, pb, sm_scale) if pb.dropout else [None] * pb.num_seqs
     refs = [_reference(pb, z, sm_scale, keeps[z]) for z in range(pb.num_seqs)]
     if pb.dropout:
@@ -390,12 +395,7 @@ def _run(pass_name, build, pb, causal_type, label):
         pb.rows(delta, z).copy_(ref.delta)
     batch, seqlen_q, kw = pb.call_args()
     kw.update(_dropout_args(pb.dropout))
-    fn = _build(pass_name,
-                build,
-                causal_type,
-                bias,
-                pb.dropout,
-                runtime=(("max_seqlen_q", seqlen_q), ("max_seqlen_k", kw["seqlen_k"])))
+    fn = _build(pass_name, build, causal_type, bias, pb.dropout, runtime=_runtime(causal_type, seqlen_q, kw))
     if bias:
         kw["bias"] = pb.bias
     if pass_name == "dq":

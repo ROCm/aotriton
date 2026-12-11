@@ -97,6 +97,7 @@ __all__ = [
     "prep_tensors",
     "lse_args",
     "window_args",
+    "plan_runtime",
     "bias_args",
     "check_score_tensor",
     "dropout_args",
@@ -1210,6 +1211,20 @@ def window_args(causal_type, host_causal_type, window, seqlen_q, seqlen_k):
             )
         wl, wr = window
     return int(wl), int(wr)
+
+
+def plan_runtime(causal_type, seqlen_q, seqlen_k=None, window=None):
+    """The runtime values `tuning_<kernel>.plan` reads for a call, as keywords:
+    its maximum sequence lengths and the window bounds the kernel receives
+    (`window_args`; a causal call's are its sentinels), so a JIT caller plans
+    the build AOT's selector would pick for the same call.
+
+    `causal_type` is the caller's (0-3), `seqlen_q`/`seqlen_k` the launch's
+    (`seqlen_k` defaults to `seqlen_q`, as in the launchers).
+    """
+    seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
+    wl, wr = window_args(0 if causal_type == 0 else 3, causal_type, window, seqlen_q, seqlen_k)
+    return dict(max_seqlen_q=int(seqlen_q), max_seqlen_k=int(seqlen_k), window_left=wl, window_right=wr)
 
 
 def u64_scalar(value, device, stream=None):

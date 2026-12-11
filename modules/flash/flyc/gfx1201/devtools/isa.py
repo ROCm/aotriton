@@ -45,6 +45,9 @@ FLYC = os.path.dirname(os.path.dirname(HERE))
 # The ladders: the forward's and dQ's, and dK/dV's (which adds 320 and 448).
 HEAD_DIMS = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 384, 512)
 DKDV_HEAD_DIMS = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512)
+# The sequence lengths a build is planned for: long enough that no per-call
+# rule for short sequences applies, so each entry is its functional's own build.
+PLAN_SEQLEN = 8192
 
 # (name, causal_type, bias, dropout, padded): the features that change a build.
 FEATURES = (
@@ -236,7 +239,15 @@ def run_one(flyc, b):
                              causal_type=b['causal_type'],
                              bias=b['bias'],
                              dropout=b['dropout'])
-    meta, knobs = dispatcher.plan('gfx1201', meta, overrides=b.get('overrides') or None)
+    # Planned for long sequences (`PLAN_SEQLEN`), whatever length the launch
+    # below has. An older tree's `plan` may take no runtime values.
+    import inspect
+    runtime = dict(max_seqlen_q=PLAN_SEQLEN, max_seqlen_k=PLAN_SEQLEN)
+    takes = inspect.signature(dispatcher.plan).parameters
+    meta, knobs = dispatcher.plan('gfx1201',
+                                  meta,
+                                  overrides=b.get('overrides') or None,
+                                  **{k: v for k, v in runtime.items() if k in takes})
     fn = dispatcher.builder('gfx1201', meta, knobs)
     dt = torch.bfloat16 if b['dtype'] == 'bf16' else torch.float16
     s = 64

@@ -33,6 +33,7 @@ this compares what the kernels compute.
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import subprocess
@@ -95,10 +96,24 @@ def run_case(b, out):
                              causal_type=b['causal_type'],
                              bias=b['bias'],
                              dropout=b['dropout'])
-    meta, knobs = dispatcher.plan('gfx1201', meta, overrides=b.get('overrides') or None)
+    folded = bool((b.get('overrides') or {}).get('strides_constexpr'))
+    # The call's runtime values, for the per-call rules.
+    if b.get('varlen'):
+        plan_q, plan_k = max(a for a, _ in SEQS), max(c for _, c in SEQS)
+    else:
+        plan_q, plan_k = SQ, SQ if folded else SK
+    # A causal type fixes its window bounds (`plan` fills them); a window case
+    # has its own. An older tree's `plan` may take fewer values (`--flyc`).
+    runtime = dict(max_seqlen_q=plan_q, max_seqlen_k=plan_k)
+    if b.get('window'):
+        runtime.update(window_left=b['window'][0], window_right=b['window'][1])
+    takes = inspect.signature(dispatcher.plan).parameters
+    meta, knobs = dispatcher.plan('gfx1201',
+                                  meta,
+                                  overrides=b.get('overrides') or None,
+                                  **{k: v for k, v in runtime.items() if k in takes})
     fn = dispatcher.builder('gfx1201', meta, knobs)
     dt = torch.bfloat16 if b['dtype'] == 'bf16' else torch.float16
-    folded = bool((b.get('overrides') or {}).get('strides_constexpr'))
     hk = H if folded else HK
     gen = torch.Generator(device='cuda')
     gen.manual_seed(int(hashlib.sha256(case_name(b).encode()).hexdigest()[:15], 16))

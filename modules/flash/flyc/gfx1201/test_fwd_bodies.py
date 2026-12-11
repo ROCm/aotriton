@@ -51,6 +51,7 @@ from .jit_common import (  # noqa: F401
     varlen_batch,
 )
 
+import fmha_utils as fmha  # noqa: E402
 import tuning_fwd  # noqa: E402
 from fmha_meta import FmhaInputMetadata  # noqa: E402
 
@@ -67,9 +68,10 @@ ALL_HEAD_DIMS = tuple(BODY_OF)
 
 
 @functools.cache
-def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=(), head_dim_v=None):
+def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=(), head_dim_v=None, **runtime):
     """(launcher, body, tile) of the plan for real head dim `d` (and V/O width
-    `head_dim_v`), with `overrides` pinned."""
+    `head_dim_v`), with `overrides` pinned, for a call with these runtime
+    values (`fmha.plan_runtime`)."""
     meta = FmhaInputMetadata(num_heads=num_heads,
                              block_dmodel=None,
                              head_dim=d,
@@ -78,7 +80,7 @@ def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=(), head_d
                              causal_type=causal_type,
                              bias=bias,
                              dropout=dropout)
-    meta, knobs = tuning_fwd.plan("gfx1201", meta, overrides=dict(overrides) or None)
+    meta, knobs = tuning_fwd.plan("gfx1201", meta, overrides=dict(overrides) or None, **runtime)
     return (tuning_fwd.builder("gfx1201", meta, knobs),
             gfx1201_tuning_fwd.body(meta, knobs),
             meta.block_dmodel)
@@ -87,7 +89,11 @@ def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=(), head_d
 def _run(tag, key, body, args, out, lse, owned_o=None, **kwargs):
     """One launch of `key`'s build on NaN-filled O and LSE: the plan must have
     picked `body`, and every owned element must be written."""
-    fn, got_body, _ = _build(*key)
+    runtime = fmha.plan_runtime(key[2],
+                                args[-1],
+                                kwargs.get("seqlen_k"),
+                                kwargs.get("window"))
+    fn, got_body, _ = _build(*key, **runtime)
     assert got_body == body, f"{tag}: the plan picks the {got_body} body, not {body}"
     out.fill_(float("nan"))
     if lse is not None:
@@ -168,7 +174,8 @@ def test_off_ladder(d, feature):
     argument), NaN slack, several shapes of masking."""
     causal_type, bias, dropout = feature
     head_dim = next(hd for hd, ds in OFF_LADDER.items() if d in ds)
-    assert _build(d, "bf16", causal_type, bias, dropout, 4)[2] == head_dim
+    runtime = fmha.plan_runtime(causal_type, 128)
+    assert _build(d, "bf16", causal_type, bias, dropout, 4, **runtime)[2] == head_dim
     _dense(BODY_OF[head_dim], d, "bf16", causal_type, None, bias, dropout, True, SHAPES[causal_type == 2])
 
 

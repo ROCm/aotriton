@@ -63,8 +63,9 @@ HEAD_DIMS = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 384, 512)
 
 
 @functools.cache
-def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=()):
-    """(launcher, knobs) of the plan for real head dim `d`, `overrides` pinned."""
+def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=(), **runtime):
+    """(launcher, knobs) of the plan for real head dim `d`, `overrides` pinned,
+    for a call with these runtime values (`fmha.plan_runtime`)."""
     meta = FmhaInputMetadata(num_heads=num_heads,
                              block_dmodel=None,
                              head_dim=d,
@@ -72,7 +73,7 @@ def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=()):
                              causal_type=causal_type,
                              bias=bias,
                              dropout=dropout)
-    meta, knobs = tuning_dq.plan("gfx1201", meta, overrides=dict(overrides) or None)
+    meta, knobs = tuning_dq.plan("gfx1201", meta, overrides=dict(overrides) or None, **runtime)
     return tuning_dq.builder("gfx1201", meta, knobs), knobs, meta.block_dmodel
 
 
@@ -80,7 +81,11 @@ def _run(tag, key, args, dq, dbias, kwargs, db_owned=None):
     """One launch on NaN-filled dQ and dB; every owned element written. `db_owned`
     lists the blocks of dB (index tuples) a varlen launch owns: each sequence's
     slot, its local rows and columns."""
-    fn = _build(*key)[0]
+    runtime = fmha.plan_runtime(key[2],
+                                args[-1],
+                                kwargs.get("seqlen_k"),
+                                kwargs.get("window"))
+    fn = _build(*key, **runtime)[0]
     dq.fill_(float("nan"))
     if dbias is not None:
         dbias.fill_(float("nan"))

@@ -22,13 +22,30 @@ CAUSAL_WINDOW = 3
 # tuning module's `variants`), each with the range of the C++ value it is wired
 # to: every value C++ can hold must select a build. Named after the kernels'
 # own i32 scalar arguments, whose `@ati.scalar(..., wires_to=...)` tells the
-# code generator where C++ reads each: the call's Q/K head dim and its maximum
-# sequence lengths.
+# code generator where C++ reads each: the call's Q/K head dim, its maximum
+# sequence lengths, and its window bounds. A window-build call (CAUSAL_TYPE 3)
+# carries a numeric window there, or for causal the negative sentinels
+# (`fmha_utils.CAUSAL_SENTINEL`); a rule on the window's width tests
+# `ge(..., 0)` to leave causal alone. A value no rule reads adds no build.
 _INT32 = (-2**31, 2**31 - 1)
+
+# The window bounds a call of each causal type but 3 hands the kernel, fixed
+# by the type: (0, 0) unmasked, the sentinels for causal (`fmha_utils.window_args`,
+# whose WINDOW_TOPLEFT / WINDOW_BOTRIGHT these equal). `plan` fills
+# `window_left` / `window_right` from here when the caller gives none; a window
+# call (3) has to give its own.
+CAUSAL_WINDOW_BOUNDS = {
+    CAUSAL_NONE: (0, 0),
+    CAUSAL_TOP_LEFT: (-2147483647, -2147483647),
+    CAUSAL_BOTTOM_RIGHT: (-2147483646, -2147483646),
+}
+
 RUNTIME_VALUES = {
     'hdim_qk': _INT32,
     'max_seqlen_q': _INT32,
     'max_seqlen_k': _INT32,
+    'window_left': _INT32,
+    'window_right': _INT32,
 }
 
 
