@@ -48,6 +48,13 @@ FlycAttnFwdContext::flyc_dropout_scale() const {
   return flyc_dropout_scale_of(params->ENABLE_DROPOUT, params->dropout_p);
 }
 
+// The call's GQA ratio, a runtime value the per-call rules read (it is not a
+// kernel argument; see flyc_attn_fwd.py).
+int32_t
+FlycAttnFwdContext::flyc_gqa_group() const {
+  return params->Num_head_k > 0 ? params->Num_head_q / params->Num_head_k : 0;
+}
+
 // Rounds from the TRUE head dims (params->Hdim_qk /
 // Hdim_vo), not from params->BLOCK_DMODEL -- that field already holds the
 // OPERATOR's (Triton) rounding from attn_fwd.cc's own binning site, and

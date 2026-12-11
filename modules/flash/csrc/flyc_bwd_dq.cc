@@ -45,6 +45,12 @@ FlycBwdDqContext::flyc_dropout_scale() const {
   return flyc_dropout_scale_of(params->ENABLE_DROPOUT, params->dropout_p);
 }
 
+// The call's GQA ratio, for the per-call rules; see flyc_attn_fwd.cc.
+int32_t
+FlycBwdDqContext::flyc_gqa_group() const {
+  return params->num_head_k > 0 ? params->num_head_q / params->num_head_k : 0;
+}
+
 // See flyc_attn_fwd.cc for the full rationale (same
 // mechanism: round the TRUE head dims against this kernel's own compiled
 // ladder, not against params->BLOCK_DMODEL, which already holds the

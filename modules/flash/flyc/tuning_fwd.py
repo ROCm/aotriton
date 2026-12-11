@@ -111,7 +111,8 @@ def plan(arch,
          max_seqlen_q=None,
          max_seqlen_k=None,
          window_left=None,
-         window_right=None):
+         window_right=None,
+         gqa_group=None):
     """JIT: `(meta, knobs)` for calls with these runtime values.
 
     Rounds `meta`'s real head dims up the ladder (setting the tiles and
@@ -119,7 +120,8 @@ def plan(arch,
     matching the call: `hdim_qk` is `meta.head_dim`, the sequence lengths are
     the call's maxima, `window_left` / `window_right` the window bounds the
     kernel receives (filled for causal types 0-2, whose bounds the type
-    fixes: `fmha_meta.CAUSAL_WINDOW_BOUNDS`). `overrides` (dict or knobs) wins
+    fixes: `fmha_meta.CAUSAL_WINDOW_BOUNDS`), `gqa_group` the GQA ratio
+    (default: `meta.num_heads // meta.num_kv_heads`). `overrides` (dict or knobs) wins
     over the rules, so a rule whose targets it pins is moot; any other rule
     reading a value not passed raises.
     """
@@ -130,7 +132,15 @@ def plan(arch,
                    max_seqlen_q=max_seqlen_q,
                    max_seqlen_k=max_seqlen_k,
                    window_left=window_left,
-                   window_right=window_right)
+                   window_right=window_right,
+                   gqa_group=gqa_group)
+
+
+def contains_value(found_box, name, value):
+    """Whether a rule's box admits `value` for runtime value `name` (any, if it
+    does not read it)."""
+    lo, hi = found_box.get(name, (value, value))
+    return lo <= value <= hi
 
 
 def plan_in(table,
@@ -141,7 +151,8 @@ def plan_in(table,
             max_seqlen_q=None,
             max_seqlen_k=None,
             window_left=None,
-            window_right=None):
+            window_right=None,
+            gqa_group=None):
     """`plan` for the kernel whose arch modules `table` names."""
     require_head_dim(meta)
     entry = arch_module(table, arch)
@@ -160,7 +171,14 @@ def plan_in(table,
         'max_seqlen_k': max_seqlen_k,
         'window_left': window_left,
         'window_right': window_right,
+        # The GQA ratio, from the metadata's head counts unless the call gives it.
+        'gqa_group': meta.num_heads // meta.num_kv_heads if gqa_group is None else gqa_group,
     }
+    # A rule for another GQA ratio holds for no call with this one: dropped, it
+    # asks for no other value (an MHA call needs no sequence length for the
+    # packing rules).
+    rules = [r for r in rules
+             if contains_value(runtime_rules.box(r, RUNTIME_VALUES), 'gqa_group', values['gqa_group'])]
     # A call of causal type 0-2 hands the kernel bounds its type fixes.
     if meta.causal_type in CAUSAL_WINDOW_BOUNDS:
         for name, bound in zip(('window_left', 'window_right'), CAUSAL_WINDOW_BOUNDS[meta.causal_type]):

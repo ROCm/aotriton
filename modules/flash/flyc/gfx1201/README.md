@@ -47,7 +47,7 @@ body). Each body asserts against the knobs it does not build.
 
 Each `tuning_*.py` has a `variants(meta)`: `ati.derives` rules that pick knobs
 by the call's runtime values (`fmha_meta.RUNTIME_VALUES`: `max_seqlen_q`,
-`max_seqlen_k`, `window_left`, `window_right`, `hdim_qk`), as gfx950's
+`max_seqlen_k`, `window_left`, `window_right`, `hdim_qk`, `gqa_group`), as gfx950's
 forward does (`docs/flyc-kernel-tuning/`). AOT compiles one image per distinct
 override set of a functional and the C++ selector picks one per call; JIT's
 `tuning_<k>.plan(..., max_seqlen_q=..., ...)` applies the same rules

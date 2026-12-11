@@ -27,6 +27,13 @@ CAUSAL_WINDOW = 3
 # carries a numeric window there, or for causal the negative sentinels
 # (`fmha_utils.CAUSAL_SENTINEL`); a rule on the window's width tests
 # `ge(..., 0)` to leave causal alone. A value no rule reads adds no build.
+#
+# One value is not a kernel argument: `gqa_group`, the call's GQA ratio
+# `num_head_q / num_head_k` (gfx1201's head packing needs a multiple of its
+# heads per block). The descriptions declare it as an i32 scalar the kernels do
+# not take, wired to a context helper (`flyc_gqa_group`), so the selector reads
+# it like the others; JIT derives it from the metadata's head counts unless the
+# call passes it (`tuning_fwd.plan_in`).
 _INT32 = (-2**31, 2**31 - 1)
 
 # The window bounds a call of each causal type but 3 hands the kernel, fixed
@@ -46,6 +53,7 @@ RUNTIME_VALUES = {
     'max_seqlen_k': _INT32,
     'window_left': _INT32,
     'window_right': _INT32,
+    'gqa_group': _INT32,
 }
 
 
