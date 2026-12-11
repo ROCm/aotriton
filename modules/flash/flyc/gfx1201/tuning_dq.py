@@ -708,6 +708,58 @@ _SHORT_Q_NUM_WAVES: dict[tuple[int, bool], tuple[int, int]] = {
 }
 
 
+# GQA head packing (`q_heads_per_block`) by `max_seqlen_q` and the GQA ratio:
+# (head_dim, causal) -> {ratio: ((largest max_seqlen_q, q heads per block),
+# ...)}, the forward's `_GQA_PACKING` form, from the same sweep by the same
+# tier rule. The wave count stays the per-functional one (no short-Q wave rule
+# at these head dims). Geomean / worst cell at Sq 16 and at the last bound:
+#
+#   head_dim causal ratio  tiers (Sq <= bound: q heads)   Sq 16        bound
+#   64       no     2/4/8  64: 2/4/8                      1.76-4.51    1.43-1.57 / 0.99
+#   64       yes    2      1024: 2                        1.79 / 1.38  1.04 / 1.00
+#   64       yes    4      128: 4, 2048: 2                2.93 / 1.70  1.03 / 1.00
+#   64       yes    8      128: 8, 1024: 2                4.49 / 1.88  1.04 / 1.00
+#   128      no     2/4/8  64: 2/4/8                      1.76-4.37    1.42-1.55 / 0.99
+#   128      yes    2/4/8  128: 2/4/8                     1.76-4.43    1.11-1.21 / 1.00
+#   192      no     2/4/8  128: 2/4/8                     1.82-5.78    1.74-1.78 / 1.31
+#   192      yes    2/4    4096: 2/4                      1.82-3.31    1.04-1.07 / 0.99
+#   192      yes    8      2048: 8, 4096: 4               5.68 / 3.31  1.07 / 1.01
+#   224      no     2      32: 2                          1.84 / 1.44  1.82 / 1.43
+#   224      no     4/8    128: 4/8                       3.39-6.03    1.62-1.74 / 0.98
+#   224      yes    2      8192: 2                        1.80 / 1.31  1.05 / 1.02
+#   224      yes    4      4096: 4                        3.39 / 2.31  1.07 / 1.01
+#   224      yes    8      2048: 8, 4096: 4               5.77 / 2.39  1.07 / 1.04
+#   256      no     2/4/8  32: 2/4/4                      1.22-2.60    1.19-1.58 / 0.99
+#   256      yes    2/4/8  64: 2/4/4                      1.22-2.60    1.06-1.12 / 0.99
+#
+# The before/after run (interleaved, the 128-wide window too) cut the 192
+# and 224 tiers that reached 8192 at 4096, where 8192 measured 1.00 (224 at
+# ratio 2 stays: 1.04). Over its 2480 changed dQ cells: 18 under 0.99, none
+# under 0.983, at Sk <= 256 (Sq 64 at 256, Sq >= 4096 rows that see no key)
+# or Sk 128 at Sq 256-1024 (hd 64 causal).
+#
+# 256 (8 waves over 2 head-dim shards: 4 Q row sub-tiles) packs at most 4
+# heads. Banded blocks keep gaining past a short Sq (192 and 224 to 4096-8192):
+# a smaller per-head row tile at the same wave count.
+_GQA_PACKING: dict[tuple[int, bool], dict[int, tuple[tuple[int, int], ...]]] = {
+    (64, False): {2: ((64, 2),), 4: ((64, 4),), 8: ((64, 8),)},
+    (64, True): {2: ((1024, 2),), 4: ((128, 4), (2048, 2)), 8: ((128, 8), (1024, 2))},
+    (128, False): {2: ((64, 2),), 4: ((64, 4),), 8: ((64, 8),)},
+    (128, True): {2: ((128, 2),), 4: ((128, 4),), 8: ((128, 8),)},
+    (192, False): {2: ((128, 2),), 4: ((128, 4),), 8: ((128, 8),)},
+    (192, True): {2: ((4096, 2),), 4: ((4096, 4),), 8: ((2048, 8), (4096, 4))},
+    (224, False): {2: ((32, 2),), 4: ((128, 4),), 8: ((128, 8),)},
+    (224, True): {2: ((8192, 2),), 4: ((4096, 4),), 8: ((2048, 8), (4096, 4))},
+    (256, False): {2: ((32, 2),), 4: ((32, 4),), 8: ((32, 4),)},
+    (256, True): {2: ((64, 2),), 4: ((64, 4),), 8: ((64, 4),)},
+}
+
+
+# The forward's `RULE_GEOMETRY`: a call that pins the block's rows, waves or
+# shards keeps one head per block.
+RULE_GEOMETRY = {'q_heads_per_block': frozenset({'block_m', 'num_waves', 'shards'})}
+
+
 def variants(meta: FmhaInputMetadata):
     """The per-call rules of `meta`'s functional."""
     if meta.bias or meta.dropout:
@@ -716,6 +768,10 @@ def variants(meta: FmhaInputMetadata):
     if rule:
         bound, waves = rule
         yield ati.derives('num_waves', to=waves, when=ati.le('max_seqlen_q', bound))
+    packing = _GQA_PACKING.get((meta.block_dmodel, meta.causal))
+    if packing:
+        from .tuning_fwd import gqa_packing_rules
+        yield from gqa_packing_rules(packing)
 
 
 # Unified entry (flyc/tuning_dq.py): the shared metadata.

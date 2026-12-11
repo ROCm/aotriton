@@ -706,6 +706,88 @@ _WINDOW_BLOCK_M: dict[int, tuple[int, int]] = {
 }
 
 
+# GQA head packing (`q_heads_per_block`) by `max_seqlen_q` and the GQA ratio
+# (`gqa_group`): (head_dim, mask) -> {ratio: ((largest max_seqlen_q, q heads
+# per block), ...)}, tiers in Sq order. BLOCK_M stays what the other rules
+# make it (`_SHORT_Q_BLOCK_M`), so the wave count does not move: a block packs
+# q heads of BLOCK_M / q rows each and reads each K/V tile once for them.
+#
+# At short Sq a one-head block idles most of its rows; packing fills them. It
+# is the only short-Sq route at 224 and 256, whose smaller blocks spill (BLOCK_M
+# 256, 16 waves: each thread's share of the cooperative K/V loads). From the
+# GQA sweep (2026-12-09, `coverage_space.gqa_groups`: bf16, Hq 16, Sq x Sk
+# 16..8192, packed and unpacked interleaved): per Sq, the packing with the best
+# geomean over Sk, kept while it clears 3% with no cell under 0.98 (the
+# previous tier's packing kept where within 3% of the best). Geomean / worst
+# cell at Sq 16 and at the last tier's bound, packed over unpacked:
+#
+#   head_dim mask   ratio  tiers (Sq <= bound: q heads)   Sq 16        bound
+#   64       none   2/4/8  64: 2/4/8                      1.69-4.49    1.37-1.56 / 0.98
+#   64       causal 2/4/8  1024: 2/4/8                    1.72-4.60    1.05-1.10 / 0.98
+#   128      none   2      64: 2                          1.54 / 1.28  1.31 / 0.98
+#   128      none   4/8    32: 4/8                        2.57-4.10    2.14-2.59 / 1.07
+#   128      causal 2/4    128: 2/4                       1.56-2.65    1.09-1.16 / 1.01
+#   128      causal 8      256: 8                         4.16 / 2.08  1.08 / 1.00
+#   192      none   2/4/8  32: 2/4/8                      1.54-4.05    1.37-2.61 / 1.03
+#   192      causal 2      32: 2                          1.55 / 1.46  1.38 / 1.03
+#   192      causal 4      512: 4, 1024: 2                2.63 / 1.89  1.04 / 1.00
+#   192      causal 8      256: 8, 512: 4, 1024: 2        4.06 / 2.15  1.04 / 1.01
+#   224      none   2/8    64: 2/8                        1.84-6.20    1.70-2.92 / 1.24
+#   224      none   4      128: 4                         3.49 / 2.89  1.62 / 0.99
+#   224      causal 2      4096: 2                        1.87 / 1.69  1.04 / 1.00
+#   224      causal 4      4096: 4                        3.54 / 3.04  1.05 / 0.99
+#   224      causal 8      2048: 8, 4096: 4               6.15 / 4.00  1.05 / 0.99
+#   256      none   2      32: 2                          1.87 / 1.66  1.92 / 1.54
+#   256      none   4/8    128: 4/8                       3.52-6.32    1.63-1.67 / 0.99
+#   256      causal 2      32: 2                          1.86 / 1.61  1.94 / 1.79
+#   256      causal 4      2048: 4                        3.52 / 2.89  1.06 / 0.98
+#   256      causal 8      512: 8, 2048: 4                6.41 / 4.08  1.07 / 1.00
+#
+# The before/after run (packed against `q_heads_per_block` 1, interleaved, the
+# 128-wide window too) cut the 224 causal tiers at 4096: at 8192 they were
+# 1.00-1.02. Over its 2380 changed forward cells: 24 under 0.99, none under
+# 0.976, all Sk <= 32 at Sq 64 (ratio 2, 64 and 128) or Sk 256 under Sq >=
+# 2048 (rows that see no key).
+#
+# (causal: bottom-right; the window build shares the rules.) Banded blocks keep
+# gaining past a short Sq, as from the smaller per-head row tile a BLOCK_M rule
+# would give, without the spills of fewer waves. Head dims not swept (48, 80,
+# 96, 160) do not pack, nor do the narrow and sharded bodies (16, 32, 384,
+# 512), which build no packing.
+_GQA_PACKING: dict[tuple[int, str], dict[int, tuple[tuple[int, int], ...]]] = {
+    (64, "none"): {2: ((64, 2),), 4: ((64, 4),), 8: ((64, 8),)},
+    (64, "causal"): {2: ((1024, 2),), 4: ((1024, 4),), 8: ((1024, 8),)},
+    (128, "none"): {2: ((64, 2),), 4: ((32, 4),), 8: ((32, 8),)},
+    (128, "causal"): {2: ((128, 2),), 4: ((128, 4),), 8: ((256, 8),)},
+    (192, "none"): {2: ((32, 2),), 4: ((32, 4),), 8: ((32, 8),)},
+    (192, "causal"): {2: ((32, 2),), 4: ((512, 4), (1024, 2)), 8: ((256, 8), (512, 4), (1024, 2))},
+    (224, "none"): {2: ((64, 2),), 4: ((128, 4),), 8: ((64, 8),)},
+    (224, "causal"): {2: ((4096, 2),), 4: ((4096, 4),), 8: ((2048, 8), (4096, 4))},
+    (256, "none"): {2: ((32, 2),), 4: ((128, 4),), 8: ((128, 8),)},
+    (256, "causal"): {2: ((32, 2),), 4: ((2048, 4),), 8: ((512, 8), (2048, 4))},
+}
+
+
+# GQA head packing splits the block's waves over its heads, so its rules hold
+# on the geometry they were measured with: a call that pins the block's rows,
+# row sub-tiles or shards keeps one head per block (`tuning_fwd.plan_in`).
+RULE_GEOMETRY = {'q_heads_per_block': frozenset({'block_m', 'row_subtiles', 'shards'})}
+
+
+def gqa_packing_rules(table):
+    """The `ati.derives` rules of a `_GQA_PACKING` row: `q_heads_per_block` by
+    the GQA ratio (exactly: a block's heads must share a KV head) and
+    `max_seqlen_q`, one per tier."""
+    for ratio, tiers in sorted(table.items()):
+        lo = 0
+        for bound, q_heads in tiers:
+            when = (ati.eq('gqa_group', ratio), ati.le('max_seqlen_q', bound))
+            if lo:
+                when = when + (ati.gt('max_seqlen_q', lo),)
+            yield ati.derives('q_heads_per_block', to=q_heads, when=when)
+            lo = bound
+
+
 def _mask(meta: FmhaInputMetadata) -> str | None:
     """The rule tables' mask key; None for a functional the tables do not cover."""
     if meta.dropout:
@@ -735,6 +817,8 @@ def variants(meta: FmhaInputMetadata):
     if key in _SHORT_K_BLOCK_N:
         bound, block_n = _SHORT_K_BLOCK_N[key]
         yield ati.derives('block_n', to=block_n, when=ati.le('max_seqlen_k', bound))
+    if key in _GQA_PACKING:
+        yield from gqa_packing_rules(_GQA_PACKING[key])
 
 
 # Unified entry (flyc/tuning_fwd.py): the shared metadata, pinned.

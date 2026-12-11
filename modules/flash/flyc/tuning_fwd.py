@@ -165,6 +165,12 @@ def plan_in(table,
     user = {k: v for k, v in given.items() if v is not None}
     meta, _ = entry.entry_plan(meta, overrides=user or None)
     rules = [r for r in variants_in(table, arch, meta) if not runtime_rules.overrides(r).keys() <= user.keys()]
+    # A knob some rules set may hold only on the geometry they were measured
+    # with (the arch module's `RULE_GEOMETRY`: knob -> the knobs it needs left
+    # to the policy): a caller who pins any of those gets no rule on it.
+    geometry = getattr(entry, 'RULE_GEOMETRY', {})
+    rules = [r for r in rules
+             if not any(user.keys() & geometry.get(k, frozenset()) for k in runtime_rules.overrides(r))]
     values = {
         'hdim_qk': meta.head_dim,
         'max_seqlen_q': max_seqlen_q,
