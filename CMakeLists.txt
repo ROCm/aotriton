@@ -260,15 +260,17 @@ foreach(_line IN LISTS FLYDSL_LLVM_LINES)
     break()
   endif()
 endforeach()
-if(FLYDSL_LLVM_PIN AND NOT AOTRITON_NOIMAGE_MODE AND NOT AOTRITON_FLYDSL_PEP508)
+if(FLYDSL_LLVM_PIN AND NOT AOTRITON_NOIMAGE_MODE AND NOT AOTRITON_FLYDSL_WHEEL_NAME)
   message(FATAL_ERROR
     "third_party/flydsl-llvm.txt pins ${FLYDSL_LLVM_PIN}, which means the FlyDSL "
     "wheel this release needs cannot be the one third_party/flydsl-compiler.txt "
     "names: that wheel is built against an LLVM known to miscompile register "
     "spills, and the result is wrong kernels rather than absent ones. Build a "
     "wheel against the pinned LLVM with\n"
-    "    bash .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl "flydsl @ git+<origin>@<sha>"\n"
-    "and pass it as -DAOTRITON_FLYDSL_PEP508=<abs path to .whl> "
+    "    bash .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl \"flydsl @ git+<origin>@<sha>\"\n"
+    "and pass that wheel as -DAOTRITON_FLYDSL_PEP508=<abs path to .whl> (or a file:/// "
+    "requirement). Any other requirement, including the one flydsl-compiler.txt holds, "
+    "makes pip build FlyDSL against its default LLVM, so it is refused here. "
     "(.ci/build-test.sh: --flydsl_wheel). Once upstream LLVM is fixed and "
     "flydsl-compiler.txt moves to a wheel built against it, empty this file.")
 endif()
@@ -394,6 +396,46 @@ execute_process(COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_
 # time below (it must already be importable).
 execute_process(COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}" -m pip install "${CMAKE_CURRENT_LIST_DIR}"
   COMMAND_ERROR_IS_FATAL ANY)
+
+# Shallow checkout of TAG of ORIGIN in DIR, kept current across configures: cloned if missing;
+# otherwise left alone while HEAD is exactly TAG of ORIGIN, and refreshed when either changed
+# (a fork pinned at the same tag name is another tree). Needs GIT_EXECUTABLE.
+function(aotriton_git_checkout_tag DIR ORIGIN TAG)
+  if(NOT EXISTS "${DIR}/.git")
+    get_filename_component(_parent "${DIR}" DIRECTORY)
+    get_filename_component(_name "${DIR}" NAME)
+    execute_process(
+      COMMAND ${GIT_EXECUTABLE} clone --depth 1 --branch ${TAG} ${ORIGIN} ${_name}
+      WORKING_DIRECTORY "${_parent}"
+      COMMAND_ERROR_IS_FATAL ANY)
+    return()
+  endif()
+  # Avoid a network fetch on every configure.
+  execute_process(
+    COMMAND ${GIT_EXECUTABLE} describe --tags --exact-match HEAD
+    WORKING_DIRECTORY "${DIR}"
+    RESULT_VARIABLE _describe_result
+    OUTPUT_VARIABLE _current_tag
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  execute_process(
+    COMMAND ${GIT_EXECUTABLE} remote get-url origin
+    WORKING_DIRECTORY "${DIR}"
+    OUTPUT_VARIABLE _current_origin
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(_describe_result EQUAL 0 AND _current_tag STREQUAL "${TAG}" AND _current_origin STREQUAL "${ORIGIN}")
+    return()
+  endif()
+  # One command per execute_process, as cmake documents for sequences. The refspec's '+'
+  # lets the same tag name from another origin replace the local tag.
+  execute_process(COMMAND ${GIT_EXECUTABLE} remote set-url origin ${ORIGIN}
+                  WORKING_DIRECTORY "${DIR}" COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(COMMAND ${GIT_EXECUTABLE} fetch --depth 1 origin +refs/tags/${TAG}:refs/tags/${TAG}
+                  WORKING_DIRECTORY "${DIR}" COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(COMMAND ${GIT_EXECUTABLE} checkout ${TAG}
+                  WORKING_DIRECTORY "${DIR}" COMMAND_ERROR_IS_FATAL ANY)
+endfunction()
 
 # FIELD (requirement, origin, ref, sha or commit) of the one PEP 508 requirement a
 # third_party/*.txt pin file holds, read by python/altwheel.py like every other reader of
@@ -645,32 +687,7 @@ if(NOT AOTRITON_NOIMAGE_MODE)
       "Root of a FlyDSL source tree supplying kernels/common and kernels/attention. OPTIONAL: defaults to a shallow clone at the third_party/flydsl-kernel.txt tag, so no build has to set it. Point it at an existing checkout to build against local kernel changes.")
   if(AOTRITON_FLYDSL_KERNEL_ROOT STREQUAL "${CMAKE_CURRENT_BINARY_DIR}/flydsl")
     # CAVEAT: MUST USE GIT TAG OTHERWISE --depth 1 --branch WILL NOT WORK
-    if(NOT EXISTS "${AOTRITON_FLYDSL_KERNEL_ROOT}/.git")
-      execute_process(
-        COMMAND ${GIT_EXECUTABLE} clone --depth 1 --branch ${FLYDSL_GIT_TAG}
-        ${FLYDSL_GIT_ORIGIN} flydsl
-        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-        COMMAND_ERROR_IS_FATAL ANY)
-    else()
-      # Check current HEAD tag to avoid unnecessary network fetches on every configure
-      execute_process(
-        COMMAND ${GIT_EXECUTABLE} describe --tags --exact-match HEAD
-        WORKING_DIRECTORY "${AOTRITON_FLYDSL_KERNEL_ROOT}"
-        RESULT_VARIABLE FLYDSL_DESCRIBE_RESULT
-        OUTPUT_VARIABLE FLYDSL_CURRENT_TAG
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET)
-      if(NOT FLYDSL_DESCRIBE_RESULT EQUAL 0 OR NOT FLYDSL_CURRENT_TAG STREQUAL "${FLYDSL_GIT_TAG}")
-        execute_process(
-          COMMAND ${GIT_EXECUTABLE} fetch origin --depth 1 "tag" "${FLYDSL_GIT_TAG}"
-          WORKING_DIRECTORY "${AOTRITON_FLYDSL_KERNEL_ROOT}"
-          COMMAND_ERROR_IS_FATAL ANY)
-        execute_process(
-          COMMAND ${GIT_EXECUTABLE} checkout ${FLYDSL_GIT_TAG}
-          WORKING_DIRECTORY "${AOTRITON_FLYDSL_KERNEL_ROOT}"
-          COMMAND_ERROR_IS_FATAL ANY)
-      endif()
-    endif()
+    aotriton_git_checkout_tag("${AOTRITON_FLYDSL_KERNEL_ROOT}" "${FLYDSL_GIT_ORIGIN}" "${FLYDSL_GIT_TAG}")
   else()
     message(STATUS "[AOTriton] Using existing FlyDSL source tree ${AOTRITON_FLYDSL_KERNEL_ROOT} "
                    "instead of cloning ${FLYDSL_GIT_TAG}")
