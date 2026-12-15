@@ -32,6 +32,7 @@ DOCS = [
     '',
     '# only a comment\n',
     'esc: "a\\tb\\n\\u00e9 \\"q\\""\n',
+    'a: "x\\" # inside" # outside\nb: \'it\'\'s # inside\' # outside\nc: "back\\\\" # outside\n',
     'path: /abs/x.whl\nwin: C:\\x\nurl2: http://h:80/p?q=1#frag\n',
     'a:\n  b:\n    c: [x, {y: [1, 2]}]\n',
 ]
@@ -100,6 +101,12 @@ def test_dump_multiline_string():
     data = {'k': 'multi\nline', 'l': ['a\n', '\n']}
     text = compat_yaml.safe_dump(data)
     assert yaml.safe_load(text) == data and compat_yaml.safe_load(text) == data
+
+
+def test_dump_refuses_what_reads_back_as_another_type():
+    for value in (float('inf'), float('-inf'), float('nan')):
+        with pytest.raises(compat_yaml.YAMLError):
+            compat_yaml.safe_dump({'x': value})
 
 
 def test_dump_keeps_order_and_writes_streams(tmp_path):

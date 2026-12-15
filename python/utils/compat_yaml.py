@@ -169,13 +169,18 @@ def _flow(text, lineno):
 
 
 def _strip_comment(line):
-    quote = None
+    quote, skip = None, False
     for i, c in enumerate(line):
-        if quote:
+        if skip:
+            skip = False
+        elif quote:
             if c == '\\' and quote == '"':
-                continue
-            if c == quote:
-                quote = None
+                skip = True     # the escaped character cannot close the quote
+            elif c == quote:
+                if quote == "'" and line[i + 1:i + 2] == "'":
+                    skip = True     # '' is an escaped quote, not the end
+                else:
+                    quote = None
         elif c in '\'"' and (i == 0 or line[i - 1] in ' ,[{:-'):
             quote = c
         elif c == '#' and (i == 0 or line[i - 1] in ' \t'):
@@ -311,6 +316,8 @@ def _dump_scalar(value):
         return 'true'
     if value is False:
         return 'false'
+    if isinstance(value, float) and (value != value or value in (float('inf'), float('-inf'))):
+        raise YAMLError(f'cannot dump {value!r}')   # would read back as a string
     if isinstance(value, (int, float)):
         return repr(value)
     if not isinstance(value, str):
