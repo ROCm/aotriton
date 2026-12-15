@@ -6,6 +6,7 @@ aotriton.altwheel (CMake's reader) and RootGenerator (the generator's)."""
 import re
 import subprocess
 import sys
+import textwrap
 import warnings
 from argparse import Namespace
 from pathlib import Path
@@ -269,7 +270,6 @@ def _source(raw):
 
 
 @pytest.mark.parametrize('raw, expected', [
-    (None, ('', '', '', '')),
     (f'triton @ git+{GH}@main#{SHA}', (SHA, GH, '', '')),
     (f'triton @ git+{GH}@{SHA}', (SHA, GH, '', '')),
     ({'pep508': f'triton @ git+{GH}@main#{SHA}', 'pat_environ': 'GITHUB_TOKEN'}, (SHA, GH, 'GITHUB_TOKEN', '')),
@@ -291,7 +291,46 @@ def test_source_entry(raw, expected):
     (SHA, 'bare commit hash'),                                      # the old string
     ({'pep508': '/w/x.whl'}, 'PEP 508'),
     (['a'], 'expected a requirement string or a map'),
+    (None, 'empty'),
 ])
 def test_source_entry_errors(raw, message):
     with pytest.raises(ValueError, match=re.escape(message)):
         altwheel.parse_source_entry(raw)
+
+
+# --- CLI edge cases of the source-format commands ---
+
+def _src(tmp_path, text):
+    path = tmp_path / 'src.yaml'
+    path.write_text(textwrap.dedent(text))
+    return path
+
+
+def test_failed_resolve_keeps_the_yaml(tmp_path):
+    text = f'venvs:\n  default: "triton @ git+{GH}@main#{SHA}"\n'
+    path = _src(tmp_path, text)
+    r = _script('--resolve', path, '--wheel_dir', tmp_path, '--container_wheel_dir', '/c', '--python', '3.12')
+    assert r.returncode != 0 and 'no wheel found' in r.stderr
+    assert path.read_text() == textwrap.dedent(text)            # not emptied by the failure
+
+
+def test_failed_make_effective_writes_nothing(tmp_path):
+    out = tmp_path / 'eff.yaml'
+    r = _script('--make_effective', '--out', out, '--source', _src(tmp_path, 'venvs:\n  x: ""\n'), '--fallback', 'triton==3.9.0')
+    assert r.returncode != 0 and not out.exists()
+
+
+@pytest.mark.parametrize('text, message', [
+    ('venvs:\n  default: triton==3.9.0\n  gfx950:\n', 'empty'),            # not a `pip wheel ''` job
+    ('venvs:\n  default: triton==3.9.0\n  1: triton==3.9.0\n', 'must match'),
+    ('- a\n- b\n', 'mapping at the top level'),
+    ('venvs: [a]\n', 'venvs must be a mapping'),
+])
+def test_source_yaml_errors(tmp_path, text, message):
+    out = tmp_path / 'eff.yaml'
+    r = _script('--make_effective', '--out', out, '--source', _src(tmp_path, text), '--fallback', 'triton==3.9.0')
+    assert r.returncode != 0 and message in r.stderr and 'Traceback' not in r.stderr, r.stderr
+
+
+def test_python_entry_tolerates_whitespace():
+    assert altwheel.parse_entry('v', ' python:/opt/py/bin/python ').value == '/opt/py/bin/python'

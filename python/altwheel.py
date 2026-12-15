@@ -46,6 +46,11 @@ PYTHON_PREFIX = 'python:'
 _NAME_RE = re.compile(r'[A-Za-z0-9_.+-]+')
 
 
+def _check_name(name):
+    if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
+        raise ValueError(f'altwheel venv name {name!r} must match {_NAME_RE.pattern}')
+
+
 @dataclass(frozen=True)
 class VenvEntry:
     name: str
@@ -134,10 +139,10 @@ def parse_git_requirement(text: str) -> GitRequirement:
 def parse_entry(name, raw) -> VenvEntry:
     """One venvs.<name> entry of the resolved config: `python:<interpreter>`, or a
     PEP 508 requirement (a built wheel is `triton @ file:///abs/x.whl`)."""
-    if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
-        raise ValueError(f'altwheel venv name {name!r} must match {_NAME_RE.pattern}')
+    _check_name(name)
     if not isinstance(raw, str):
         raise ValueError(f'altwheel venv {name!r}: expected a string, got {raw!r}')
+    raw = raw.strip()
     if raw.startswith(PYTHON_PREFIX):
         python = raw[len(PYTHON_PREFIX):]
         # The two readers run in different directories, so relative is ambiguous.
@@ -197,9 +202,9 @@ def parse_source_entry(raw, name=None) -> SourceEntry:
     A git+ entry must pin the commit (`@<sha1>` or `#<sha1>`): the wheel cache
     is keyed on it, so it has to be known before the mirror is touched.
     """
-    if raw is None:
-        return SourceEntry()
     where = f'altwheel venv {name!r}' if name else 'altwheel source entry'
+    if raw is None:
+        raise ValueError(f'{where}: empty; give a requirement')
     if isinstance(raw, str):
         raw = {'pep508': raw}
     if not isinstance(raw, dict):
@@ -233,7 +238,10 @@ def parse_source_entry(raw, name=None) -> SourceEntry:
 
 def load(path) -> dict:
     with open(path) as f:
-        return yaml.safe_load(f) or {}
+        d = yaml.safe_load(f) or {}
+    if not isinstance(d, dict):
+        raise ValueError(f'{path}: expected a mapping at the top level, got {type(d).__name__}')
+    return d
 
 
 # --- the source format as a whole: effective default, plan, resolve ---
@@ -288,8 +296,7 @@ def make_effective(d, override=None, fallback=None) -> dict:
             raise ValueError('no venvs.default, and no default requirement to fall back to')
         venvs['default'] = fallback
     for name, raw in venvs.items():
-        if not _NAME_RE.fullmatch(str(name)):
-            raise ValueError(f'altwheel venv name {name!r} must match {_NAME_RE.pattern}')
+        _check_name(name)
         parse_source_entry(raw, name)
     return d
 
@@ -415,16 +422,19 @@ def _main_source(args):
     try:
         d = read_source(path)
         if args.make_effective:
-            with open(args.out, 'w') as f:
-                yaml.safe_dump(make_effective(d, args.override, args.fallback), f, sort_keys=False)
+            text, out = yaml.safe_dump(make_effective(d, args.override, args.fallback), sort_keys=False), args.out
         elif args.plan is not None:
             for item in plan_source(d, args.wheel_dir, args.python):
                 print(PLAN_SEPARATOR.join([item.key, item.commit, item.origin, item.pat_environ, item.requirement,
                                            item.wheel, item.index, '1' if item.todo else '0']))
+            return
         else:
-            with open(args.resolve, 'w') as f:
-                yaml.safe_dump(resolve_source(d, args.wheel_dir, args.container_wheel_dir, args.python), f,
-                               sort_keys=False)
+            text = yaml.safe_dump(resolve_source(d, args.wheel_dir, args.container_wheel_dir, args.python),
+                                  sort_keys=False)
+            out = args.resolve
+        # Only now: opening the file first would empty it when the work above fails.
+        with open(out, 'w') as f:
+            f.write(text)
     except (ValueError, yaml.YAMLError, OSError) as e:
         sys.exit(f'{path or args.out}: {e}')
 
