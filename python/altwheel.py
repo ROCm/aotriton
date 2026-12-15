@@ -159,6 +159,7 @@ def parse_venvs(d: dict) -> dict[str, VenvEntry]:
 # --- the source format (.ci/AltWheelExample.yaml), read before any wheel exists ---
 
 _SOURCE_KEYS = ('pep508', 'pat_environ')
+_ENV_NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
 
 @dataclass(frozen=True)
@@ -192,7 +193,11 @@ def parse_source_entry(raw, name=None) -> SourceEntry:
     unknown = sorted(set(raw) - set(_SOURCE_KEYS))
     if unknown or 'pep508' not in raw:
         raise ValueError(f'{where}: expected the keys {list(_SOURCE_KEYS)}, got {sorted(raw)}')
-    pat_environ = raw.get('pat_environ') or ''
+    pat_environ = raw.get('pat_environ')
+    # Used as a shell variable name (indirect expansion, `docker run -e NAME`) and joined into strings.
+    if pat_environ is not None and not (isinstance(pat_environ, str) and _ENV_NAME_RE.fullmatch(pat_environ)):
+        raise ValueError(f'{where}: pat_environ must be the name of an environment variable, got {pat_environ!r}')
+    pat_environ = pat_environ or ''
     text = raw['pep508']
     if isinstance(text, str) and _SHA_RE.fullmatch(text.strip()):
         # Also a valid requirement NAME, which would silently become `pip wheel <sha>`.

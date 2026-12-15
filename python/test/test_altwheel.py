@@ -309,6 +309,11 @@ def test_source_entry(raw, expected):
 @pytest.mark.parametrize('raw, message', [
     (f'triton @ git+{GH}@main', 'does not pin a commit'),
     ({'pep508': 'triton==3.9.0', 'pat_environ': 'T'}, 'only applies to a git+'),
+    ({'pep508': f'triton @ git+{GH}@main#{SHA}', 'pat_environ': True}, 'name of an environment variable'),
+    ({'pep508': f'triton @ git+{GH}@main#{SHA}', 'pat_environ': 7}, 'name of an environment variable'),
+    ({'pep508': f'triton @ git+{GH}@main#{SHA}', 'pat_environ': ''}, 'name of an environment variable'),
+    ({'pep508': f'triton @ git+{GH}@main#{SHA}', 'pat_environ': 'MY PAT'}, 'name of an environment variable'),
+    ({'pep508': f'triton @ git+{GH}@main#{SHA}', 'pat_environ': 'A-B'}, 'name of an environment variable'),
     ({'pep508': 'triton==3.9.0', 'typo': 1}, 'expected the keys'),
     ({'origin': GH}, 'expected the keys'),
     ({'hash': SHA, 'origin': GH}, 'expected the keys'),            # the old map
@@ -384,3 +389,16 @@ def test_outputs_are_not_rewritten_when_unchanged(tmp_path, no_packages):
     config.write_text(config.read_text() + "  other: 'triton==3.9.0'\n")
     assert _script(*outs['venvs.cmake'], no_packages=no_packages).returncode == 0
     assert 'other' in (tmp_path / 'venvs.cmake').read_text()    # a real change is written
+
+
+def test_a_bad_pat_environ_is_an_error_not_a_traceback(tmp_path):
+    src = _src(tmp_path, f"""\
+        venvs:
+          default:
+            pep508: "triton @ git+{GH}@main#{SHA}"
+            pat_environ: true
+        """)
+    for args in (['effective', '--out', tmp_path / 'e.yaml', '--source', src, '--fallback_file', _pinfile(tmp_path)],
+                 ['plan', src, '--wheel_dir', tmp_path, '--python', '3.12']):
+        r = _script(*args)
+        assert r.returncode != 0 and 'environment variable' in r.stderr and 'Traceback' not in r.stderr, r.stderr
