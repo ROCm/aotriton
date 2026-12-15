@@ -135,21 +135,20 @@ def parse_entry(name, raw) -> VenvEntry:
             raise ValueError(f'altwheel venv {name!r}: {PYTHON_PREFIX} needs an absolute '
                              f'interpreter path, got {python!r}')
         return VenvEntry(name, 'python', python)
-    text = raw.strip()
     try:
-        req = parse_requirement(text)
+        req = parse_requirement(raw)
     except ValueError as e:
         raise ValueError(f'altwheel venv {name!r}: expected a PEP 508 requirement '
                          f'(e.g. "triton @ file:///abs/x.whl" or "triton==3.9.0") or '
                          f'"{PYTHON_PREFIX}<interpreter>", got {raw!r}: {e}') from e
-    if req.url is None and text.endswith('.whl'):
+    if req.url is None and raw.endswith('.whl'):
         # A wheel file name is also a valid requirement name, but it is a path, not a pin.
-        raise ValueError(f'altwheel venv {name!r}: {text!r} is a wheel file, not a requirement; '
+        raise ValueError(f'altwheel venv {name!r}: {raw!r} is a wheel file, not a requirement; '
                          f'write "triton @ file:///<absolute path>"')
     if req.url is not None and req.url.startswith('file:') and not req.url.startswith(('file:///', 'file://localhost/')):
         raise ValueError(f'altwheel venv {name!r}: a file: URL needs an absolute path '
                          f'(file:///...), got {req.url!r}')
-    return VenvEntry(name, 'requirement', text)
+    return VenvEntry(name, 'requirement', raw)
 
 
 def parse_venvs(d: dict) -> dict[str, VenvEntry]:
@@ -164,12 +163,8 @@ _SOURCE_KEYS = ('pep508', 'pat_environ')
 
 @dataclass(frozen=True)
 class SourceEntry:
-    """What the wheel-building scripts need to know about one source entry.
-
-    Exactly one of `commit` and `requirement` is set (both empty for an absent
-    entry): a Triton commit to build from `origin`, or a requirement for
-    `pip wheel` to fetch or build.
-    """
+    """One source entry: a commit to build from `origin` (with the PAT in `pat_environ`),
+    or else a `requirement` for `pip wheel`. Exactly one of commit and requirement is set."""
     commit: str = ''
     origin: str = ''
     pat_environ: str = ''
@@ -254,8 +249,7 @@ def _cached_wheel(entry, wheel_dir, pyver) -> tuple[str, str]:
 def read_source(path=None) -> dict:
     """A source-format yaml (or an empty one) with a `venvs` mapping."""
     d = load(path) if path else {}
-    if d.get('venvs') is None:
-        d['venvs'] = {}
+    d['venvs'] = d.get('venvs') or {}
     if not isinstance(d['venvs'], dict):
         raise ValueError(f'{path}: venvs must be a mapping')
     return d
@@ -278,30 +272,18 @@ def make_effective(d, override=None, fallback=None) -> dict:
     return d
 
 
-@dataclass(frozen=True)
-class PlanItem:
-    key: str
-    commit: str          # a git+ entry: the commit to build ...
-    origin: str          # ... from this clone URL ('' for the caller's default) ...
-    pat_environ: str     # ... with the PAT in this environment variable ('' for none)
-    requirement: str     # any other entry: what `pip wheel` fetches
-    wheel: str           # the cached wheel, '' if none
-    index: str           # for a requirement: the file recording the fetched wheel's name
-    todo: bool           # build/fetch it: not cached, and the first entry to ask for it
-
-
-def plan_source(d, wheel_dir, pyver) -> list[PlanItem]:
-    """What each venvs.* entry needs, in file order. One entry of several naming the same
-    commit (or requirement) is `todo`, not all of them."""
-    items, seen = [], set()
+def plan_source(d, wheel_dir, pyver) -> list[tuple[str, SourceEntry, str, str, bool]]:
+    """(key, entry, cached wheel or '', index file or '', todo) for each venvs.* entry, in file
+    order. Of several entries naming the same commit (or requirement) one is `todo`: not
+    cached, and the first to ask for it."""
+    plan, seen = [], set()
     for key, raw in d['venvs'].items():
         entry = parse_source_entry(raw, key)
         wheel, index = _cached_wheel(entry, wheel_dir, pyver)
         identity = entry.commit or entry.requirement
-        items.append(PlanItem(key, entry.commit, entry.origin, entry.pat_environ, entry.requirement,
-                              wheel, index, not wheel and identity not in seen))
+        plan.append((key, entry, wheel, index, not wheel and identity not in seen))
         seen.add(identity)
-    return items
+    return plan
 
 
 def resolve_source(d, wheel_dir, container_wheel_dir, pyver) -> dict:
@@ -311,11 +293,11 @@ def resolve_source(d, wheel_dir, container_wheel_dir, pyver) -> dict:
         raise ValueError(f'the wheel directory must be absolute (it becomes a file:// URL), got {container_wheel_dir!r}')
     if 'default' not in d['venvs']:
         raise ValueError('no venvs.default (see make_effective)')
-    for item in plan_source(d, wheel_dir, pyver):
-        if not item.wheel:
-            what = f'commit {item.commit[:8]}' if item.commit else f'requirement {item.requirement}'
-            raise ValueError(f'no wheel found for altwheel venv {item.key!r} ({what}, python {pyver}) in {wheel_dir}')
-        d['venvs'][item.key] = f'triton @ file://{container_wheel_dir.rstrip("/")}/{Path(item.wheel).name}'
+    for key, entry, wheel, _, _ in plan_source(d, wheel_dir, pyver):
+        if not wheel:
+            what = f'commit {entry.commit[:8]}' if entry.commit else f'requirement {entry.requirement}'
+            raise ValueError(f'no wheel found for altwheel venv {key!r} ({what}, python {pyver}) in {wheel_dir}')
+        d['venvs'][key] = f'triton @ file://{container_wheel_dir.rstrip("/")}/{Path(wheel).name}'
     return d
 
 
@@ -339,6 +321,8 @@ def _write(path, text):
 
 
 def _pin(a):
+    if bool(a.file) == bool(a.requirement):
+        raise ValueError('give a requirement or --file')
     text = read_pin(a.file) if a.file else a.requirement
     req = parse_requirement(text)
     if a.is_git:
@@ -380,14 +364,12 @@ PLAN_SEPARATOR = '\x1f'
 
 def _plan(a):
     rows = []
-    for item in plan_source(read_source(a.yaml), a.wheel_dir, a.python):
-        if not item.todo:
-            if item.wheel:
-                print(f'{item.key}: already cached: {Path(item.wheel).name}', file=sys.stderr)
-        elif item.commit:
-            rows.append(['git', item.key, item.commit, item.origin, item.pat_environ])
-        else:
-            rows.append(['pip', item.key, item.requirement, Path(item.index).name])
+    for key, entry, wheel, index, todo in plan_source(read_source(a.yaml), a.wheel_dir, a.python):
+        if todo:
+            rows.append(['git', key, entry.commit, entry.origin, entry.pat_environ] if entry.commit
+                        else ['pip', key, entry.requirement, Path(index).name])
+        elif wheel:
+            print(f'{key}: already cached: {Path(wheel).name}', file=sys.stderr)
     return ''.join(PLAN_SEPARATOR.join(row) + '\n' for row in rows)
 
 
@@ -465,14 +447,10 @@ def parse():
 
 def main():
     a = parse()
-    target = getattr(a, 'file', None) or getattr(a, 'requirement', None) or getattr(a, 'yaml', None) \
-        or getattr(a, 'config', None) or a.command
-    if a.command == 'pin' and bool(a.file) == bool(a.requirement):
-        sys.exit('pin: give a requirement or --file')
     try:
         out = a.handler(a)
     except (ValueError, yaml.YAMLError, OSError) as e:
-        sys.exit(f'{target}: {e}')
+        sys.exit(f'altwheel {a.command}: {e}')
     print(out, end='')
 
 
