@@ -34,7 +34,8 @@ def _compat(name):
 try:
     from packaging.requirements import Requirement, InvalidRequirement
 except ImportError:
-    Requirement, InvalidRequirement = (lambda m: (m.Requirement, m.InvalidRequirement))(_compat('compat_packages'))
+    compat = _compat('compat_packages')
+    Requirement, InvalidRequirement = compat.Requirement, compat.InvalidRequirement
 try:
     import yaml
 except ImportError:
@@ -62,38 +63,22 @@ class VenvEntry:
 
 
 @dataclass(frozen=True)
-class ParsedRequirement:
-    name: str
-    url: str | None         # the direct reference after '@', if any
-    specifier: str | None   # e.g. '==3.9.0'
-    marker: str | None
-
-
-@dataclass(frozen=True)
 class GitRequirement:
     name: str
     origin: str             # clone URL: the git+ URL without the git+ prefix, the @ref and the #fragment
     ref: str                # branch, tag or commit: what to fetch
     sha: str | None         # the commit: '#<sha1>' fragment, else the ref itself if it is 40 hex digits
 
-    @property
-    def ref_is_sha(self) -> bool:
-        return _SHA_RE.fullmatch(self.ref) is not None
-
 
 _SHA_RE = re.compile(r'[0-9a-fA-F]{40}')
-def parse_requirement(text: str) -> ParsedRequirement:
+def parse_requirement(text: str) -> Requirement:
     """One PEP 508 requirement. Raises ValueError with the reason."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError(f'invalid PEP 508 requirement {text!r}: empty')
     try:
-        req = Requirement(text)
+        return Requirement(text)
     except InvalidRequirement as e:
         raise ValueError(f'invalid PEP 508 requirement {text!r}: {e}') from e
-    return ParsedRequirement(req.name,
-                             req.url,
-                             str(req.specifier) or None,
-                             str(req.marker) if req.marker is not None else None)
 
 
 def parse_git_requirement(text: str) -> GitRequirement:
@@ -246,19 +231,6 @@ def load(path) -> dict:
 
 # --- the source format as a whole: effective default, plan, resolve ---
 
-def abi_glob(pyver) -> str:
-    """Wheel file names embed the CPython ABI tag as cp<major><minor>: 3.12 -> cp312."""
-    return 'cp' + pyver.replace('.', '')
-
-
-def cached_wheel(wheel_dir, commit, pyver) -> str:
-    """The built wheel for <commit> AND <pyver>'s ABI in <wheel_dir>, or ''. The cache can
-    hold wheels for several Python versions: matching on the commit alone could pick an
-    ABI-incompatible one."""
-    hits = sorted(Path(wheel_dir).glob(f'triton-*+*{commit[:8]}*{abi_glob(pyver)}*.whl'))
-    return str(hits[0]) if hits else ''
-
-
 def requirement_index(wheel_dir, requirement, pyver) -> Path:
     """Where the name of the wheel `pip wheel` fetched for <requirement> is recorded: a
     requirement like triton>=3.9 does not determine the file name."""
@@ -266,12 +238,17 @@ def requirement_index(wheel_dir, requirement, pyver) -> Path:
     return Path(wheel_dir) / f'pep508-{digest}.txt'
 
 
-def fetched_wheel(wheel_dir, requirement, pyver) -> str:
-    index = requirement_index(wheel_dir, requirement, pyver)
-    if not index.is_file():
-        return ''
-    wheel = Path(wheel_dir) / index.read_text().strip()
-    return str(wheel) if wheel.is_file() else ''
+def _cached_wheel(entry, wheel_dir, pyver) -> tuple[str, str]:
+    """(the wheel already in <wheel_dir> for this entry and <pyver>'s ABI or '', the index
+    file recording a fetched wheel's name or ''). The cache can hold wheels for several
+    Python versions: matching a commit alone could pick an ABI-incompatible one."""
+    if entry.commit:
+        abi = 'cp' + pyver.replace('.', '')     # 3.12 -> cp312, as in the wheel file name
+        hits = sorted(Path(wheel_dir).glob(f'triton-*+*{entry.commit[:8]}*{abi}*.whl'))
+        return (str(hits[0]) if hits else ''), ''
+    index = requirement_index(wheel_dir, entry.requirement, pyver)
+    wheel = Path(wheel_dir) / index.read_text().strip() if index.is_file() else None
+    return (str(wheel) if wheel and wheel.is_file() else ''), str(index)
 
 
 def read_source(path=None) -> dict:
@@ -319,12 +296,8 @@ def plan_source(d, wheel_dir, pyver) -> list[PlanItem]:
     items, seen = [], set()
     for key, raw in d['venvs'].items():
         entry = parse_source_entry(raw, key)
-        if entry.commit:
-            wheel, index, identity = cached_wheel(wheel_dir, entry.commit, pyver), '', ('commit', entry.commit)
-        else:
-            wheel = fetched_wheel(wheel_dir, entry.requirement, pyver)
-            index = str(requirement_index(wheel_dir, entry.requirement, pyver))
-            identity = ('requirement', entry.requirement)
+        wheel, index = _cached_wheel(entry, wheel_dir, pyver)
+        identity = entry.commit or entry.requirement
         items.append(PlanItem(key, entry.commit, entry.origin, entry.pat_environ, entry.requirement,
                               wheel, index, not wheel and identity not in seen))
         seen.add(identity)
@@ -348,7 +321,7 @@ def resolve_source(d, wheel_dir, container_wheel_dir, pyver) -> dict:
 
 # --- command line ---
 
-_REQUIREMENT_FIELDS = ['name', 'url', 'specifier', 'marker', 'origin', 'ref', 'sha']
+_REQUIREMENT_FIELDS = ['origin', 'ref', 'sha']
 _VENV_FIELDS = ['mode', 'value']
 # `--plan` prints one line per entry: PlanItem's fields, in order, joined by this
 # (non-whitespace, so `read` keeps empty fields) character; todo is 1 or 0.
@@ -364,8 +337,8 @@ def parse():
                    help='a PEP 508 requirement instead of a config; without --field or '
                         '--is_git, only validate it')
     p.add_argument('--field', choices=_VENV_FIELDS + _REQUIREMENT_FIELDS, default=None,
-                   help='venv entry: mode or value (default value). requirement: name, url, '
-                        'specifier, marker, or for a git+ one origin, ref, sha (empty if absent)')
+                   help='venv entry: mode or value (default value). git+ requirement: origin, ref, sha '
+                        '(empty if absent)')
     p.add_argument('--is_git', action='store_true',
                    help='with --requirement: exit status 0 iff it is a git+ direct reference')
     p.add_argument('--make_effective', action='store_true',
@@ -406,12 +379,7 @@ def _main_requirement(args):
         req = parse_requirement(args.requirement)
         if args.is_git:
             sys.exit(0 if req.url is not None and req.url.startswith('git+') else 1)
-        if args.field in ('origin', 'ref', 'sha'):
-            value = getattr(parse_git_requirement(args.requirement), args.field)
-        elif args.field is not None:
-            value = getattr(req, args.field)
-        else:
-            value = None
+        value = getattr(parse_git_requirement(args.requirement), args.field) if args.field else None
     except ValueError as e:
         sys.exit(str(e))
     print(value or '', end='')

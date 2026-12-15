@@ -174,28 +174,23 @@ def test_git_requirement_errors(parser_mode, text, message):
         altwheel.parse_git_requirement(text)
 
 
-# (text, name, url, specifier, marker)
+# (text, name, url): what altwheel reads of a requirement
 REQ_VALID = [
-    ('triton', 'triton', None, None, None),
-    ('triton==3.9.0', 'triton', None, '==3.9.0', None),
-    ('triton >= 3.9', 'triton', None, '>=3.9', None),
-    ('triton==3.9.0; python_version >= "3.10"', 'triton', None, '==3.9.0', 'python_version >= "3.10"'),
-    ('torch[device-gfx942]==2.12.0+rocm7.14.1', 'torch', None, '==2.12.0+rocm7.14.1', None),
+    ('triton', 'triton', None),
+    ('triton==3.9.0', 'triton', None),
+    ('triton >= 3.9', 'triton', None),
+    ('triton==3.9.0; python_version >= "3.10"', 'triton', None),
+    ('torch[device-gfx942]==2.12.0+rocm7.14.1', 'torch', None),
     ('triton @ file:///w/triton-3.9.0-cp313-cp313-linux_x86_64.whl',
-     'triton', 'file:///w/triton-3.9.0-cp313-cp313-linux_x86_64.whl', None, None),
-    ('triton @ https://h/t.whl ; python_version >= "3.10"', 'triton', 'https://h/t.whl', None,
-     'python_version >= "3.10"'),
+     'triton', 'file:///w/triton-3.9.0-cp313-cp313-linux_x86_64.whl'),
+    ('triton @ https://h/t.whl ; python_version >= "3.10"', 'triton', 'https://h/t.whl'),
 ]
 
 
-@pytest.mark.parametrize('text, name, url, specifier, marker', REQ_VALID)
-def test_requirement(parser_mode, text, name, url, specifier, marker):
+@pytest.mark.parametrize('text, name, url', REQ_VALID)
+def test_requirement(parser_mode, text, name, url):
     req = altwheel.parse_requirement(text)
     assert (req.name, req.url) == (name, url)
-    if url is not None or parser_mode == 'packaging':
-        assert req.marker == marker
-    if parser_mode == 'packaging':
-        assert req.specifier == specifier
 
 
 @pytest.mark.parametrize('text', ['', '   ', '/w/x.whl', '==3.9', 'triton @',
@@ -238,8 +233,7 @@ def _script(*args, no_packages=False):
 def test_requirement_cli(no_packages):
     req = f'triton @ git+{GH}@aotriton-hyperjump#{SHA}'
     kw = dict(no_packages=no_packages)
-    for field, expected in [('name', 'triton'), ('origin', GH), ('ref', 'aotriton-hyperjump'),
-                            ('sha', SHA), ('url', f'git+{GH}@aotriton-hyperjump#{SHA}')]:
+    for field, expected in [('origin', GH), ('ref', 'aotriton-hyperjump'), ('sha', SHA)]:
         out = _script('--requirement', req, '--field', field, **kw)
         assert (out.returncode, out.stdout) == (0, expected), (field, out.stderr)
     assert _script('--requirement', req, '--is_git', **kw).returncode == 0

@@ -331,7 +331,7 @@ def test_pin_helpers(host, tmp_path):
     pins = f'. {CI}/common-pin.sh;'
     assert host(f'{pins} pin_is_git {git}').returncode == 0
     assert host(f'{pins} pin_is_git {idx}').returncode != 0
-    for field, expected in [('origin', GH), ('ref', 'main'), ('sha', SHA), ('name', 'triton')]:
+    for field, expected in [('origin', GH), ('ref', 'main'), ('sha', SHA)]:
         assert host(f'{pins} pin_requirement_field {git} {field}').stdout == expected
     empty = tmp_path / 'empty.txt'
     empty.write_text('# nothing\n')
