@@ -133,31 +133,28 @@ def test_effective_rejects_the_old_forms(host, tmp_path):
 
 def test_plan(host, tmp_path):
     wheels = tmp_path / 'wheels'
-    default_whl = _wheel(wheels, whl(SHA))
+    _wheel(wheels, whl(SHA))
     _wheel(wheels, whl(SHA2, 'cp311'))                      # another ABI: never a hit for 3.12
     idx = _wheel(wheels, 'triton-3.9.0-cp312-cp312-linux_x86_64.whl')
-    index = altwheel.requirement_index(wheels, 'triton==3.9.0', '3.12')
-    index.write_text(idx + '\n')
+    altwheel.requirement_index(wheels, 'triton==3.9.0', '3.12').write_text(idx + '\n')
     src = _write(tmp_path, {'default': ENTRIES['git'], 'same': ENTRIES['fork'], 'fork': ENTRIES['bysha'],
                             'fork2': ENTRIES['bysha'], 'idx': 'triton==3.9.0', 'idx2': 'triton>=3.9'})
     r = host(f'altwheel_plan {src} {wheels} 3.12')
     assert r.returncode == 0, r.stderr
-    rows = [line.split(F) for line in r.stdout.splitlines()]
-    assert rows == [
-        ['default', SHA, GH, '', '', str(wheels / default_whl), '', '0'],
-        ['same', SHA, 'https://example.org/p', 'MY_PAT', '', str(wheels / default_whl), '', '0'],
-        ['fork', SHA2, 'https://example.org/t', '', '', '', '', '1'],
-        ['fork2', SHA2, 'https://example.org/t', '', '', '', '', '0'],      # same commit: built once
-        ['idx', '', '', '', 'triton==3.9.0', str(wheels / idx), str(index), '0'],
-        ['idx2', '', '', '', 'triton>=3.9', '', str(altwheel.requirement_index(wheels, 'triton>=3.9', '3.12')), '1'],
+    # only what still has to be built or fetched; one row per commit however many entries name it
+    assert [line.split(F) for line in r.stdout.splitlines()] == [
+        ['git', 'fork', SHA2, 'https://example.org/t', ''],
+        ['pip', 'idx2', 'triton>=3.9', altwheel.requirement_index(wheels, 'triton>=3.9', '3.12').name],
     ]
+    assert 'default: already cached' in r.stderr and 'idx: already cached' in r.stderr
 
 
 def test_plan_empty_fields_survive_read(host, tmp_path):
-    src = _write(tmp_path, {'a': 'triton==3.9.0'})
-    script = (f'altwheel_plan {src} {tmp_path} 3.12 | while IFS=$\'\\x1f\' read -r key commit origin pat req wheel index todo; do '
-              f'echo "[$key][$commit][$origin][$pat][$req][$wheel][$todo]"; done')
-    assert host(script).stdout.strip() == '[a][][][][triton==3.9.0][][1]'
+    src = _write(tmp_path, {'a': ENTRIES['git'], 'b': 'triton==3.9.0'})
+    script = (f'altwheel_plan {src} {tmp_path} 3.12 | while IFS=$\'\\x1f\' read -r type key x y z; do '
+              f'echo "[$type][$key][$x][$y][$z]"; done')
+    assert host(script).stdout.splitlines() == [f'[git][a][{SHA}][{GH}][]',
+                                                f'[pip][b][triton==3.9.0][{altwheel.requirement_index(tmp_path, "triton==3.9.0", "3.12").name}][]']
 
 
 # --- resolve ---
@@ -170,9 +167,10 @@ def test_resolve(host, tmp_path):
     altwheel.requirement_index(wheels, 'triton==3.9.0', '3.12').write_text(idx)
     src = _write(tmp_path, {'default': ENTRIES['git'], 'fork': ENTRIES['bysha'], 'idx': 'triton==3.9.0'},
                  rules=[{'matches': {'arch': 'gfx1100'}, 'venv': 'fork'}])
-    r = host(f'altwheel_resolve_config {src} {wheels} /cache/wheels 3.12')
+    out = tmp_path / 'resolved.yaml'
+    r = host(f'altwheel_resolve_config {src} {out} {wheels} /cache/wheels 3.12')
     assert r.returncode == 0, r.stderr
-    doc = yaml.safe_load(src.read_text())
+    doc = yaml.safe_load(out.read_text())
     assert doc['venvs'] == {'default': f'triton @ file:///cache/wheels/{a}',
                             'fork': f'triton @ file:///cache/wheels/{b}',
                             'idx': f'triton @ file:///cache/wheels/{idx}'}
@@ -183,17 +181,17 @@ def test_resolve(host, tmp_path):
 
 
 @pytest.mark.parametrize('args, message', [
-    ('/relative/ok.yaml {w} relative/dir 3.12', 'absolute'),
-    ('{y} {w} /cache/wheels 3.12', 'no wheel found'),
-    ('{y2} {w} /cache/wheels 3.12', 'no venvs.default'),
+    ('/relative/ok.yaml {o} {w} relative/dir 3.12', 'absolute'),
+    ('{y} {o} {w} /cache/wheels 3.12', 'no wheel found'),
+    ('{y2} {o} {w} /cache/wheels 3.12', 'no venvs.default'),
 ])
 def test_resolve_errors(host, tmp_path, args, message):
     y = _write(tmp_path, {'default': ENTRIES['git']}, 'y.yaml')
     y2 = _write(tmp_path, {'x': ENTRIES['index']}, 'y2.yaml')
     if message == 'absolute':
         args = args.replace('/relative/ok.yaml', str(y))
-    r = host('altwheel_resolve_config ' + args.format(w=tmp_path, y=y, y2=y2))
-    assert r.returncode != 0 and message in r.stderr
+    r = host('altwheel_resolve_config ' + args.format(w=tmp_path, y=y, y2=y2, o=tmp_path / 'o.yaml'))
+    assert r.returncode != 0 and message in r.stderr and not (tmp_path / 'o.yaml').exists()
 
 
 # --- build_triton_wheels.sh against a fake docker ---
@@ -273,7 +271,7 @@ def test_build_triton_wheels(build, tmp_path):
     # second run: everything cached, no build and no mirror sync
     n_before = len(log)
     r, log = build(venvs, MY_PAT='secret')
-    assert r.returncode == 0 and 'already cached' in r.stdout, r.stderr
+    assert r.returncode == 0 and 'already cached' in r.stderr, r.stderr
     assert not [x for x in log[n_before:] if 'runc-build-triton-wheel' in x or ':/mirror' in x or 'bash -s' in x]
 
 
@@ -332,11 +330,11 @@ def test_pin_helpers(host, tmp_path):
     assert host(f'{pins} pin_is_git {git}').returncode == 0
     assert host(f'{pins} pin_is_git {idx}').returncode != 0
     for field, expected in [('origin', GH), ('ref', 'main'), ('sha', SHA)]:
-        assert host(f'{pins} pin_requirement_field {git} {field}').stdout == expected
+        assert host(f'{pins} pin_requirement_field {git} {field}').stdout == expected + '\n'
     empty = tmp_path / 'empty.txt'
     empty.write_text('# nothing\n')
     out = host(f'{pins} pin_requirement_field {empty} sha')
-    assert out.returncode != 0 and 'empty' in out.stderr
+    assert out.returncode != 0 and 'exactly one requirement' in out.stderr
 
 
 @pytest.mark.parametrize('name', ['triton', 'flydsl-compiler', 'flydsl-kernel', 'flydsl-llvm', 'aiter'])

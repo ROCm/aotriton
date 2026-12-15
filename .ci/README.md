@@ -205,8 +205,8 @@ To build wheels manually, from a source yaml that names the default Triton
 empty one, with `venvs.default` set to `third_party/triton.txt` unless the yaml or
 `--triton` names another):
 ```bash
-python3 python/altwheel.py --make_effective --out /tmp/triton.yaml \
-  --fallback "$(grep -v '^#' third_party/triton.txt)" [--source <yaml>] [--override <requirement>]
+python3 python/altwheel.py effective --out /tmp/triton.yaml \
+  --fallback_file third_party/triton.txt [--source <yaml>] [--override <requirement>]
 bash .ci/build_triton_wheels.sh \
   --wheel_output_dir <output_dir> \
   --version_suffix "+aotriton0.12" \

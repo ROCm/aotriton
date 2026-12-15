@@ -39,36 +39,33 @@ altwheel_abi_glob() {
 # <aotriton_root> is the source tree (for third_party/triton.txt). Validates every
 # entry; fails with the reason on stderr.
 altwheel_effective_yaml() {
-  local aotriton_root="$1" src_yaml="$2" out_yaml="$3" override="${4:-}" fallback
-  fallback="$(pin_line "${aotriton_root}/third_party/triton.txt")" || return 1
-  local args=(--make_effective --out "${out_yaml}" --fallback "${fallback}")
+  local aotriton_root="$1" src_yaml="$2" out_yaml="$3" override="${4:-}"
+  local args=(effective --out "${out_yaml}" --fallback_file "${aotriton_root}/third_party/triton.txt")
   [[ -n "${src_yaml}" ]] && args+=(--source "${src_yaml}")
   [[ -n "${override}" ]] && args+=(--override "${override}")
   altwheel_py "${args[@]}"
 }
 
-# What each venvs.* entry of <yaml> needs, one line per entry; read it with
+# What still has to be built or fetched for the entries of the effective <yaml>, one
+# line per entry, fields joined by \x1f (non-whitespace, so `read` keeps empty ones):
 #
-#   while IFS=$'\x1f' read -r key commit origin pat_environ requirement wheel index todo; do
+#   while IFS=$'\x1f' read -r type key a b c; do
+#     # git <key> <commit> <origin> <pat_environ>   build the commit from that origin,
+#     #                                             with the PAT in that variable ('' for none)
+#     # pip <key> <requirement> <index file name>   `pip wheel` it; the index file records
+#     #                                             the name of the wheel it fetched
 #
-# commit/origin/pat_environ: a git+ entry: the commit to build, the clone URL ('' for
-#     the caller's default) and the optional environment variable holding a PAT.
-# requirement: any other entry, for `pip wheel`; `index` is the file recording the
-#     name of the wheel it fetched.
-# wheel: the wheel already in <host_wheel_dir> for this entry and <pyver>, or ''.
-# todo: 1 for the first entry that still has to be built or fetched, else 0.
+# Entries whose wheel is already in <host_wheel_dir> for <pyver> are only noted on stderr.
 altwheel_plan() {
   local yaml="$1" host_wheel_dir="$2" pyver="$3"
-  altwheel_py --plan "${yaml}" --wheel_dir "${host_wheel_dir}" --python "${pyver}"
+  altwheel_py plan "${yaml}" --wheel_dir "${host_wheel_dir}" --python "${pyver}"
 }
 
-# Rewrite <yaml> IN PLACE into the resolved format (docs/AltWheelExample.yaml): every
-# entry becomes `triton @ file://<container_wheel_dir>/<wheel>`. AOTriton's own codegen
-# (python/codegen/root.py's _load_altwheel_config) reads only that form -- a source-format
-# map or a git+ requirement would make pip build Triton from source. Both .ci's release
-# suite and .tune call this instead of keeping separate resolution logic.
-#
-# <yaml> must have venvs.default (altwheel_effective_yaml makes sure of it).
+# Write <out_yaml>, the resolved format (docs/AltWheelExample.yaml), from the effective
+# <yaml>: every entry becomes `triton @ file://<container_wheel_dir>/<wheel>`. AOTriton's own
+# codegen (python/codegen/root.py's _load_altwheel_config) reads only that form -- a
+# source-format map or a git+ requirement would make pip build Triton from source. Both
+# .ci's release suite and .tune call this instead of keeping separate resolution logic.
 #
 # <host_wheel_dir>      directory to find built wheels in
 # <container_wheel_dir> ABSOLUTE path prefix to write into the yaml (it becomes a
@@ -81,7 +78,7 @@ altwheel_plan() {
 # <pyver>               "X.Y" Python version the resolved wheels must match -- the
 #                       same value passed as build_triton_wheels.sh's --python.
 altwheel_resolve_config() {
-  local yaml="$1" host_wheel_dir="$2" container_wheel_dir="$3" pyver="$4"
-  altwheel_py --resolve "${yaml}" --wheel_dir "${host_wheel_dir}" \
+  local yaml="$1" out_yaml="$2" host_wheel_dir="$3" container_wheel_dir="$4" pyver="$5"
+  altwheel_py resolve "${yaml}" --out "${out_yaml}" --wheel_dir "${host_wheel_dir}" \
     --container_wheel_dir "${container_wheel_dir}" --python "${pyver}"
 }

@@ -18,13 +18,13 @@ Options:
                             docker volume); any other requirement, e.g. triton==3.9.0, is
                             fetched with `pip wheel`. Make this file with
                             altwheel_effective_yaml (common-altwheel.sh) or
-                            `python3 python/altwheel.py --make_effective`.
+                            `python3 python/altwheel.py effective`.
         --python <X.Y>      CPython to build for. Default 3.12; part of the cache key.
 
 Example:
   # The Triton third_party/triton.txt pins, plus the other entries of .ci/0.15b.yaml
-  python3 python/altwheel.py --make_effective --out /tmp/triton.yaml --source .ci/0.15b.yaml \
-    --fallback "$(grep -v '^#' third_party/triton.txt)"
+  python3 python/altwheel.py effective --out /tmp/triton.yaml --source .ci/0.15b.yaml \
+    --fallback_file third_party/triton.txt
   bash .ci/build_triton_wheels.sh --wheel_output_dir ../wheels --version_suffix +aotriton0.16 \
     --altwheel_yaml /tmp/triton.yaml
 
@@ -91,22 +91,19 @@ mirror_volume_for_origin() {
   fi
 }
 
-# What each entry needs (python/altwheel.py reads the yaml and the requirements, and
-# checks the wheel cache -- for PYVER's ABI too, not just the commit: WHEEL_OUTPUT_DIR
-# can hold wheels for more than one Python version). Only what still has to be built or
-# fetched needs an origin's mirror synced at all, avoiding a needless git fetch
-# (network round-trip) when everything is already cached.
+# What still has to be built or fetched (python/altwheel.py reads the yaml and the
+# requirements, and checks the wheel cache -- for PYVER's ABI too, not just the commit:
+# WHEEL_OUTPUT_DIR can hold wheels for more than one Python version). Only that needs an
+# origin's mirror synced at all, avoiding a needless git fetch (network round-trip) when
+# everything is already cached.
 PLAN="$(altwheel_plan "${ALTWHEEL_YAML}" "${WHEEL_OUTPUT_DIR}" "${PYVER}")" || exit 1
-GIT_TODO=()   # rows of entries built from a commit
-REQ_TODO=()   # rows of entries fetched with pip wheel
-while IFS=$'\x1f' read -r key commit origin pat_environ requirement wheel index todo; do
-  [[ -z "${key}" ]] && continue
-  if [[ "${todo}" != 1 ]]; then
-    [[ -n "${wheel}" ]] && echo "Wheel for ${key} (python ${PYVER}) already cached: $(basename "${wheel}"), skipping."
-    continue
-  fi
-  row="${key}"$'\x1f'"${commit}"$'\x1f'"${origin:-${DEFAULT_TRITON_ORIGIN}}"$'\x1f'"${pat_environ}"$'\x1f'"${requirement}"$'\x1f'"${wheel}"$'\x1f'"${index}"
-  if [[ -n "${commit}" ]]; then GIT_TODO+=("${row}"); else REQ_TODO+=("${row}"); fi
+GIT_TODO=()   # rows: git <key> <commit> <origin> <pat_environ>
+PIP_TODO=()   # rows: pip <key> <requirement> <index file name>
+while IFS= read -r row; do
+  case "${row}" in
+    git*) GIT_TODO+=("${row}") ;;
+    pip*) PIP_TODO+=("${row}") ;;
+  esac
 done <<< "${PLAN}"
 
 # Fail fast, before any docker work, if a needed commit names a pat_environ
@@ -114,7 +111,7 @@ done <<< "${PLAN}"
 # both the mirror fetch below and (if the Triton build downloads its own
 # artifacts from GitHub) the build itself, so check it once up front.
 for row in "${GIT_TODO[@]}"; do
-  IFS=$'\x1f' read -r key commit origin pat_environ _ <<< "${row}"
+  IFS=$'\x1f' read -r _ key commit origin pat_environ <<< "${row}"
   if [[ -n "${pat_environ}" && -z "${!pat_environ:-}" ]]; then
     echo "Error: pat_environ '${pat_environ}' is set in the yaml for ${key} (${commit:0:8}) but that environment variable is empty/unset." >&2
     exit 1
@@ -123,7 +120,7 @@ done
 
 declare -A SYNCED_VOLUMES
 for row in "${GIT_TODO[@]}"; do
-  IFS=$'\x1f' read -r key commit origin pat_environ _ <<< "${row}"
+  IFS=$'\x1f' read -r _ key commit origin pat_environ <<< "${row}"
   volume="$(mirror_volume_for_origin "${origin}")"
   if [[ -z "${SYNCED_VOLUMES[${volume}]:-}" ]]; then
     sync_mirror "${volume}" "${origin}" "${BASE_DOCKER_IMAGE}" "${pat_environ}"
@@ -133,7 +130,7 @@ done
 
 # Build each commit that's still needed.
 for row in "${GIT_TODO[@]}"; do
-  IFS=$'\x1f' read -r key commit origin pat_environ _ <<< "${row}"
+  IFS=$'\x1f' read -r _ key commit origin pat_environ <<< "${row}"
   volume="$(mirror_volume_for_origin "${origin}")"
 
   # Forward the PAT by NAME only: Triton's own build (setup.py) may read it
@@ -174,15 +171,15 @@ done
 # picks the wheel for PYVER and the image's platform, and a source build matches
 # a commit build. --no-deps: only Triton itself is cached; the final pip install
 # resolves its dependencies.
-for row in "${REQ_TODO[@]}"; do
-  IFS=$'\x1f' read -r key _ _ _ req _ index <<< "${row}"
+for row in "${PIP_TODO[@]}"; do
+  IFS=$'\x1f' read -r _ key req index <<< "${row}"
   docker run --network=host -i --rm \
     "${DOCKER_USER_ARGS[@]}" \
     --mount "type=bind,source=$(realpath ${WHEEL_OUTPUT_DIR}),target=/cache/wheels" \
     --tmpfs "/scratch:exec" \
     -e TRITON_WHEEL_VERSION_SUFFIX="${TRITON_WHEEL_VERSION_SUFFIX}" \
     "${BASE_DOCKER_IMAGE}" \
-    bash -s "${req}" "$(basename "${index}")" << 'EOS' || exit 1
+    bash -s "${req}" "${index}" << 'EOS' || exit 1
 set -ex
 OUT=/scratch/wheel
 mkdir -p "$OUT"

@@ -138,8 +138,7 @@ stage_triton() {
   # wheel build_triton_wheel.sh finds, as before.
   if [ -n "$ALTWHEEL_YAML" ]; then
     local RESOLVED_YAML="$WORKDIR/scratch/triton/resolved_altwheel.yaml"
-    cp "$EFFECTIVE_YAML" "$RESOLVED_YAML"
-    altwheel_resolve_config "$RESOLVED_YAML" "$WORKDIR/scratch/triton" "$AOTRITON_IMAGE_WORKDIR/scratch/triton" "$PYVER" || exit 1
+    altwheel_resolve_config "$EFFECTIVE_YAML" "$RESOLVED_YAML" "$WORKDIR/scratch/triton" "$AOTRITON_IMAGE_WORKDIR/scratch/triton" "$PYVER" || exit 1
 
     echo "Resolved altwheel config: $RESOLVED_YAML"
   fi

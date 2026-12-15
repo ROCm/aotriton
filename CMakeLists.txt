@@ -395,45 +395,14 @@ execute_process(COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_
 execute_process(COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}" -m pip install "${CMAKE_CURRENT_LIST_DIR}"
   COMMAND_ERROR_IS_FATAL ANY)
 
-# Read venvs.<NAME> of the altwheel config: MODE is python or requirement (a PEP 508
-# requirement, which includes a `triton @ file:///...whl` wheel).
-# One call per field, so a ';' in VALUE never passes through a CMake list.
-function(aotriton_altwheel_entry NAME OUT_MODE OUT_VALUE)
-  foreach(_field mode value)
-    execute_process(
-      COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}"
-      -m aotriton.altwheel "${AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE}"
-      --venv "${NAME}" --field ${_field}
-      OUTPUT_VARIABLE _out
-      OUTPUT_STRIP_TRAILING_WHITESPACE
-      COMMAND_ERROR_IS_FATAL ANY
-    )
-    set(_${_field} "${_out}")
-  endforeach()
-  set(${OUT_MODE} "${_mode}" PARENT_SCOPE)
-  set(${OUT_VALUE} "${_value}" PARENT_SCOPE)
-endfunction()
-
-# FIELD (origin, ref or sha) of the PEP 508 git requirement a third_party/*.txt
-# pin holds, read by python/altwheel.py like every other reader of these pins.
-# Needs the venv with the aotriton package installed, i.e. any use after the
+# FIELD (requirement, origin, ref, sha or commit) of the one PEP 508 requirement a
+# third_party/*.txt pin file holds, read by python/altwheel.py like every other reader of
+# these pins. Needs the venv with the aotriton package installed, i.e. any use after the
 # pip install above.
 function(aotriton_pin_field PIN_FILE FIELD OUT)
-  file(STRINGS "${PIN_FILE}" _pin_lines ENCODING UTF-8)
-  set(_pin "")
-  foreach(_line IN LISTS _pin_lines)
-    string(STRIP "${_line}" _line)
-    if(_line AND NOT _line MATCHES "^#")
-      set(_pin "${_line}")
-      break()
-    endif()
-  endforeach()
-  if(NOT _pin)
-    message(FATAL_ERROR "[AOTriton] ${PIN_FILE} holds no requirement.")
-  endif()
   execute_process(
     COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}"
-    -m aotriton.altwheel --requirement "${_pin}" --field ${FIELD}
+    -m aotriton.altwheel pin --file "${PIN_FILE}" --field ${FIELD}
     OUTPUT_VARIABLE _out
     OUTPUT_STRIP_TRAILING_WHITESPACE
     COMMAND_ERROR_IS_FATAL ANY)
@@ -465,6 +434,22 @@ function(aotriton_pip_install_pep508)
   )
 endfunction()
 
+# The altwheel config (resolved format): python/altwheel.py writes a CMake include that
+# sets ALT_VENV_NAMES and, per venv NAME, ALT_VENV_<NAME>_MODE (python or requirement)
+# and ALT_VENV_<NAME>_VALUE.
+if(AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE AND NOT AOTRITON_NOIMAGE_MODE)
+  set(_altwheel_venvs "${CMAKE_CURRENT_BINARY_DIR}/altwheel_venvs.cmake")
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}"
+    -m aotriton.altwheel venvs "${AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE}" --cmake "${_altwheel_venvs}"
+    COMMAND_ERROR_IS_FATAL ANY)
+  include("${_altwheel_venvs}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE}")
+  if(NOT DEFINED ALT_VENV_default_MODE)
+    message(FATAL_ERROR "[AOTriton] ${AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE} has no venvs.default entry.")
+  endif()
+endif()
+
 set(ALL_TRITON_SOS "")
 # Triton is needed ONLY to compile the GPU kernel images: the ATI code generator is
 # triton-free (@ati.source AST-parses the kernel sources, see
@@ -492,10 +477,8 @@ else()
 
   # The altwheel config's .venvs.default supplies the main venv's Triton
   # (mutually exclusive with AOTRITON_TRITON_WHEEL_PEP508, enforced above).
-  set(ALT_DEFAULT_MODE "")
-  if(AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE)
-    aotriton_altwheel_entry(default ALT_DEFAULT_MODE ALT_DEFAULT_VALUE)
-  endif()
+  set(ALT_DEFAULT_MODE "${ALT_VENV_default_MODE}")
+  set(ALT_DEFAULT_VALUE "${ALT_VENV_default_VALUE}")
 
   if(AOTRITON_TRITON_WHEEL_PEP508 OR ALT_DEFAULT_MODE STREQUAL "requirement")
     if(AOTRITON_TRITON_WHEEL_PEP508)
@@ -514,18 +497,7 @@ else()
     # Neither a wheel nor an altwheel default: Triton is whatever
     # third_party/triton.txt pins. CMake never builds Triton from source.
     set(_triton_pin_file "${CMAKE_CURRENT_LIST_DIR}/third_party/triton.txt")
-    file(STRINGS "${_triton_pin_file}" _triton_pin_lines ENCODING UTF-8)
-    set(_triton_req "")
-    foreach(_line IN LISTS _triton_pin_lines)
-      string(STRIP "${_line}" _line)
-      if(_line AND NOT _line MATCHES "^#")
-        set(_triton_req "${_line}")
-        break()
-      endif()
-    endforeach()
-    if(NOT _triton_req)
-      message(FATAL_ERROR "[AOTriton] ${_triton_pin_file} holds no requirement.")
-    endif()
+    aotriton_pin_field("${_triton_pin_file}" requirement _triton_req)
     if(_triton_req MATCHES "git\\+")
       # A commit, not a wheel: pip would compile Triton here, which is not
       # supported. Build the wheel first.
@@ -552,15 +524,9 @@ endif()
 if(NOT AOTRITON_NOIMAGE_MODE AND AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE)
   # Every entry, default included: root.py maps a non-"python:" default to
   # altvenvs/default, not to VENV_DIR.
-  execute_process(
-    COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}"
-    -m aotriton.altwheel "${AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE}"
-    OUTPUT_VARIABLE ALT_VENV_NAMES
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    COMMAND_ERROR_IS_FATAL ANY
-  )
   foreach(ALT_VENV_NAME IN LISTS ALT_VENV_NAMES)
-    aotriton_altwheel_entry("${ALT_VENV_NAME}" ALT_VENV_MODE ALT_VENV_VALUE)
+    set(ALT_VENV_MODE "${ALT_VENV_${ALT_VENV_NAME}_MODE}")
+    set(ALT_VENV_VALUE "${ALT_VENV_${ALT_VENV_NAME}_VALUE}")
     if(ALT_VENV_MODE STREQUAL "python")
       # Use as is: no venv, nothing installed, nothing for ninja to build.
       if(NOT EXISTS "${ALT_VENV_VALUE}")

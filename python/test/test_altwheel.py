@@ -67,16 +67,31 @@ def _cli(*args):
                           text=True)
 
 
-def test_cli(tmp_path):
-    path = _config(tmp_path, {'default': f'triton @ file://{WHL}', 'm': MARKER})
-    assert _cli(path).stdout == 'default;m'
-    assert _cli(path, '--venv', 'm', '--field', 'mode').stdout == 'requirement'
-    assert _cli(path, '--venv', 'm', '--field', 'value').stdout == MARKER
-    assert _cli(path, '--venv', 'm').stdout == MARKER
-    missing = _cli(path, '--venv', 'nope')
-    assert missing.returncode != 0 and 'venvs.nope' in missing.stderr
-    bad = _cli(_config(tmp_path, {'default': '/w/triton.tar.gz'}))
+def test_venvs_command(tmp_path):
+    path = _config(tmp_path, {'default': f'triton @ file://{WHL}', 'm': MARKER, 'p': 'python:/opt/py/bin/python'})
+    assert _cli('venvs', path).stdout == (f'default\trequirement\ttriton @ file://{WHL}\n'
+                                          f'm\trequirement\t{MARKER}\n'
+                                          'p\tpython\t/opt/py/bin/python\n')
+    bad = _cli('venvs', _config(tmp_path, {'default': '/w/triton.tar.gz'}))
     assert bad.returncode != 0 and 'PEP 508' in bad.stderr
+
+
+def test_venvs_cmake_include(tmp_path):
+    """What CMakeLists.txt includes: names, and per venv mode and value, with a ';' intact."""
+    path = _config(tmp_path, {'default': f'triton @ file://{WHL}', 'a.b-c': MARKER, 'p': 'python:/opt/py/bin/python'})
+    out = tmp_path / 'venvs.cmake'
+    assert _cli('venvs', path, '--cmake', out).returncode == 0
+    script = tmp_path / 'check.cmake'
+    script.write_text(f'include({out})\n'
+                      'message("names=${ALT_VENV_NAMES}")\n'
+                      'foreach(n IN LISTS ALT_VENV_NAMES)\n'
+                      '  message("${n}|${ALT_VENV_${n}_MODE}|${ALT_VENV_${n}_VALUE}")\n'
+                      'endforeach()\n')
+    r = subprocess.run(['cmake', '-P', str(script)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    lines = r.stderr.splitlines()
+    assert lines[0] == 'names=default;a.b-c;p'
+    assert f'a.b-c|requirement|{MARKER}' in lines and 'p|python|/opt/py/bin/python' in lines
 
 
 def _load(tmp_path, monkeypatch, venvs):
@@ -230,28 +245,43 @@ def _script(*args, no_packages=False):
 
 
 @pytest.mark.parametrize('no_packages', [False, True], ids=['packages', 'no_packages'])
-def test_requirement_cli(no_packages):
+def test_pin_command(tmp_path, no_packages):
     req = f'triton @ git+{GH}@aotriton-hyperjump#{SHA}'
     kw = dict(no_packages=no_packages)
-    for field, expected in [('origin', GH), ('ref', 'aotriton-hyperjump'), ('sha', SHA)]:
-        out = _script('--requirement', req, '--field', field, **kw)
-        assert (out.returncode, out.stdout) == (0, expected), (field, out.stderr)
-    assert _script('--requirement', req, '--is_git', **kw).returncode == 0
-    assert _script('--requirement', 'triton==3.9.0', '--is_git', **kw).returncode == 1
-    assert _script('--requirement', 'triton==3.9.0', **kw).returncode == 0
-    # no sha: empty output, not an error
-    assert _script('--requirement', f'triton @ git+{GH}@main', '--field', 'sha', **kw).stdout == ''
-    bad = _script('--requirement', 'git@github.com:o/r@main', '--field', 'ref', **kw)
+    out = _script('pin', req, '--field', 'origin', '--field', 'ref', '--field', 'sha', '--field', 'commit', **kw)
+    assert (out.returncode, out.stdout) == (0, f'{GH}\naotriton-hyperjump\n{SHA}\n{SHA}\n'), out.stderr
+    assert _script('pin', req, '--field', 'requirement', **kw).stdout == req + '\n'
+    assert _script('pin', req, '--is_git', **kw).returncode == 0
+    assert _script('pin', 'triton==3.9.0', '--is_git', **kw).returncode == 1
+    assert _script('pin', 'triton==3.9.0', **kw).returncode == 0                   # validates only
+    # no sha: an empty line, and commit falls back to the ref
+    out = _script('pin', f'triton @ git+{GH}@main', '--field', 'sha', '--field', 'commit', **kw)
+    assert out.stdout == '\nmain\n'
+    bad = _script('pin', 'git@github.com:o/r@main', '--field', 'ref', **kw)
     assert bad.returncode != 0 and 'not a git requirement' in bad.stderr
-    bad = _script('--requirement', '/w/x.whl', **kw)
+    bad = _script('pin', '/w/x.whl', **kw)
     assert bad.returncode != 0 and 'PEP 508' in bad.stderr
+    assert _script('pin', **kw).returncode != 0                                     # neither requirement nor --file
+
+
+@pytest.mark.parametrize('text, ok', [
+    (f'# comment\n\ntriton @ git+{GH}@main#{SHA}\n', True),
+    ('# only a comment\n', False),
+    ('triton==3.9.0\nflydsl==1\n', False),                                         # two requirements
+])
+def test_pin_file(tmp_path, text, ok):
+    path = tmp_path / 'pin.txt'
+    path.write_text(text)
+    out = _script('pin', '--file', path, '--field', 'commit')
+    assert (out.returncode == 0) == ok and (not ok or out.stdout == SHA + '\n'), out.stderr
+    assert ok or 'exactly one requirement' in out.stderr
 
 
 @pytest.mark.parametrize('no_packages', [False, True], ids=['packages', 'no_packages'])
-def test_script_reads_config(tmp_path, no_packages):
+def test_venvs_reads_a_config_as_a_plain_file(tmp_path, no_packages):
     path = _config(tmp_path, {'default': f'triton @ file://{WHL}'})
-    out = _script(path, '--venv', 'default', no_packages=no_packages)
-    assert (out.returncode, out.stdout) == (0, f'triton @ file://{WHL}'), out.stderr
+    out = _script('venvs', path, no_packages=no_packages)
+    assert (out.returncode, out.stdout) == (0, f'default\trequirement\ttriton @ file://{WHL}\n'), out.stderr
 
 
 # --- the source format (.ci/AltWheelExample.yaml) ---
@@ -300,17 +330,24 @@ def _src(tmp_path, text):
     return path
 
 
+def _pinfile(tmp_path):
+    path = tmp_path / 'triton.txt'
+    path.write_text('triton==3.9.0\n')
+    return path
+
+
 def test_failed_resolve_keeps_the_yaml(tmp_path):
     text = f'venvs:\n  default: "triton @ git+{GH}@main#{SHA}"\n'
     path = _src(tmp_path, text)
-    r = _script('--resolve', path, '--wheel_dir', tmp_path, '--container_wheel_dir', '/c', '--python', '3.12')
+    out = tmp_path / 'resolved.yaml'
+    r = _script('resolve', path, '--out', out, '--wheel_dir', tmp_path, '--container_wheel_dir', '/c', '--python', '3.12')
     assert r.returncode != 0 and 'no wheel found' in r.stderr
-    assert path.read_text() == textwrap.dedent(text)            # not emptied by the failure
+    assert path.read_text() == textwrap.dedent(text) and not out.exists()   # nothing written
 
 
 def test_failed_make_effective_writes_nothing(tmp_path):
     out = tmp_path / 'eff.yaml'
-    r = _script('--make_effective', '--out', out, '--source', _src(tmp_path, 'venvs:\n  x: ""\n'), '--fallback', 'triton==3.9.0')
+    r = _script('effective', '--out', out, '--source', _src(tmp_path, 'venvs:\n  x: ""\n'), '--fallback_file', _pinfile(tmp_path))
     assert r.returncode != 0 and not out.exists()
 
 
@@ -322,9 +359,28 @@ def test_failed_make_effective_writes_nothing(tmp_path):
 ])
 def test_source_yaml_errors(tmp_path, text, message):
     out = tmp_path / 'eff.yaml'
-    r = _script('--make_effective', '--out', out, '--source', _src(tmp_path, text), '--fallback', 'triton==3.9.0')
+    r = _script('effective', '--out', out, '--source', _src(tmp_path, text), '--fallback_file', _pinfile(tmp_path))
     assert r.returncode != 0 and message in r.stderr and 'Traceback' not in r.stderr, r.stderr
 
 
 def test_python_entry_tolerates_whitespace():
     assert altwheel.parse_entry('v', ' python:/opt/py/bin/python ').value == '/opt/py/bin/python'
+
+
+@pytest.mark.parametrize('no_packages', [False, True], ids=['packages', 'no_packages'])
+def test_outputs_are_not_rewritten_when_unchanged(tmp_path, no_packages):
+    """The venvs include and the effective/resolved yamls are CMake inputs: same content, same mtime."""
+    import os
+    config = _config(tmp_path, {'default': f'triton @ file://{WHL}'})
+    outs = {'venvs.cmake': ['venvs', config, '--cmake', tmp_path / 'venvs.cmake'],
+            'eff.yaml': ['effective', '--out', tmp_path / 'eff.yaml', '--source', config,
+                         '--fallback_file', _pinfile(tmp_path)]}
+    for name, args in outs.items():
+        out = tmp_path / name
+        assert _script(*args, no_packages=no_packages).returncode == 0
+        os.utime(out, ns=(10**9, 10**9))                       # an old mtime a rewrite would replace
+        assert _script(*args, no_packages=no_packages).returncode == 0
+        assert out.stat().st_mtime_ns == 10**9, name           # untouched
+    config.write_text(config.read_text() + "  other: 'triton==3.9.0'\n")
+    assert _script(*outs['venvs.cmake'], no_packages=no_packages).returncode == 0
+    assert 'other' in (tmp_path / 'venvs.cmake').read_text()    # a real change is written

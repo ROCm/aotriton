@@ -300,7 +300,7 @@ if [[ ${SUITE_SELECT_IMAGE} -gt 0 ]]; then
   # The source yaml: --yaml, whose venvs.default is --triton or else the
   # third_party/triton.txt pin when it names none. One yaml, one code path, from
   # here to the resolved config the build reads.
-  altwheel_effective_yaml "${SCRIPT_DIR}/.." "${SUITE_YAML}" "${CACHE_DIR}/tmpconfig.yaml" "${SUITE_TRITON}" || {
+  altwheel_effective_yaml "${SCRIPT_DIR}/.." "${SUITE_YAML}" "${CACHE_DIR}/effective.yaml" "${SUITE_TRITON}" || {
     echo "Error: could not work out the Triton to build${SUITE_YAML:+ from ${SUITE_YAML}}." >&2
     exit 1
   }
@@ -308,10 +308,10 @@ if [[ ${SUITE_SELECT_IMAGE} -gt 0 ]]; then
     --wheel_output_dir "${WHEEL_CACHE_DIR}" \
     --version_suffix "${TRITON_WHEEL_VERSION_SUFFIX}" \
     --python "${RELEASE_PYVER}" \
-    --altwheel_yaml "${CACHE_DIR}/tmpconfig.yaml" || exit 1
+    --altwheel_yaml "${CACHE_DIR}/effective.yaml" || exit 1
 
   # Resolve wheel configuration for image builds, in place.
-  altwheel_resolve_config "${CACHE_DIR}/tmpconfig.yaml" "${WHEEL_CACHE_DIR}" "/cache/wheels" "${RELEASE_PYVER}" || exit 1
+  altwheel_resolve_config "${CACHE_DIR}/effective.yaml" "${CACHE_DIR}/tmpconfig.yaml" "${WHEEL_CACHE_DIR}" "/cache/wheels" "${RELEASE_PYVER}" || exit 1
   WHEEL_CFG="/cache/tmpconfig.yaml"
 
   # The FlyDSL compiler wheel, on the Triton wheels' terms: built here, cached

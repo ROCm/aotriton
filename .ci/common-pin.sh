@@ -32,25 +32,17 @@ pin_line() {
 # needs no aotriton install and no python3-packaging (it has a stdlib fallback).
 _PIN_ALTWHEEL_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")/../python" && pwd)/altwheel.py"
 
-# <field> of the requirement in pin file <file>: name, url, specifier, marker,
-# or for a git+ requirement origin, ref, sha. Empty when not applicable. An empty
-# pin is an error: these files exist to name something.
+# <field> of the requirement in pin file <file>: requirement, or for a git+ one origin,
+# ref, sha (empty without a pin) or commit (sha, else ref). An empty pin is an error:
+# these files exist to name something.
 pin_requirement_field() {
-  local file="$1" field="$2" pin
-  pin="$(pin_line "${file}")" || return 1
-  if [[ -z "${pin}" ]]; then
-    echo "Error: ${file} is empty; it must hold one PEP 508 requirement." >&2
-    return 1
-  fi
-  python3 "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field "${field}"
+  python3 "${_PIN_ALTWHEEL_PY}" pin --file "$1" --field "$2"
 }
 
 # Succeeds iff the requirement in <file> is a git+ direct reference, i.e. names
 # a commit to build rather than something pip can fetch.
 pin_is_git() {
-  local pin
-  pin="$(pin_line "$1")" || return 1
-  [[ -n "${pin}" ]] && python3 "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --is_git
+  python3 "${_PIN_ALTWHEEL_PY}" pin --file "$1" --is_git 2>/dev/null
 }
 
 # One git pin, a PEP 508 direct reference: `<name> @ git+<scheme>://<url>@<ref>[#<sha1>]`:
@@ -77,14 +69,12 @@ pin_is_git() {
 # stays unambiguous for git+ssh://git@host/org/repo@ref. The scp-style
 # git@github.com:org/repo is rejected, not guessed at.
 parse_git_pin() {
-  local pin="$1" src="$2" origin ref sha
-  if ! origin="$(python3 "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field origin 2>&1)"; then
-    echo "Error: cannot use the pin in ${src}: ${origin}" >&2
+  local pin="$1" src="$2" fields
+  fields="$(python3 "${_PIN_ALTWHEEL_PY}" pin "${pin}" --field origin --field commit)" || {
+    echo "Error: cannot use the pin in ${src}." >&2
     return 1
-  fi
-  ref="$(python3 "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field ref)" || return 1
-  sha="$(python3 "${_PIN_ALTWHEEL_PY}" --requirement "${pin}" --field sha)" || return 1
-  printf '%s\n%s\n' "git+${origin}" "${sha:-${ref}}"
+  }
+  printf 'git+%s\n' "${fields}"
 }
 
 parse_llvm_pin() {

@@ -321,110 +321,159 @@ def resolve_source(d, wheel_dir, container_wheel_dir, pyver) -> dict:
 
 # --- command line ---
 
-_REQUIREMENT_FIELDS = ['origin', 'ref', 'sha']
-_VENV_FIELDS = ['mode', 'value']
-# `--plan` prints one line per entry: PlanItem's fields, in order, joined by this
-# (non-whitespace, so `read` keeps empty fields) character; todo is 1 or 0.
+def read_pin(path) -> str:
+    """The one requirement a third_party/*.txt pin file holds: its only non-comment line."""
+    lines = [x.strip() for x in Path(path).read_text().splitlines() if x.strip() and not x.strip().startswith('#')]
+    if len(lines) != 1:
+        raise ValueError(f'must hold exactly one requirement, has {len(lines)}')
+    return lines[0]
+
+
+def _write(path, text):
+    """Write <text> to <path> only if that changes the file (utils.LazyFile). These files are
+    CMake configure dependencies and build inputs: rewriting identical content would
+    bump the mtime and trigger a reconfigure and rebuild. The text is computed first, so a
+    failure leaves the file alone."""
+    with _compat('lazy_file').LazyFile(Path(path)) as f:
+        f.write(text)
+
+
+def _pin(a):
+    text = read_pin(a.file) if a.file else a.requirement
+    req = parse_requirement(text)
+    if a.is_git:
+        sys.exit(0 if req.url is not None and req.url.startswith('git+') else 1)
+    git = parse_git_requirement(text) if set(a.field) - {'requirement'} else None
+    values = {'requirement': text}
+    if git is not None:
+        values |= {'origin': git.origin, 'ref': git.ref, 'sha': git.sha or '', 'commit': git.sha or git.ref}
+    return ''.join(f'{values[f]}\n' for f in a.field)
+
+
+def _venvs(a):
+    venvs = parse_venvs(load(a.config))
+    if not a.cmake:
+        return ''.join(f'{n}\t{e.mode}\t{e.value}\n' for n, e in venvs.items())
+    # A CMake include: the names, and per venv its mode and value. A bracket argument
+    # keeps a ';' of an environment marker out of CMake's list syntax.
+    lines = [f'set(ALT_VENV_NAMES "{";".join(venvs)}")']
+    for name, e in venvs.items():
+        if ']==]' in e.value:
+            raise ValueError(f'venv {name!r}: {e.value!r} cannot be written as a CMake bracket argument')
+        lines += [f'set(ALT_VENV_{name}_MODE "{e.mode}")', f'set(ALT_VENV_{name}_VALUE [==[{e.value}]==])']
+    _write(a.cmake, '\n'.join(lines) + '\n')
+    return ''
+
+
+def _effective(a):
+    d = make_effective(read_source(a.source), a.override, read_pin(a.fallback_file))
+    _write(a.out, yaml.safe_dump(d, sort_keys=False))
+    return ''
+
+
+# `plan` prints one line per entry that still has to be built or fetched, fields joined by
+# this (non-whitespace, so bash's `read` keeps empty fields) character:
+#   git <key> <commit> <origin> <pat_environ>      build the commit, with the PAT in that variable
+#   pip <key> <requirement> <index file name>      `pip wheel` it; the index file records its name
 PLAN_SEPARATOR = '\x1f'
 
 
-def parse():
-    p = argparse.ArgumentParser(description='Read the resolved altwheel config, one requirement, or the '
-                                            'source format. Without --venv, print every venv name as a CMake list.')
-    p.add_argument('config', nargs='?', default=None, help='resolved altwheel YAML')
-    p.add_argument('--venv', default=None, help='print one field of this venv entry')
-    p.add_argument('--requirement', default=None,
-                   help='a PEP 508 requirement instead of a config; without --field or '
-                        '--is_git, only validate it')
-    p.add_argument('--field', choices=_VENV_FIELDS + _REQUIREMENT_FIELDS, default=None,
-                   help='venv entry: mode or value (default value). git+ requirement: origin, ref, sha '
-                        '(empty if absent)')
-    p.add_argument('--is_git', action='store_true',
-                   help='with --requirement: exit status 0 iff it is a git+ direct reference')
-    p.add_argument('--make_effective', action='store_true',
-                   help='source format: write --out, a copy of --source (or an empty yaml) with venvs.default '
-                        'set to --override, else its own, else --fallback')
-    p.add_argument('--source', default=None, help='with --make_effective: the source yaml, if any')
-    p.add_argument('--out', default=None, help='with --make_effective: where to write')
-    p.add_argument('--override', default=None, help='with --make_effective: the default requirement to force')
-    p.add_argument('--fallback', default=None, help='with --make_effective: the default if the yaml has none')
-    p.add_argument('--plan', default=None, metavar='YAML',
-                   help='source format: print what each entry needs (see PlanItem), needs --wheel_dir and --python')
-    p.add_argument('--resolve', default=None, metavar='YAML',
-                   help='source format: rewrite YAML in place to the resolved format, needs --wheel_dir, '
-                        '--container_wheel_dir and --python')
-    p.add_argument('--wheel_dir', default=None, help='the wheel cache, as the caller sees it')
-    p.add_argument('--container_wheel_dir', default=None, help='the wheel cache, as the build will see it')
-    p.add_argument('--python', default=None, help='X.Y: the CPython the wheels must be built for')
-    args = p.parse_args()
-    modes = [x for x in (args.config, args.requirement, args.plan, args.resolve) if x is not None]
-    modes += [args.make_effective] if args.make_effective else []
-    if len(modes) != 1:
-        p.error('give exactly one of a config file, --requirement, --make_effective, --plan or --resolve')
-    if args.config is not None and (args.is_git or args.field in _REQUIREMENT_FIELDS):
-        p.error('--is_git and the requirement fields need --requirement')
-    if args.requirement is not None and (args.venv is not None or args.field in _VENV_FIELDS):
-        p.error('--venv, mode and value need a config file')
-    if args.make_effective and not args.out:
-        p.error('--make_effective needs --out')
-    if args.plan is not None and not (args.wheel_dir and args.python):
-        p.error('--plan needs --wheel_dir and --python')
-    if args.resolve is not None and not (args.wheel_dir and args.container_wheel_dir and args.python):
-        p.error('--resolve needs --wheel_dir, --container_wheel_dir and --python')
-    return args
-
-
-def _main_requirement(args):
-    try:
-        req = parse_requirement(args.requirement)
-        if args.is_git:
-            sys.exit(0 if req.url is not None and req.url.startswith('git+') else 1)
-        value = getattr(parse_git_requirement(args.requirement), args.field) if args.field else None
-    except ValueError as e:
-        sys.exit(str(e))
-    print(value or '', end='')
-
-
-def _main_source(args):
-    path = args.plan or args.resolve or args.source
-    try:
-        d = read_source(path)
-        if args.make_effective:
-            text, out = yaml.safe_dump(make_effective(d, args.override, args.fallback), sort_keys=False), args.out
-        elif args.plan is not None:
-            for item in plan_source(d, args.wheel_dir, args.python):
-                print(PLAN_SEPARATOR.join([item.key, item.commit, item.origin, item.pat_environ, item.requirement,
-                                           item.wheel, item.index, '1' if item.todo else '0']))
-            return
+def _plan(a):
+    rows = []
+    for item in plan_source(read_source(a.yaml), a.wheel_dir, a.python):
+        if not item.todo:
+            if item.wheel:
+                print(f'{item.key}: already cached: {Path(item.wheel).name}', file=sys.stderr)
+        elif item.commit:
+            rows.append(['git', item.key, item.commit, item.origin, item.pat_environ])
         else:
-            text = yaml.safe_dump(resolve_source(d, args.wheel_dir, args.container_wheel_dir, args.python),
-                                  sort_keys=False)
-            out = args.resolve
-        # Only now: opening the file first would empty it when the work above fails.
-        with open(out, 'w') as f:
-            f.write(text)
-    except (ValueError, yaml.YAMLError, OSError) as e:
-        sys.exit(f'{path or args.out}: {e}')
+            rows.append(['pip', item.key, item.requirement, Path(item.index).name])
+    return ''.join(PLAN_SEPARATOR.join(row) + '\n' for row in rows)
+
+
+def _resolve(a):
+    d = resolve_source(read_source(a.yaml), a.wheel_dir, a.container_wheel_dir, a.python)
+    _write(a.out, yaml.safe_dump(d, sort_keys=False))
+    return ''
+
+
+def parse():
+    p = argparse.ArgumentParser(description='PEP 508 pins and altwheel configs (Triton wheels per GPU arch).',
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='command', required=True, metavar='command')
+
+    def add(name, summary, examples, handler):
+        sp = sub.add_parser(name, help=summary, description=summary, epilog='Examples:\n' + examples,
+                            formatter_class=argparse.RawDescriptionHelpFormatter)
+        sp.set_defaults(handler=handler)
+        return sp
+
+    sp = add('pin', 'Read a PEP 508 requirement, given or from a third_party/*.txt pin file.',
+             '  altwheel.py pin --file third_party/triton.txt --field origin --field commit\n'
+             '  altwheel.py pin "triton @ git+https://github.com/ROCm/triton@main#<sha1>" --is_git',
+             _pin)
+    sp.add_argument('requirement', nargs='?', help='the requirement; or --file')
+    sp.add_argument('--file', help='a pin file holding exactly one requirement')
+    sp.add_argument('--field', action='append', default=[],
+                    choices=['requirement', 'origin', 'ref', 'sha', 'commit'],
+                    help='print this field, one line each, in the order given (repeatable). origin, ref, '
+                         'sha: of a git+ requirement (sha empty without a pin); commit is sha, else ref. '
+                         'Without --field only validate')
+    sp.add_argument('--is_git', action='store_true', help='print nothing; exit 0 iff a git+ requirement')
+
+    sp = add('venvs', 'Read a resolved altwheel config (docs/AltWheelExample.yaml).',
+             '  altwheel.py venvs build/altwheel.yaml\n'
+             '  altwheel.py venvs build/altwheel.yaml --cmake build/altwheel_venvs.cmake',
+             _venvs)
+    sp.add_argument('config', help='resolved altwheel yaml')
+    sp.add_argument('--cmake', metavar='OUT', help='write a CMake include setting ALT_VENV_NAMES and, '
+                                                   'per venv NAME, ALT_VENV_<NAME>_MODE and _VALUE; '
+                                                   'default: print name, mode, value')
+
+    sp = add('effective', 'Write the source yaml (.ci/AltWheelExample.yaml) every wheel step works from: '
+                          'the given one, or an empty one, with venvs.default set.',
+             '  altwheel.py effective --out /tmp/triton.yaml --source .ci/0.15b.yaml \\\n'
+             '    --fallback_file third_party/triton.txt\n'
+             "  altwheel.py effective --out /tmp/triton.yaml --fallback_file third_party/triton.txt \\\n"
+             "    --override 'triton @ git+file:///home/me/triton@my-branch#<sha1>'",
+             _effective)
+    sp.add_argument('--out', required=True)
+    sp.add_argument('--source', help='the source yaml, if any')
+    sp.add_argument('--override', help='the default requirement, over the yaml\'s own')
+    sp.add_argument('--fallback_file', required=True, help='pin file whose requirement is the default if '
+                                                           'the yaml and --override name none')
+
+    sp = add('plan', 'Print what still has to be built or fetched for each entry (see PLAN_SEPARATOR).',
+             '  altwheel.py plan /tmp/triton.yaml --wheel_dir ../wheels --python 3.12',
+             _plan)
+    sp.add_argument('yaml', help='an effective source yaml')
+    sp.add_argument('--wheel_dir', required=True, help='the wheel cache')
+    sp.add_argument('--python', required=True, help='X.Y: the CPython the wheels must be built for')
+
+    sp = add('resolve', 'Write the resolved config: every entry becomes the wheel built for it.',
+             '  altwheel.py resolve /tmp/triton.yaml --out /tmp/resolved.yaml --wheel_dir ../wheels \\\n'
+             '    --container_wheel_dir /cache/wheels --python 3.12',
+             _resolve)
+    sp.add_argument('yaml', help='an effective source yaml')
+    sp.add_argument('--out', required=True)
+    sp.add_argument('--wheel_dir', required=True, help='the wheel cache, as the caller sees it')
+    sp.add_argument('--container_wheel_dir', required=True, help='the wheel cache, as the build will see it '
+                                                                '(absolute: it becomes a file:// URL)')
+    sp.add_argument('--python', required=True, help='X.Y: the CPython the wheels were built for')
+    return p.parse_args()
 
 
 def main():
-    args = parse()
-    if args.requirement is not None:
-        _main_requirement(args)
-        return
-    if args.make_effective or args.plan is not None or args.resolve is not None:
-        _main_source(args)
-        return
+    a = parse()
+    target = getattr(a, 'file', None) or getattr(a, 'requirement', None) or getattr(a, 'yaml', None) \
+        or getattr(a, 'config', None) or a.command
+    if a.command == 'pin' and bool(a.file) == bool(a.requirement):
+        sys.exit('pin: give a requirement or --file')
     try:
-        venvs = parse_venvs(load(args.config))
-    except ValueError as e:
-        sys.exit(f'{args.config}: {e}')
-    if args.venv is None:
-        print(';'.join(venvs), end='')
-        return
-    if args.venv not in venvs:
-        sys.exit(f'{args.config}: no venvs.{args.venv} entry')
-    print(getattr(venvs[args.venv], args.field or 'value'), end='')
+        out = a.handler(a)
+    except (ValueError, yaml.YAMLError, OSError) as e:
+        sys.exit(f'{target}: {e}')
+    print(out, end='')
 
 
 if __name__ == '__main__':
