@@ -1,23 +1,22 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Stand-in for the PyYAML API python/altwheel.py uses, for hosts without
-python3-yaml (the .ci/.tune build hosts, which run altwheel.py as a plain file):
+"""Stand-in for the PyYAML API python/altwheel.py uses, for hosts without python3-yaml
+(the .ci/.tune build hosts, which run altwheel.py as a plain file):
 
     yaml.safe_load(stream_or_str)
-    yaml.safe_dump(data, stream=None, sort_keys=False)
+    yaml.safe_dump(data, sort_keys=False)
     yaml.YAMLError
 
-Only that is matched, over the subset the altwheel yamls use: block mappings and
-sequences, plain / 'single' / "double" quoted scalars, flow {a: b} and [a, b],
-comments. Anything else (anchors, aliases, tags, block scalars `|` `>`, multi-line
-plain scalars, tabs, several documents, `? ` keys, hex/octal/inf/nan numbers) is
-REFUSED with a YAMLError: a subset parser that silently misreads a file is worse
-than a missing package. Scalars resolve as PyYAML's safe_load resolves them
-(YAML 1.1: yes/no/on/off are booleans).
+and for the yaml altwheel reads and writes, nothing more: block mappings and block
+sequences whose scalars are all STRINGS, plain or 'single' or "double" quoted, and
+comments. A plain scalar PyYAML would read as another type (true/yes/on, null, ~, a
+number) must be quoted here; flow collections other than {} and [], anchors, tags,
+block scalars, multi-line scalars, tabs and several documents are refused too. Anything
+else is read exactly as PyYAML reads it, and a file outside the subset is an error,
+never misread.
 
-Delete this file, and the `except ImportError` in altwheel.py, once every host
-has PyYAML.
+Delete this file, and the `except ImportError` in altwheel.py, once every host has PyYAML.
 """
 
 import json
@@ -28,233 +27,132 @@ class YAMLError(Exception):
     pass
 
 
-def _unsupported(what, lineno):
-    return YAMLError(f'line {lineno}: {what} is not supported by this minimal YAML reader '
-                     f'(install PyYAML)')
+def _refuse(what, lineno):
+    return YAMLError(f'line {lineno}: {what} is not supported by this minimal YAML reader (install PyYAML)')
 
 
-_BOOL = {'true': True, 'false': False, 'yes': True, 'no': False, 'on': True, 'off': False}
-_INT_RE = re.compile(r'[-+]?(?:0|[1-9][0-9]*)')
-_FLOAT_RE = re.compile(r'[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?')
-# integers PyYAML resolves that we do not: 0x1F, 0o17, 0b1, 0755, 1_000, 1:30 (sexagesimal)
-_NUMBERISH_RE = re.compile(r'[-+]?(?:0[0-9xXoObB_][0-9a-fA-F_]*|[0-9][0-9_]*_[0-9_]*|[0-9]+(?::[0-5]?[0-9])+(?:\.[0-9_]*)?)')
-_SPECIAL_RE = re.compile(r'[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)')
+# What PyYAML's safe_load resolves to something other than a string.
+_NOT_STRINGS = {'true', 'True', 'TRUE', 'false', 'False', 'FALSE', 'yes', 'Yes', 'YES', 'no', 'No', 'NO',
+                'on', 'On', 'ON', 'off', 'Off', 'OFF', 'null', 'Null', 'NULL', '~'}
+_NUMBER_RE = re.compile(
+    r'[-+]?0b[01_]+|[-+]?0[0-7_]+|[-+]?(?:0|[1-9][0-9_]*)|[-+]?0x[0-9a-fA-F_]+|[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+'
+    r'|[-+]?[0-9][0-9_]*\.[0-9_]*(?:[eE][-+][0-9]+)?|\.[0-9_]+(?:[eE][-+][0-9]+)?'
+    r'|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)')
 
 
-def _plain(text, lineno):
-    if text in ('', '~') or text.lower() == 'null':
-        return None
-    if text.lower() in _BOOL:
-        return _BOOL[text.lower()]
-    if _INT_RE.fullmatch(text):
-        return int(text)
-    if _FLOAT_RE.fullmatch(text):
-        return float(text)
-    if _SPECIAL_RE.fullmatch(text) or _NUMBERISH_RE.fullmatch(text):
-        raise _unsupported(f'the number-like scalar {text!r}', lineno)
-    if text[0] in '&*!|>%@`' or text.startswith(('? ', '--- ')) or text == '---':
-        raise _unsupported(f'a scalar starting with {text[0]!r}', lineno)
-    return text
-
-
-_ESCAPES = {'0': '\0', 'a': '\a', 'b': '\b', 't': '\t', '\t': '\t', 'n': '\n', 'v': '\v', 'f': '\f', 'r': '\r',
-            'e': '\x1b', ' ': ' ', '"': '"', '/': '/', '\\': '\\', 'N': '\x85', '_': '\xa0',
-            'L': '\u2028', 'P': '\u2029'}
-_HEX_ESCAPES = {'x': 2, 'u': 4, 'U': 8}
-
-
-def _quoted(text, lineno):
-    """text starts with a quote and ends at the matching one."""
-    if text[0] == "'":
-        if len(text) < 2 or text[-1] != "'":
-            raise YAMLError(f'line {lineno}: unterminated quoted scalar (a quoted scalar spanning lines is not supported; install PyYAML)')
-        return text[1:-1].replace("''", "'")
-    if len(text) < 2 or text[-1] != '"':
-        raise YAMLError(f'line {lineno}: unterminated quoted scalar (a quoted scalar spanning lines is not supported; install PyYAML)')
-    body, out, i = text[1:-1], [], 0
-    while i < len(body):
-        c = body[i]
-        if c != '\\':
-            out.append(c)
-            i += 1
-            continue
-        i += 1
-        e = body[i:i + 1]
-        if e in _ESCAPES:
-            out.append(_ESCAPES[e])
-            i += 1
-        elif e in _HEX_ESCAPES:
-            digits = body[i + 1:i + 1 + _HEX_ESCAPES[e]]
-            try:
-                out.append(chr(int(digits, 16)))
-            except ValueError:
-                raise YAMLError(f'line {lineno}: bad escape \\{e}{digits}') from None
-            i += 1 + _HEX_ESCAPES[e]
-        else:
-            raise _unsupported(f'the escape \\{e}', lineno)
-    return ''.join(out)
-
-
-def _scan(text, stops, lineno, start=0):
-    """Index of the first char of `stops` at nesting depth 0 and outside quotes, or len."""
-    depth, quote, i = 0, None, start
+def _quote_end(text, lineno):
+    """Index just past the quoted token <text> starts with."""
+    q, i = text[0], 1
     while i < len(text):
-        c = text[i]
-        if quote:
-            if c == '\\' and quote == '"':
+        if text[i] == '\\' and q == '"':
+            i += 1
+        elif text[i] == q:
+            if q == "'" and text[i + 1:i + 2] == "'":
                 i += 1
-            elif c == quote:
-                if quote == "'" and text[i + 1:i + 2] == "'":
-                    i += 1
-                else:
-                    quote = None
-        elif c in '\'"' and (i == start or text[i - 1] in ' ,[{:'):
-            quote = c
-        elif c in '[{':
-            depth += 1
-        elif c in ']}':
-            depth -= 1
-        elif depth == 0 and c in stops:
-            return i
+            else:
+                return i + 1
         i += 1
-    if quote:
-        raise YAMLError(f'line {lineno}: unterminated quoted scalar (a quoted scalar spanning lines is not supported; install PyYAML)')
-    return len(text)
+    raise YAMLError(f'line {lineno}: unterminated quoted scalar (one spanning lines is not supported; install PyYAML)')
 
 
 def _scalar(text, lineno):
+    """A value: a string; None if empty."""
     text = text.strip()
-    if text[:1] in ('"', "'"):
-        return _quoted(text, lineno)
-    if text[:1] in ('[', '{'):
-        return _flow(text, lineno)
-    return _plain(text, lineno)
+    if not text:
+        return None
+    if text[0] in '"\'':
+        if _quote_end(text, lineno) != len(text):
+            raise _refuse(f'text after the quoted scalar {text!r}', lineno)
+        if text[0] == "'":
+            return text[1:-1].replace("''", "'")
+        try:
+            return json.loads(text)
+        except ValueError:
+            raise _refuse(f'the escapes of {text}', lineno) from None
+    if text in ('{}', '[]'):
+        return {} if text == '{}' else []
+    if text[0] in '[{&*!|>%@`':
+        raise _refuse(f'a value starting with {text[0]!r}', lineno)
+    if text in _NOT_STRINGS or _NUMBER_RE.fullmatch(text):
+        raise _refuse(f'the unquoted {text!r}, which YAML reads as a boolean, null or number: write it in quotes', lineno)
+    return text
 
 
 def _split_key(text, lineno):
-    """'key: value' -> (key, value-text), or None if there is no mapping key."""
-    i = 0
-    while True:
-        i = _scan(text, ':', lineno, i)
-        if i >= len(text):
-            return None
-        if i + 1 == len(text) or text[i + 1] == ' ':
-            return _scalar(text[:i], lineno), text[i + 1:].strip()
-        i += 1
-
-
-def _flow(text, lineno):
-    if text[0] == '[':
-        if text[-1] != ']':
-            raise _unsupported('a flow sequence spanning lines', lineno)
-        inner = text[1:-1]
-    else:
-        if text[-1] != '}':
-            raise _unsupported('a flow mapping spanning lines', lineno)
-        inner = text[1:-1]
-    items, pos = [], 0
-    while inner[pos:].strip():
-        end = _scan(inner, ',', lineno, pos)
-        items.append(inner[pos:end].strip())
-        pos = end + 1
-    if text[0] == '[':
-        return [_scalar(i, lineno) for i in items]
-    out = {}
-    for item in items:
-        kv = _split_key(item, lineno)
-        if kv is None:
-            raise _unsupported(f'the flow mapping entry {item!r}', lineno)
-        out[kv[0]] = _scalar(kv[1], lineno) if kv[1] else None
-    return out
+    """'key: value' -> (key, value text), or None if there is no mapping key."""
+    if text[0] in '"\'':
+        end = _quote_end(text, lineno)
+        rest = text[end:]
+        return (_scalar(text[:end], lineno), rest[1:]) if rest[:1] == ':' and rest[1:2] in ('', ' ') else None
+    m = re.search(r': |:$', text)
+    return (_scalar(text[:m.start()], lineno), text[m.end():]) if m else None
 
 
 def _strip_comment(line):
-    quote, skip = None, False
-    for i, c in enumerate(line):
-        if skip:
-            skip = False
-        elif quote:
-            if c == '\\' and quote == '"':
-                skip = True     # the escaped character cannot close the quote
-            elif c == quote:
-                if quote == "'" and line[i + 1:i + 2] == "'":
-                    skip = True     # '' is an escaped quote, not the end
-                else:
-                    quote = None
-        elif c in '\'"' and (i == 0 or line[i - 1] in ' ,[{:-'):
-            quote = c
-        elif c == '#' and (i == 0 or line[i - 1] in ' \t'):
+    i = 0
+    while i < len(line):
+        if line[i] in '"\'' and (i == 0 or line[i - 1] in ' :-'):
+            i = _quote_end(line[i:], 0) + i
+            continue
+        if line[i] == '#' and (i == 0 or line[i - 1] in ' \t'):
             return line[:i]
+        i += 1
     return line
 
 
 def _lines(text):
-    out = []
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        if raw.startswith('﻿'):
-            raw = raw[1:]
-        line = _strip_comment(raw).rstrip()
+    out, raw_lines = [], text.splitlines()
+    for lineno, raw in enumerate(raw_lines, 1):
+        line = _strip_comment(raw.removeprefix('﻿')).rstrip()
         if not line.strip():
             continue
-        if line.startswith('%'):
-            raise _unsupported('a directive', lineno)
-        if line.strip() in ('---', '...') or line.startswith(('--- ', '... ')):
+        if line.startswith('%') or line.strip() in ('---', '...') or line.startswith(('--- ', '... ')):
             if line.strip() == '---' and not out:
                 continue            # one leading document marker
-            if line.strip() == '...' and lineno == len(text.splitlines()):
-                continue            # and one trailing one, which PyYAML writes after a bare scalar
-            raise _unsupported('a document marker (several documents)', lineno)
+            raise _refuse('a directive or document marker', lineno)
         stripped = line.lstrip(' ')
         if stripped.startswith('\t') or '\t' in line[:len(line) - len(stripped)]:
-            raise _unsupported('a tab for indentation', lineno)
+            raise _refuse('a tab for indentation', lineno)
         out.append((len(line) - len(stripped), stripped, lineno))
     return out
 
 
+def _is_dash(text):
+    return text == '-' or text.startswith('- ')
+
+
 class _Reader:
     def __init__(self, lines):
-        self.lines = lines
-        self.pos = 0
+        self.lines, self.pos = lines, 0
 
     def peek(self):
         return self.lines[self.pos] if self.pos < len(self.lines) else None
 
     def block(self, indent):
-        indent_, text, lineno = self.peek()
-        if indent_ != indent:
-            raise YAMLError(f'line {lineno}: bad indentation')
-        if text == '-' or text.startswith('- '):
+        _, text, lineno = self.peek()
+        if _is_dash(text):
             return self.sequence(indent)
         if _split_key(text, lineno) is None:
-            raise _unsupported('a multi-line or top-level plain scalar', lineno)
+            raise _refuse('a multi-line or top-level plain scalar', lineno)
         return self.mapping(indent)
 
-    def value(self, text, lineno, parent_indent, allow_same_indent_sequence):
+    def value(self, text, lineno, indent, same_indent_sequence):
         """The value of `key:` / `-`: inline text, or the block that follows."""
-        if text:
-            if text[0] in '&*!|>':
-                raise _unsupported(f'a value starting with {text[0]!r}', lineno)
-            nxt = self.peek()
-            if nxt is not None and nxt[0] > parent_indent:
-                raise _unsupported('a multi-line scalar', nxt[2])
-            return _scalar(text, lineno)
         nxt = self.peek()
-        if nxt is None:
-            return None
-        if nxt[0] > parent_indent:
+        if text.strip():
+            if nxt is not None and nxt[0] > indent:
+                raise _refuse('a multi-line scalar', nxt[2])
+            return _scalar(text, lineno)
+        if nxt is not None and nxt[0] > indent:
             return self.block(nxt[0])
-        if allow_same_indent_sequence and nxt[0] == parent_indent and (nxt[1] == '-' or nxt[1].startswith('- ')):
-            return self.sequence(parent_indent)
+        if same_indent_sequence and nxt is not None and nxt[0] == indent and _is_dash(nxt[1]):
+            return self.sequence(indent)           # `key:` followed by `- item` at the key's column
         return None
 
     def mapping(self, indent):
         out = {}
-        while (line := self.peek()) is not None and line[0] == indent:
+        while (line := self.peek()) is not None and line[0] == indent and not _is_dash(line[1]):
             _, text, lineno = line
-            if text == '-' or text.startswith('- '):
-                break
-            if text.startswith('? '):
-                raise _unsupported('a complex mapping key', lineno)
             kv = _split_key(text, lineno)
             if kv is None:
                 raise YAMLError(f'line {lineno}: expected "key: value"')
@@ -266,90 +164,57 @@ class _Reader:
 
     def sequence(self, indent):
         out = []
-        while (line := self.peek()) is not None and line[0] == indent and (line[1] == '-' or line[1].startswith('- ')):
+        while (line := self.peek()) is not None and line[0] == indent and _is_dash(line[1]):
             _, text, lineno = line
             rest = text[1:].lstrip(' ')
             self.pos += 1
-            if not rest:
-                out.append(self.value('', lineno, indent, False))
-            elif rest == '-' or rest.startswith('- '):
-                # `- - x`: a sequence inside the item, at the inner dash's column
-                col = indent + (len(text) - len(rest))
+            if _is_dash(rest):
+                raise _refuse('a sequence directly inside a sequence', lineno)
+            if rest and _split_key(rest, lineno) is not None:
+                # `- key: value`: the mapping continues on the following lines at the key's column
                 self.pos -= 1
-                self.lines[self.pos] = (col, rest, lineno)
-                out.append(self.sequence(col))
-            elif _split_key(rest, lineno) is not None and rest[0] not in '[{"\'':
-                # `- key: value`: the mapping continues on following lines at the key's column
-                col = indent + (len(text) - len(rest))
-                self.pos -= 1
-                self.lines[self.pos] = (col, rest, lineno)
-                out.append(self.mapping(col))
+                self.lines[self.pos] = (indent + len(text) - len(rest), rest, lineno)
+                out.append(self.mapping(indent + len(text) - len(rest)))
             else:
                 out.append(self.value(rest, lineno, indent, False))
         return out
 
 
 def safe_load(stream):
-    text = stream if isinstance(stream, str) else stream.read()
-    lines = _lines(text)
+    lines = _lines(stream if isinstance(stream, str) else stream.read())
     if not lines:
         return None
     reader = _Reader(lines)
-    if len(lines) == 1 and lines[0][0] == 0 and _split_key(lines[0][1], lines[0][2]) is None \
-            and not lines[0][1].startswith('- '):
-        return _scalar(lines[0][1], lines[0][2])
     result = reader.block(lines[0][0])
     if reader.peek() is not None:
         raise YAMLError(f'line {reader.peek()[2]}: bad indentation')
     return result
 
 
-# --- dump ---
-
-_SAFE_PLAIN_RE = re.compile(r'[A-Za-z_./][A-Za-z0-9_./+-]*')
+_PLAIN_RE = re.compile(r'[A-Za-z_./][A-Za-z0-9_./+-]*')
 
 
-def _dump_scalar(value):
-    if value is None:
-        return 'null'
-    if value is True:
-        return 'true'
-    if value is False:
-        return 'false'
-    if isinstance(value, float) and (value != value or value in (float('inf'), float('-inf'))):
-        raise YAMLError(f'cannot dump {value!r}')   # would read back as a string
-    if isinstance(value, (int, float)):
-        return repr(value)
-    if not isinstance(value, str):
-        raise YAMLError(f'cannot dump {type(value).__name__}')
+def _dump_str(value):
     # Plain only when no reader could take it for anything but this string.
-    if _SAFE_PLAIN_RE.fullmatch(value) and _plain_resolves_to_str(value):
+    if _PLAIN_RE.fullmatch(value) and value not in _NOT_STRINGS and not _NUMBER_RE.fullmatch(value):
         return value
-    return json.dumps(value, ensure_ascii=False)
-
-
-def _plain_resolves_to_str(value):
-    try:
-        return _plain(value, 0) == value
-    except YAMLError:
-        return False
+    return json.dumps(value)
 
 
 def _dump(value, indent, out):
     pad = ' ' * indent
-    if isinstance(value, dict):
-        if not value:
-            return out.append(pad + '{}')
-        for k, v in value.items():
-            key = _dump_scalar(k)
+    if isinstance(value, (dict, list)) and not value:
+        out.append(pad + ('{}' if isinstance(value, dict) else '[]'))
+    elif isinstance(value, dict):
+        for key, v in value.items():
+            if not isinstance(key, str):
+                raise YAMLError(f'cannot write the non-string key {key!r}')
             if isinstance(v, (dict, list)) and v:
-                out.append(f'{pad}{key}:')
+                out.append(f'{pad}{_dump_str(key)}:')
                 _dump(v, indent + 2, out)
             else:
-                out.append(f'{pad}{key}: {_dump_inline(v)}')
-    elif isinstance(value, (list, tuple)):
-        if not value:
-            return out.append(pad + '[]')
+                out.append(f'{pad}{_dump_str(key)}: {_dump_scalar(v)}')
+    elif isinstance(value, list):
         for v in value:
             if isinstance(v, (dict, list)) and v:
                 sub = []
@@ -357,26 +222,23 @@ def _dump(value, indent, out):
                 out.append(f'{pad}- {sub[0].lstrip()}')
                 out.extend(sub[1:])
             else:
-                out.append(f'{pad}- {_dump_inline(v)}')
+                out.append(f'{pad}- {_dump_scalar(v)}')
     else:
         out.append(pad + _dump_scalar(value))
 
 
-def _dump_inline(value):
-    if isinstance(value, dict):
-        return '{}' if not value else None
-    if isinstance(value, (list, tuple)):
-        return '[]' if not value else None
-    return _dump_scalar(value)
+def _dump_scalar(value):
+    if isinstance(value, (dict, list)):
+        return '{}' if isinstance(value, dict) else '[]'
+    if not isinstance(value, str):
+        raise YAMLError(f'cannot write {value!r}: only strings')
+    return _dump_str(value)
 
 
-def safe_dump(data, stream=None, sort_keys=False, **_ignored):
-    """Block style, insertion order unless sort_keys. Extra keyword arguments are ignored."""
+def safe_dump(data, sort_keys=False):
+    """Block style, insertion order. Only strings, dicts and lists."""
     if sort_keys:
         raise YAMLError('sort_keys=True is not supported')
     out = []
     _dump(data, 0, out)
-    text = '\n'.join(out) + '\n'
-    if stream is None:
-        return text
-    stream.write(text)
+    return '\n'.join(out) + '\n'

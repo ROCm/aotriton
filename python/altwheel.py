@@ -12,7 +12,7 @@ directly (`python3 python/altwheel.py ...`) on hosts where `aotriton` is not
 installed. So the readers cannot disagree on what an entry means.
 
 Where `packaging` or PyYAML is missing (build hosts), utils/compat_packages.py and
-utils/compat_yaml.py stand in for the part of their API used here; this file has one
+utils/compat_altwheel_yaml.py stand in for the part of their API used here; this file has one
 code path.
 """
 
@@ -39,7 +39,7 @@ except ImportError:
 try:
     import yaml
 except ImportError:
-    yaml = _compat('compat_yaml')
+    yaml = _compat('compat_altwheel_yaml')
 
 PYTHON_PREFIX = 'python:'
 

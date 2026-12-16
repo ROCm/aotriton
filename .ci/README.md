@@ -196,7 +196,7 @@ any artifact downloads from private GitHub instances during the build. If
 The shell scripts read the yaml and these entries with `python/altwheel.py`, run
 as a plain file (`python3 python/altwheel.py`), which needs no `aotriton` install,
 no `yq`, and neither `python3-packaging` nor `python3-yaml`: when they cannot be
-imported, `python/utils/compat_packages.py` and `python/utils/compat_yaml.py` stand
+imported, `python/utils/compat_packages.py` and `python/utils/compat_altwheel_yaml.py` stand
 in for the part of their API it uses. (The yaml stand-in reads a subset of YAML and
 refuses anything else, in which case install PyYAML.)
 
