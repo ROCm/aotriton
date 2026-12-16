@@ -3,9 +3,10 @@
 #   triton @ git+<origin>@<40-digit sha1>
 #   triton @ git+<origin>@<branch or tag>#<40-digit sha1>
 #       a Triton commit to build into a wheel (.ci/build_triton_wheels.sh, or
-#       `pip wheel -r third_party/triton.txt -w <dir>`). The sha1 is the commit and is
-#       mandatory, as the ref or as the fragment: the wheel cache is keyed on it, and a
-#       branch moves.
+#       `pip wheel "$(python3 python/altwheel.py pin --file third_party/triton.txt --field pip)"
+#       -w <dir>`: pip ignores the #sha1 fragment, so that command puts the commit in the ref).
+#       The sha1 is the commit and is mandatory, as the ref or as the fragment: the wheel
+#       cache is keyed on it, and a branch moves.
 #   triton==3.9.0
 #       a published Triton, which needs no build.
 #

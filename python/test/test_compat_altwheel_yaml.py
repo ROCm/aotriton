@@ -20,6 +20,7 @@ DOCS = [
     'rules:\n  - gmatches:\n      family: sparse_*\n    venv: vllm\n  - rmatches:\n      arch: gfx110.\n    venv: navi3x\n',
     'rules:\n- a: x\n  b: y\n- c: z\n',                                    # sequence at the key's indent
     'k:\n  - a\n  - b c\n',
+    'rules:\n  - "matches":\n      arch: gfx1100\n    venv: x\n  - \'rmatches\':\n      arch: y\n    "venv": z\n',   # quoted keys
     'url: triton @ git+https://github.com/ROCm/triton@a/b/c#0123456789abcdef0123456789abcdef01234567\n',
     "m: 'triton==3.9.0; python_version >= \"3.10\"'\n",
     '"quoted key": x\n\'single\': y\nplain key: z\n',

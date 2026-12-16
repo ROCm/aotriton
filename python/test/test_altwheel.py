@@ -251,6 +251,9 @@ def test_pin_command(tmp_path, no_packages):
     out = _script('pin', req, '--field', 'origin', '--field', 'ref', '--field', 'sha', '--field', 'commit', **kw)
     assert (out.returncode, out.stdout) == (0, f'{GH}\naotriton-hyperjump\n{SHA}\n{SHA}\n'), out.stderr
     assert _script('pin', req, '--field', 'requirement', **kw).stdout == req + '\n'
+    # `pip` ignores the #sha1 fragment, so the requirement for it carries the commit as its ref
+    assert _script('pin', req, '--field', 'pip', **kw).stdout == f'triton @ git+{GH}@{SHA}\n'
+    assert _script('pin', 'triton==3.9.0', '--field', 'pip', **kw).stdout == 'triton==3.9.0\n'
     assert _script('pin', req, '--is_git', **kw).returncode == 0
     assert _script('pin', 'triton==3.9.0', '--is_git', **kw).returncode == 1
     assert _script('pin', 'triton==3.9.0', **kw).returncode == 0                   # validates only

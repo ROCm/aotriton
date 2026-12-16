@@ -330,12 +330,14 @@ def _pin(a):
         raise ValueError('give a requirement or --file')
     text = read_pin(a.file) if a.file else a.requirement
     req = parse_requirement(text)
+    is_git = req.url is not None and req.url.startswith('git+')
     if a.is_git:
-        sys.exit(0 if req.url is not None and req.url.startswith('git+') else 1)
-    git = parse_git_requirement(text) if set(a.field) - {'requirement'} else None
-    values = {'requirement': text}
+        sys.exit(0 if is_git else 1)
+    git = parse_git_requirement(text) if set(a.field) & {'origin', 'ref', 'sha', 'commit'} or (is_git and 'pip' in a.field) else None
+    values = {'requirement': text, 'pip': text}
     if git is not None:
-        values |= {'origin': git.origin, 'ref': git.ref, 'sha': git.sha or '', 'commit': git.sha or git.ref}
+        values |= {'origin': git.origin, 'ref': git.ref, 'sha': git.sha or '', 'commit': git.sha or git.ref,
+                   'pip': f'{git.name} @ git+{git.origin}@{git.sha or git.ref}'}
     return ''.join(f'{values[f]}\n' for f in a.field)
 
 
@@ -402,10 +404,11 @@ def parse():
     sp.add_argument('requirement', nargs='?', help='the requirement; or --file')
     sp.add_argument('--file', help='a pin file holding exactly one requirement')
     sp.add_argument('--field', action='append', default=[],
-                    choices=['requirement', 'origin', 'ref', 'sha', 'commit'],
+                    choices=['requirement', 'origin', 'ref', 'sha', 'commit', 'pip'],
                     help='print this field, one line each, in the order given (repeatable). origin, ref, '
-                         'sha: of a git+ requirement (sha empty without a pin); commit is sha, else ref. '
-                         'Without --field only validate')
+                         'sha: of a git+ requirement (sha empty without a pin); commit is sha, else ref; pip is the '
+                         'requirement as `pip` must be given it, with the commit as the ref (pip ignores the '
+                         '#sha1 fragment). Without --field only validate')
     sp.add_argument('--is_git', action='store_true', help='print nothing; exit 0 iff a git+ requirement')
 
     sp = add('venvs', 'Read a resolved altwheel config (docs/AltWheelExample.yaml).',
