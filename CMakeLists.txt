@@ -214,30 +214,37 @@ endif()
 # requirement. Validate the file before the venv is built, not four minutes into
 # ninja. The ABI-tag check needs VENV_BIN_PYTHON and so lives with the rest of the
 # flydsl handling further down.
-set(AOTRITON_FLYDSL_IS_WHEEL_FILE OFF)    # install the file, rebuild when it changes
-set(AOTRITON_FLYDSL_WHEEL_NAME "")        # the wheel's file name, for the ABI-tag check
+# The local wheel file a requirement names: the requirement itself if it is an absolute path
+# ending in .whl (a path may hold spaces or '@'), or the path of a `name @ file:///<path>.whl`
+# direct reference, with an optional `; marker` after it. Empty for anything else. The file
+# need not exist.
+function(aotriton_local_wheel REQUIREMENT OUT)
+  set(_path "")
+  cmake_path(IS_ABSOLUTE REQUIREMENT _is_absolute)
+  if(_is_absolute AND REQUIREMENT MATCHES "\\.whl$")
+    set(_path "${REQUIREMENT}")
+  elseif(REQUIREMENT MATCHES "@ *file://(/[^ ;]*\\.whl) *(;.*)?$")
+    set(_path "${CMAKE_MATCH_1}")
+    string(REPLACE "%20" " " _path "${_path}")
+  endif()
+  set(${OUT} "${_path}" PARENT_SCOPE)
+endfunction()
+
+set(AOTRITON_FLYDSL_LOCAL_WHEEL "")       # the wheel file AOTRITON_FLYDSL_PEP508 names, if any
+set(AOTRITON_FLYDSL_WHEEL_NAME "")        # its file name, for the ABI-tag check and the tripwire
 if(AOTRITON_FLYDSL_PEP508)
-  # No requirement syntax (space, @, a version operator or ';') and ending in
-  # .whl: a path. A path that does not exist is the same mistake either way.
-  if(AOTRITON_FLYDSL_PEP508 MATCHES "^[^ @=<>!~;]+\\.whl$")
-    set(AOTRITON_FLYDSL_IS_WHEEL_FILE ON)
-    cmake_path(IS_ABSOLUTE AOTRITON_FLYDSL_PEP508 flydsl_wheel_is_absolute)
-    if(NOT flydsl_wheel_is_absolute)
-      # The pip install runs with the build directory as cwd, so a relative path
-      # would resolve against the wrong root instead of failing loudly.
-      message(FATAL_ERROR "AOTRITON_FLYDSL_PEP508 names a wheel file, which must be an absolute path (or write flydsl @ file:///abs/x.whl), but configured as ${AOTRITON_FLYDSL_PEP508}")
+  aotriton_local_wheel("${AOTRITON_FLYDSL_PEP508}" AOTRITON_FLYDSL_LOCAL_WHEEL)
+  if(AOTRITON_FLYDSL_LOCAL_WHEEL)
+    if(NOT EXISTS "${AOTRITON_FLYDSL_LOCAL_WHEEL}")
+      message(FATAL_ERROR "AOTRITON_FLYDSL_PEP508 does not exist: ${AOTRITON_FLYDSL_LOCAL_WHEEL}")
     endif()
-    if(NOT EXISTS "${AOTRITON_FLYDSL_PEP508}")
-      message(FATAL_ERROR "AOTRITON_FLYDSL_PEP508 does not exist: ${AOTRITON_FLYDSL_PEP508}")
-    endif()
-    cmake_path(GET AOTRITON_FLYDSL_PEP508 FILENAME AOTRITON_FLYDSL_WHEEL_NAME)
-  elseif(AOTRITON_FLYDSL_PEP508 MATCHES "@ *file:")
-    if(NOT AOTRITON_FLYDSL_PEP508 MATCHES "@ *file:///")
-      message(FATAL_ERROR "AOTRITON_FLYDSL_PEP508: a file: URL needs an absolute path (file:///...), configured as ${AOTRITON_FLYDSL_PEP508}")
-    endif()
-    if(AOTRITON_FLYDSL_PEP508 MATCHES "/([^/ ]+\\.whl) *$")
-      set(AOTRITON_FLYDSL_WHEEL_NAME "${CMAKE_MATCH_1}")
-    endif()
+    cmake_path(GET AOTRITON_FLYDSL_LOCAL_WHEEL FILENAME AOTRITON_FLYDSL_WHEEL_NAME)
+  elseif(AOTRITON_FLYDSL_PEP508 MATCHES "\\.whl$" AND NOT AOTRITON_FLYDSL_PEP508 MATCHES "[ @=<>!~;]")
+    # The pip install runs with the build directory as cwd, so a relative path would resolve
+    # against the wrong root instead of failing loudly.
+    message(FATAL_ERROR "AOTRITON_FLYDSL_PEP508 names a wheel file, which must be an absolute path (or write flydsl @ file:///abs/x.whl), but configured as ${AOTRITON_FLYDSL_PEP508}")
+  elseif(AOTRITON_FLYDSL_PEP508 MATCHES "@ *file:" AND NOT AOTRITON_FLYDSL_PEP508 MATCHES "@ *file:///")
+    message(FATAL_ERROR "AOTRITON_FLYDSL_PEP508: a file: URL needs an absolute path (file:///...), configured as ${AOTRITON_FLYDSL_PEP508}")
   endif()
 endif()
 
@@ -427,13 +434,15 @@ function(aotriton_git_checkout_tag DIR ORIGIN TAG)
   if(_describe_result EQUAL 0 AND _current_tag STREQUAL "${TAG}" AND _current_origin STREQUAL "${ORIGIN}")
     return()
   endif()
-  # One command per execute_process, as cmake documents for sequences. The refspec's '+'
-  # lets the same tag name from another origin replace the local tag.
-  execute_process(COMMAND ${GIT_EXECUTABLE} remote set-url origin ${ORIGIN}
-                  WORKING_DIRECTORY "${DIR}" COMMAND_ERROR_IS_FATAL ANY)
-  execute_process(COMMAND ${GIT_EXECUTABLE} fetch --depth 1 origin +refs/tags/${TAG}:refs/tags/${TAG}
+  # One command per execute_process, as cmake documents for sequences. Fetch from the URL
+  # itself and record it as `origin` LAST: if the fetch or checkout fails, the next configure
+  # must still see the old origin and try again, not accept the old sources as current. The
+  # refspec's '+' lets the same tag name from another origin replace the local tag.
+  execute_process(COMMAND ${GIT_EXECUTABLE} fetch --depth 1 ${ORIGIN} +refs/tags/${TAG}:refs/tags/${TAG}
                   WORKING_DIRECTORY "${DIR}" COMMAND_ERROR_IS_FATAL ANY)
   execute_process(COMMAND ${GIT_EXECUTABLE} checkout ${TAG}
+                  WORKING_DIRECTORY "${DIR}" COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(COMMAND ${GIT_EXECUTABLE} remote set-url origin ${ORIGIN}
                   WORKING_DIRECTORY "${DIR}" COMMAND_ERROR_IS_FATAL ANY)
 endfunction()
 
@@ -466,12 +475,19 @@ function(aotriton_pip_install_pep508)
   if(NOT _old STREQUAL "${_arg_REQUIREMENT}\n")
     file(WRITE "${_arg_STAMP}" "${_arg_REQUIREMENT}\n")
   endif()
+  # A wheel file built in place keeps the requirement string (and so the stamp) the same:
+  # depend on the file too, so rebuilding it reruns pip.
+  set(_depends "${_arg_STAMP}")
+  aotriton_local_wheel("${_arg_REQUIREMENT}" _local_wheel)
+  if(_local_wheel)
+    list(APPEND _depends "${_local_wheel}")
+  endif()
   # Quoted and VERBATIM: a requirement may contain '>', ';' or spaces.
   # The touch keeps the output newer than the stamp when pip has nothing to do.
   add_custom_command(OUTPUT "${_arg_OUTPUT}"
     COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${_arg_VENV} "${_arg_VENV}/${VENV_REL_PYTHON}" -m pip install ${_arg_PIP_ARGS} "${_arg_REQUIREMENT}"
     COMMAND ${CMAKE_COMMAND} -E touch "${_arg_OUTPUT}"
-    DEPENDS "${_arg_STAMP}"
+    DEPENDS ${_depends}
     VERBATIM
   )
 endfunction()
@@ -547,7 +563,7 @@ else()
         "[AOTriton] No Triton wheel was given, and third_party/triton.txt pins a commit:\n"
         "    ${_triton_req}\n"
         "AOTriton does not build Triton from source. Build the wheel from that pin, e.g.\n"
-        "    pip wheel -r ${_triton_pin_file} -w /tmp/triton_wheel/\n"
+        "    pip wheel \"$(python3 python/altwheel.py pin --file ${_triton_pin_file} --field pip)\" -w /tmp/triton_wheel/\n"
         "(inside a container if possible, or with .ci/build_triton_wheels.sh), then configure with\n"
         "    -DAOTRITON_TRITON_WHEEL_PEP508=/tmp/triton_wheel/<triton wheel>.whl\n"
         "or with -DAOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE=<resolved altwheel yaml>.")
@@ -634,23 +650,13 @@ if(NOT AOTRITON_NOIMAGE_MODE)
     endif()
     message(STATUS "[AOTriton] Using FlyDSL ${AOTRITON_FLYDSL_PEP508} "
                    "instead of third_party/flydsl-compiler.txt")
-    # --force-reinstall: a rebuilt wheel keeps its version, so pip would call it
-    # already satisfied.
-    if(AOTRITON_FLYDSL_IS_WHEEL_FILE)
-      # DEPENDS catches an overwrite of the same path.
-      add_custom_command(OUTPUT "${AOTRITON_FLYDSL_STAMP}"
-        COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR}
-        "${VENV_BIN_PYTHON}" -m pip install --force-reinstall
-        "${AOTRITON_FLYDSL_PEP508}"
-        DEPENDS "${AOTRITON_FLYDSL_PEP508}"
-        VERBATIM)
-    else()
-      aotriton_pip_install_pep508(OUTPUT "${AOTRITON_FLYDSL_STAMP}"
-                                  VENV "${VENV_DIR}"
-                                  REQUIREMENT "${AOTRITON_FLYDSL_PEP508}"
-                                  PIP_ARGS --force-reinstall
-                                  STAMP "${CMAKE_CURRENT_BINARY_DIR}/flydsl_pep508.txt")
-    endif()
+    # --force-reinstall: a rebuilt wheel keeps its version, so pip would call it already
+    # satisfied. The helper depends on a local wheel file, so a rebuild in place reruns it.
+    aotriton_pip_install_pep508(OUTPUT "${AOTRITON_FLYDSL_STAMP}"
+                                VENV "${VENV_DIR}"
+                                REQUIREMENT "${AOTRITON_FLYDSL_PEP508}"
+                                PIP_ARGS --force-reinstall
+                                STAMP "${CMAKE_CURRENT_BINARY_DIR}/flydsl_pep508.txt")
   else()
     # Unreachable while the tripwire beside the pin holds; asserted here so a
     # drift in its conditions fails loudly instead of installing a bad wheel.
