@@ -288,12 +288,13 @@ if(FLYDSL_LLVM_PIN AND NOT AOTRITON_NOIMAGE_MODE AND NOT AOTRITON_FLYDSL_WHEEL_N
     "third_party/flydsl-llvm.txt pins ${FLYDSL_LLVM_PIN}, which means the FlyDSL "
     "wheel this release needs cannot be the one third_party/flydsl-compiler.txt "
     "names: that wheel is built against an LLVM known to miscompile register "
-    "spills, and the result is wrong kernels rather than absent ones. Build a "
-    "wheel against the pinned LLVM with\n"
+    "spills, and the result is wrong kernels rather than absent ones. Pass a prebuilt "
+    "wheel whose LLVM has the fix as -DAOTRITON_FLYDSL_PEP508=<abs path to .whl> (or a "
+    "file:/// requirement); this check cannot tell which LLVM it used. To build one against "
+    "the pinned LLVM:\n"
     "    bash .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl \"flydsl @ git+<origin>@<sha>\"\n"
-    "and pass that wheel as -DAOTRITON_FLYDSL_PEP508=<abs path to .whl> (or a file:/// "
-    "requirement). Any other requirement, including the one flydsl-compiler.txt holds, "
-    "makes pip build FlyDSL against its default LLVM, so it is refused here. "
+    "Any other requirement, including the one flydsl-compiler.txt holds, makes pip build "
+    "FlyDSL against its default LLVM, so it is refused here. "
     "(.ci/build-test.sh: --flydsl_wheel). Once upstream LLVM is fixed and "
     "flydsl-compiler.txt moves to a wheel built against it, empty this file.")
 endif()
