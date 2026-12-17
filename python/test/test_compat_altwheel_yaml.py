@@ -11,7 +11,7 @@ import yaml
 
 from aotriton.utils import compat_altwheel_yaml as compat
 
-ROOT = Path(compat.__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[2]       # the checkout: aotriton may be installed elsewhere
 REPO_YAMLS = sorted([*(ROOT / '.ci').glob('*.yaml'), ROOT / 'docs' / 'AltWheelExample.yaml'])
 
 DOCS = [

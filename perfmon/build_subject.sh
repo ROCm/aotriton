@@ -196,7 +196,7 @@ build_one_subject() {
     # Fail before a long configure, as CMakeLists.txt would after it.
     if [ -f "${SRC_DIR}/third_party/flydsl-llvm.txt" ] && \
        grep -qvE '^[[:space:]]*(#|$)' "${SRC_DIR}/third_party/flydsl-llvm.txt" && \
-       [[ "${HEAD_ARGS}" != *AOTRITON_USE_LOCAL_FLYDSL_WHEEL=* ]]; then
+       [[ "${HEAD_ARGS}" != *AOTRITON_USE_LOCAL_FLYDSL_WHEEL=* && "${HEAD_ARGS}" != *AOTRITON_FLYDSL_PEP508=* ]]; then
       # A quoted heredoc: the requirement's own double quotes need no escaping.
       cat >&2 <<'EOF'
 [build_subject] ERROR: third_party/flydsl-llvm.txt pins an LLVM, so head needs a FlyDSL wheel built against it: pass --flydsl_wheel <abs .whl> (build one with .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl "flydsl @ git+<origin>@<sha>"). A local Triton wheel (--triton_wheel; .ci/build_triton_wheels.sh) is needed too unless the build can fetch one.
