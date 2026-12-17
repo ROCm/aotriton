@@ -176,7 +176,8 @@ attn_fwd(const attn_fwd_params& in,
   // fp32 Out for fp16/bf16 inputs. Out is passed relabeled as Q's dtype (same
   // storage, fp32 strides) so it keys no functional, and Fp32_out tells the
   // Triton kernel to store fp32 through it. Only the Triton backend reads
-  // Fp32_out.
+  // Fp32_out. A FlyDSL forward that stores fp32 Out is future work, so an
+  // fp32 Out is forced onto the Triton backend below.
   const bool fp32_out = in.Out.dtype() == DType::kFloat32 && in.Q.dtype() != DType::kFloat32;
   const T4 out = fp32_out
       ? T4(reinterpret_cast<intptr_t>(in.Out.data_ptr()), in.Out.sizes(), in.Out.strides(), in.Q.dtype())

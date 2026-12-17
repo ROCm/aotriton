@@ -42,7 +42,6 @@ from composed_tensors import (
     composed_ptrs,
     composed_load,
     composed_advance,
-    composed_to,
     composed_store,
     composed_mul_lhs,
     composed_casual_mask,
@@ -51,46 +50,6 @@ from composed_tensors import (
 @triton.jit
 def cdiv_fn(x, y):
     return (x + y - 1) // y
-
-# Store the fp32 output tile. With Fp32_out set the storage behind Out is fp32
-# whatever Out's element type: the pointer is retyped BEFORE the element
-# offset is applied, because o_offset counts fp32 elements.
-@triton.jit
-def store_out(acc0, acc1, acc2,
-              Out, o_offset, Fp32_out,
-              BLOCK_M: tl.constexpr,
-              BLOCK_DMODEL0: tl.constexpr,
-              BLOCK_DMODEL1: tl.constexpr,
-              BLOCK_DMODEL2: tl.constexpr,
-              o_start_row, o_rows, o_cols,
-              stride_row, stride_col):
-    if Out.type.element_ty != tl.float32 and Fp32_out != 0:
-        composed_store(acc0, acc1, acc2,
-                       BLOCK_M,
-                       BLOCK_DMODEL0,
-                       BLOCK_DMODEL1,
-                       BLOCK_DMODEL2,
-                       o_base=Out.to(tl.pointer_type(tl.float32), bitcast=True) + o_offset,
-                       o_start_row=o_start_row,
-                       o_start_col=0,
-                       o_rows=o_rows,
-                       o_cols=o_cols,
-                       stride_row=stride_row,
-                       stride_col=stride_col)
-    else:
-        o0, o1, o2 = composed_to(acc0, acc1, acc2, Out.type.element_ty)
-        composed_store(o0, o1, o2,
-                       BLOCK_M,
-                       BLOCK_DMODEL0,
-                       BLOCK_DMODEL1,
-                       BLOCK_DMODEL2,
-                       o_base=Out + o_offset,
-                       o_start_row=o_start_row,
-                       o_start_col=0,
-                       o_rows=o_rows,
-                       o_cols=o_cols,
-                       stride_row=stride_row,
-                       stride_col=stride_col)
 
 @triton.jit
 def remap_xcd(pid, GRID_MN, NUM_XCDS: tl.constexpr = 8):
@@ -369,17 +328,21 @@ def attn_fwd(
                     acc0, acc1, acc2 = composed_zeros_2d(BLOCK_M, BLOCK_DMODEL0, BLOCK_DMODEL1, BLOCK_DMODEL2, dtype=tl.float32)
                     # We still need to write 0s to the result.
                     # Note: only store up to Hdim_vo, not BLOCK_DMODEL.
-                    store_out(acc0, acc1, acc2,
-                              Out, o_offset, Fp32_out,
-                              BLOCK_M,
-                              BLOCK_DMODEL0,
-                              BLOCK_DMODEL1,
-                              BLOCK_DMODEL2,
-                              o_start_row=start_M,
-                              o_rows=seqlen_q,
-                              o_cols=Hdim_vo,
-                              stride_row=stride_om,
-                              stride_col=stride_on)
+                    composed_store(acc0, acc1, acc2,
+                                   BLOCK_M,
+                                   BLOCK_DMODEL0,
+                                   BLOCK_DMODEL1,
+                                   BLOCK_DMODEL2,
+                                   o_base=Out,
+                                   o_start_row=start_M,
+                                   o_start_col=0,
+                                   o_rows=seqlen_q,
+                                   o_cols=Hdim_vo,
+                                   stride_row=stride_om,
+                                   stride_col=stride_on,
+                                   FP32_OUT=Fp32_out,
+                                   REBASE=True,
+                                   elem_off=o_offset)
                     # The tensor allocated for L is based on Max_seqlen_q as that is
                     # statically known.
                     if L_not_null:
@@ -682,17 +645,21 @@ def attn_fwd(
                     else:
                         tl.store(l_ptrs, logsumexp)
                 # write back O
-                store_out(acc0, acc1, acc2,
-                          Out, o_offset, Fp32_out,
-                          BLOCK_M,
-                          BLOCK_DMODEL0,
-                          BLOCK_DMODEL1,
-                          BLOCK_DMODEL2,
-                          o_start_row=start_m * BLOCK_M,
-                          o_rows=seqlen_q,
-                          o_cols=Hdim_vo,
-                          stride_row=stride_om,
-                          stride_col=stride_on)
+                composed_store(acc0, acc1, acc2,
+                               BLOCK_M,
+                               BLOCK_DMODEL0,
+                               BLOCK_DMODEL1,
+                               BLOCK_DMODEL2,
+                               o_base=Out,
+                               o_start_row=start_m * BLOCK_M,
+                               o_start_col=0,
+                               o_rows=seqlen_q,
+                               o_cols=Hdim_vo,
+                               stride_row=stride_om,
+                               stride_col=stride_on,
+                               FP32_OUT=Fp32_out,
+                               REBASE=True,
+                               elem_off=o_offset)
 
 
         if not PERSISTENT or unsupported_by_persistent:

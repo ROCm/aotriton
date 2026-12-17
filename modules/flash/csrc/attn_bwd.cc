@@ -176,7 +176,9 @@ attn_bwd(const attn_bwd_params& in,
   // fp32 Out for fp16/bf16 inputs. Of the split kernels only bwd_preprocess
   // reads Out, and FP32_OUT selects its variant; Out is relabeled as Q's dtype
   // as in attn_fwd. The fused and aiter backends compute Delta from a Q-typed
-  // Out, so they are routed around.
+  // Out, so they are routed around. A FlyDSL backward built for fp32 Out is
+  // future work: flyc is accepted here only because its kernels do not read
+  // Out, not because a FlyDSL fp32-Out variant exists.
   const bool fp32_out = in.Out.dtype() == DType::kFloat32 && in.Q.dtype() != DType::kFloat32;
   const T4 out = fp32_out
       ? T4(reinterpret_cast<intptr_t>(in.Out.data_ptr()), in.Out.sizes(), in.Out.strides(), in.Q.dtype())
