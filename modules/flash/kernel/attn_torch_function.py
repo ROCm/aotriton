@@ -172,6 +172,10 @@ class AttentionExtraArgs:
     # (B, H, S, Hdim_vo) view, so a caller can read the padding back through
     # out.stride() and prove the forward never stored past Hdim_vo.
     out_row_padding : int = 0
+    # Dense attention() only: store Out in fp32 for fp16/bf16 inputs. The
+    # kernel sees an Out pointer of the input dtype over fp32 storage, as the
+    # AOT shim passes it. The backward casts dO to the input dtype.
+    fp32_out : bool = False
 
 VERBOSE=False
 DEFAULT_PHILOX_SEED = 0x1BF52
@@ -262,7 +266,11 @@ class _attention(torch.autograd.Function):
         max_seqlen_q = q.shape[2]
         max_seqlen_k = k.shape[2]
         out_row_padding = attn_extra_args.out_row_padding
-        if out_row_padding > 0:
+        fp32_out = attn_extra_args.fp32_out and q.dtype != torch.float32
+        if fp32_out:
+            assert out_row_padding == 0
+            o = torch.empty((q.shape[0], q.shape[1], q.shape[2], v.shape[3]), device=q.device, dtype=torch.float32)
+        elif out_row_padding > 0:
             o_storage = torch.full((q.shape[0], q.shape[1], q.shape[2], v.shape[3] + out_row_padding),
                                    float('nan'),
                                    device=q.device,
@@ -386,7 +394,7 @@ class _attention(torch.autograd.Function):
             attn_fwd = fwd_notuner(bare_attn_fwd)
         attn_fwd[grid](
             # Basic SDPA
-            q, k, v, b, alibi_slopes, sm_scale, M, o,
+            q, k, v, b, alibi_slopes, sm_scale, M, o.view(q.dtype) if fp32_out else o,
             q_descale, k_descale, p_scale, p_descale, v_descale,
             *q.stride(),
             *k.stride(),
@@ -394,6 +402,7 @@ class _attention(torch.autograd.Function):
             *o.stride(),
             *b.stride(),
             *alibi_slopes.stride(),
+            Fp32_out=int(fp32_out),
             # MQA/GQA
             Num_head_q=num_head_q,
             Num_head_k=num_head_k,
@@ -546,6 +555,7 @@ class _attention(torch.autograd.Function):
             hdim_vo=Lv,
             BLOCK_M=BLOCK, D_HEAD=head_dim_rounded,
             PADDED_HEAD=padded_head, # FIXME: irregular head dimension
+            FP32_OUT=int(o.dtype != do.dtype),
         )
         if False or VERBOSE:
             print(f'{q.shape=} {q.stride()=}')
@@ -847,6 +857,11 @@ class _attention(torch.autograd.Function):
         fused = ctx.attn_extra_args.bwd_fused
         if fused is None:
             fused = BWD_FUSED
+        if ctx.attn_extra_args.fp32_out:
+            # The fused kernel computes Delta from an O of the input dtype.
+            q = ctx.saved_tensors[0]
+            do = do.to(q.dtype)
+            fused = False
         if fused:
             return _attention.backward_fused(ctx, do, _, fwd_tuning_result)
         return _attention.backward_split(ctx, do, _, fwd_tuning_result)

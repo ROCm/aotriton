@@ -32,7 +32,6 @@ class OperatorDecl(AtiNode):
     backends: list[BackendSpec]            # index-sorted
     binning: dict[str, BinningSelector]    # operator backend-selection keys
     fallback: dict[str, object]            # {key -> value}
-    tuned_as: dict[str, str]               # dtype variable -> dtype variable
 
     @property
     def name(self):
@@ -66,7 +65,7 @@ def collect_operator_decl(placeholder, specs):
     dispatch table."""
     import warnings
     from ..decorators import OperatorSpec, BackendSpec
-    from .tune import BinningSpec, FallbackSpec, ConfigsSpec, TunedAsSpec
+    from .tune import BinningSpec, FallbackSpec, ConfigsSpec
 
     b = partition_operator(specs)
     opspec = None
@@ -91,14 +90,11 @@ def collect_operator_decl(placeholder, specs):
     # rejected here exactly as it was before the common `partition()` existed.
     binning = {}
     fallback = {}
-    tuned_as = {}
     for s in b.tune_records:
         if isinstance(s, BinningSpec):
             binning.update(s.keys)            # operator backend-selection keys
         elif isinstance(s, FallbackSpec):
             fallback.update(s.values)         # operator's OWN partial-tune (default {})
-        elif isinstance(s, TunedAsSpec):
-            tuned_as.update(s.aliases)        # operator's OWN, like fallback
         elif isinstance(s, ConfigsSpec):
             warnings.warn(
                 f'@ati.tune.configs on operator {opspec.name if opspec else "?"!r} '
@@ -108,8 +104,8 @@ def collect_operator_decl(placeholder, specs):
         else:
             raise AssertionError(
                 f'unexpected spec {s!r} in an @ati.operator stack; operators accept '
-                f'only @ati.backend and operator-level @ati.tune.binning/fallback/tuned_as')
+                f'only @ati.backend and operator-level @ati.tune.binning/fallback')
     assert opspec is not None, '@ati.start operator path without an @ati.operator marker'
     assert backends, f'operator {opspec.name!r} declares no @ati.backend'
     backends.sort(key=lambda spec: spec.index)
-    return OperatorDecl(opspec, backends, binning, fallback, tuned_as)
+    return OperatorDecl(opspec, backends, binning, fallback)

@@ -10,7 +10,6 @@
 #include <flash/iface.op_attn_fwd.h>
 
 #include "varlen.h"
-#include "out_dtype.h"
 #include "params_abi_compat.h"
 
 namespace AOTRITON_NS::v3::flash {
@@ -160,13 +159,6 @@ attn_fwd(const attn_fwd_params& in,
                  int32_t(in.Q.size(0)), int32_t(in.K.size(0)));
     return hipErrorInvalidValue;
   }
-  if (!out_dtype_supported(in.Q.dtype(), in.Out.dtype(), gpu)) {
-    AOTRITON_LOG(LOG_ERROR,
-                 "v3::flash::attn_fwd: Out dtype %d with Q dtype %d is not supported on "
-                 "this GPU -- refusing to launch",
-                 int(in.Out.dtype()), int(in.Q.dtype()));
-    return hipErrorInvalidValue;
-  }
   const auto& compiled_head_dims = AttnFwdMetadata::get_BLOCK_DMODEL_choices();
   int16_t hdim_rounded = round_value(hdim_max, compiled_head_dims);
   // FIXME: Remove when compiler bug fixed
@@ -181,6 +173,22 @@ attn_fwd(const attn_fwd_params& in,
     if (hdim_rounded > 0)
       hdim_rounded = bit_ceil(hdim_rounded);
   }
+  // fp32 Out for fp16/bf16 inputs. Out is passed relabeled as Q's dtype (same
+  // storage, fp32 strides) so it keys no functional, and Fp32_out tells the
+  // Triton kernel to store fp32 through it. Only the Triton backend reads
+  // Fp32_out.
+  const bool fp32_out = in.Out.dtype() == DType::kFloat32 && in.Q.dtype() != DType::kFloat32;
+  const T4 out = fp32_out
+      ? T4(reinterpret_cast<intptr_t>(in.Out.data_ptr()), in.Out.sizes(), in.Out.strides(), in.Q.dtype())
+      : in.Out;
+  if (fp32_out && options && options->force_backend_index >= 0 &&
+      options->force_backend_index != OpAttnFwdContext::kMetro_Triton) {
+    AOTRITON_LOG(LOG_ERROR,
+                 "v3::flash::attn_fwd: fp32 Out needs the Triton backend, but backend %d "
+                 "is forced -- refusing to launch",
+                 int(options->force_backend_index));
+    return hipErrorInvalidValue;
+  }
   OpAttnFwdParams params = {
     .Q = &in.Q,
     .K = &in.K,
@@ -189,12 +197,13 @@ attn_fwd(const attn_fwd_params& in,
     .A = &in.A,
     .Sm_scale = in.Sm_scale,
     .L = &in.L,
-    .Out = &in.Out,
+    .Out = &out,
     .Q_descale = false,
     .K_descale = false,
     .P_scale = false,
     .P_descale = false,
     .V_descale = false,
+    .Fp32_out = fp32_out,
     .Num_head_q = num_head_q,
     .Num_head_k = num_head_k,
     // The sign trick on Num_seqlens (negative meant padded varlen) is gone: the
@@ -242,19 +251,10 @@ attn_fwd(const attn_fwd_params& in,
     AOTRITON_LOG(LOG_DEBUG, "v3::flash::attn_fwd options->force_backend_index = %d",
                  int(options->force_backend_index));
   }
-  // Only Triton stores O in a dtype other than Q's (aiter and flyc store Q's).
-  const bool out_widened = in.Out.dtype() != in.Q.dtype();
   if (options && options->force_backend_index >= 0) {
     context.backend_index = static_cast<OpAttnFwdContext::BackendEnum>(options->force_backend_index);
     context.disable_fallback = true;
-    if (out_widened && context.backend_index != OpAttnFwdContext::kMetro_Triton) {
-      AOTRITON_LOG(LOG_ERROR,
-                   "v3::flash::attn_fwd: forced backend %d cannot write an Out of a "
-                   "dtype other than Q's -- refusing to launch",
-                   int(options->force_backend_index));
-      return hipErrorInvalidValue;
-    }
-  } else if (out_widened) {
+  } else if (fp32_out) {
     context.backend_index = OpAttnFwdContext::kMetro_Triton;
   } else {
     err = context.lookup_optimal(gpu);

@@ -32,8 +32,8 @@ AiterFmhaV3BwdContext::check_inputs_are_supported(Gpu gpu) {
   RETURN_IF(args.ENABLE_DROPOUT);
   // No bias support
   RETURN_IF(args.BIAS_TYPE);
-  // O is read and written in Q's dtype
-  RETURN_IF(args.Out->dtype() != args.Q->dtype());
+  // Delta is computed from a Q-typed Out
+  RETURN_IF(args.FP32_OUT);
   // FIXME: Varlen support disabled for now.
   // Tested UNMASKED, unlike the persistent fallback in attn_fwd.cc: the ASM
   // kernels implement neither varlen addressing nor the _TH logsumexp layout,

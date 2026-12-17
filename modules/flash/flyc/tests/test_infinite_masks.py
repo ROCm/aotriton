@@ -109,8 +109,8 @@ def _shape_id(s):
 
 @functools.cache
 def _build(pass_name, build, causal_type, bias, dropout, runtime=()):
-    """`runtime`: the call's `(name, value)` runtime values, for the forward's
-    per-call rules (a tuple, so the build cache can key on it)."""
+    """`runtime`: the call's `(name, value)` runtime values, for the per-call
+    rules (a tuple, so the build cache can key on it)."""
     head_dim, dtype_str = BUILDS[build]
     meta = FmhaInputMetadata(num_heads=NUM_HEADS,
                              block_dmodel=None,
@@ -390,7 +390,12 @@ def _run(pass_name, build, pb, causal_type, label):
         pb.rows(delta, z).copy_(ref.delta)
     batch, seqlen_q, kw = pb.call_args()
     kw.update(_dropout_args(pb.dropout))
-    fn = _build(pass_name, build, causal_type, bias, pb.dropout)
+    fn = _build(pass_name,
+                build,
+                causal_type,
+                bias,
+                pb.dropout,
+                runtime=(("max_seqlen_q", seqlen_q), ("max_seqlen_k", kw["seqlen_k"])))
     if bias:
         kw["bias"] = pb.bias
     if pass_name == "dq":

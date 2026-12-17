@@ -57,7 +57,7 @@ def _build(body, head_dim, causal_type, bias, dropout, padded_head, dtype_str):
 
 def _run(key, args, dq, dbias, kwargs, db_owned=None):
     """One launch on NaN-filled dQ and dB; every owned element written. `db_owned`
-    lists the (row slice, column slice) blocks of dB a varlen launch owns."""
+    lists the (slot, row slice, column slice) blocks of dB a varlen launch owns."""
     dq.fill_(float('nan'))
     if dbias is not None:
         dbias.fill_(float('nan'))
@@ -65,8 +65,8 @@ def _run(key, args, dq, dbias, kwargs, db_owned=None):
     torch.cuda.synchronize()
     assert_written(f'{key}', dQ=dq)
     if dbias is not None:
-        for rows, cols in db_owned or [(slice(None), slice(None))]:
-            assert_written(f'{key}', dB=dbias[..., rows, cols])
+        for slot, rows, cols in db_owned or [(slice(None), slice(None), slice(None))]:
+            assert_written(f'{key}', dB=dbias[slot, :, rows, cols])
 
 
 def _check(body, tag, got, ref, live=None):
@@ -155,7 +155,9 @@ def _varlen_case(body, head_dim, seqs, p, causal_type, window, bias):
     v = torch.randn_like(k)
     do = torch.randn_like(q)
     dq = torch.empty_like(q)
-    bias_t = torch.randn(1, h, tq, tk, device='cuda', dtype=torch.bfloat16) if bias else None
+    # Per sequence (num_seqs, H, max Sq, max Sk), rows and columns local (`flash.h`).
+    score_shape = (len(seqs), h, max(a for a, _ in seqs), max(c for _, c in seqs))
+    bias_t = torch.randn(*score_shape, device='cuda', dtype=torch.bfloat16) if bias else None
     scale = head_dim ** -0.5
     lse = torch.empty(h, tq, device='cuda')
     delta = torch.empty(h, tq, device='cuda')
@@ -168,7 +170,7 @@ def _varlen_case(body, head_dim, seqs, p, causal_type, window, bias):
                                 do[0, :, qs],
                                 scale,
                                 keep_mask=band(causal_type, window, p, *seqs[z]),
-                                bias=None if bias_t is None else bias_t[0, :, qs, ks])
+                                bias=None if bias_t is None else bias_t[z, :, :seqs[z][0], :seqs[z][1]])
         lse[:, qs], delta[:, qs] = r[2], r[3]
         refs.append((qs, ks, r))
     kwargs = dict(seqlen_k=max(c for _, c in seqs), num_seqlens=len(seqs), varlen=varlen, scale=scale)
@@ -176,16 +178,16 @@ def _varlen_case(body, head_dim, seqs, p, causal_type, window, bias):
         kwargs['window'] = window
     dbias = None
     if bias:
-        dbias = torch.empty(1, h, tq, tk, device='cuda', dtype=torch.bfloat16)
+        dbias = torch.empty(*score_shape, device='cuda', dtype=torch.bfloat16)
         kwargs.update(bias=bias_t, dbias=dbias)
     key = (body, head_dim, causal_type, bias, False, False, 'bf16')
-    owned = [(qs, ks) for qs, ks, _ in refs]
+    owned = [(z, slice(0, a), slice(0, c)) for z, (a, c) in enumerate(seqs)]
     _run(key, (q, k, v, do, dq, lse, delta, 1, max(a for a, _ in seqs)), dq, dbias, kwargs, owned)
     for z, (qs, ks, r) in enumerate(refs):
         tag = f'{key} w{window} p{p} seq{z}'
         _check(body, f'dQ {tag}', dq[0, :, qs], r[0], r[4][0])
         if bias:
-            _check(body, f'dB {tag}', dbias[0, :, qs, ks], r[1])
+            _check(body, f'dB {tag}', dbias[z, :, :seqs[z][0], :seqs[z][1]], r[1])
 
 
 # (seqlen_q, seqlen_k) per sequence: decode, shorter and longer K, ragged tiles.

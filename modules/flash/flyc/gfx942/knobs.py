@@ -51,6 +51,9 @@ class FmhaKnobs(_PolicyGridAxisOrder, FlycQKnobs):
     waves_per_eu: int | None = None
     # > 0 enables the lazy running max (numerical lessons, #17); 0 is exact.
     rescale_threshold: float | None = None
+    # Padded builds: every call's hdim_qk exceeds this, so Q/K columns below it
+    # skip the padding mask. A per-call rule (`tuning_fwd.variants`); 0 masks all.
+    hdim_qk_floor: int | None = None
 
     FLYC_SOURCE = "gfx942/fwd.py"
     FLYC_KERNEL_NAME = "fmha_fwd_gfx942_kernel"

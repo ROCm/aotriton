@@ -460,13 +460,13 @@ def build_fmha_bwd_dkdv_gfx942(head_dim,
             return out
 
         if const_expr(bias):
-            # (B, H, Sq, Sk), Sk contiguous; rows offset by Q's varlen offset, columns by K's.
-            b_span = smax(fx.Int64(sq_i32 - fx.Int32(1)) * stride_b_seq_q + fx.Int64(k_row_off + sk_i32), fx.Int64(0))
-            b_lane = (fx.Int32(lg * 4) * fx.Int32(stride_b_seq_q) + k_row_off + fx.Int32(kv_wave + lc)) * fx.Int32(2)
+            # (num_seqs, H, max Sq, max Sk), Sk contiguous: sequence z owns slot z, rows and
+            # columns local to it (the varlen bias contract, `flash.h`).
+            b_span = smax(fx.Int64(sq_i32 - fx.Int32(1)) * stride_b_seq_q + fx.Int64(sk_i32), fx.Int64(0))
+            b_lane = (fx.Int32(lg * 4) * fx.Int32(stride_b_seq_q) + fx.Int32(kv_wave + lc)) * fx.Int32(2)
 
         def bias_rsrc_for(head_q):
-            b_elems = (fx.Int64(q_batch) * stride_b_batch + fx.Int64(head_q) * stride_b_head
-                       + fx.Int64(q_row_off) * stride_b_seq_q)
+            b_elems = fx.Int64(z_i32) * stride_b_batch + fx.Int64(head_q) * stride_b_head
             b_addr = fx.Int64(fx.ptrtoint(B)) + b_elems * fx.Int64(2)
             return rocdl.get_buffer_rsrc(buffer_ops.create_buffer_resource_from_addr(b_addr,
                                                                                      num_records_bytes=b_span * fx.Int64(2)))

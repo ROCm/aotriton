@@ -2,7 +2,7 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Summarize a gfx950 flyc coverage sweep (`coverage_sweep.py`): status matrices, fastest builds, failures.
+"""Summarize a flyc coverage sweep (`coverage_sweep.py`): status matrices, fastest builds, failures.
 
 Prints, per (kernel, head_dim):
 

@@ -51,10 +51,16 @@ def require_head_dim(meta):
         raise ValueError("plan derives the tile from the caller's head_dim: set it")
 
 
+def variants_in(table, arch, meta):
+    """The per-call rules of `meta`'s functional in `table`'s arch module (none
+    for an arch without them)."""
+    rules = getattr(arch_module(table, arch), 'variants', None)
+    return list(rules(meta)) if rules else []
+
+
 def variants(arch, meta):
     """The per-call rules of `meta`'s functional (none for an arch without them)."""
-    rules = getattr(arch_module(_ARCH_MODULES, arch), 'variants', None)
-    return list(rules(meta)) if rules else []
+    return variants_in(_ARCH_MODULES, arch, meta)
 
 
 def resolve_knobs(arch, meta, *, overrides=None):
@@ -75,8 +81,13 @@ def aot_builds(arch, meta):
     `knobs` is the `asdict` the code generator records beside the hsaco;
     `build` is deferred because it imports flydsl.
     """
+    return aot_builds_in(_ARCH_MODULES, arch, meta)
+
+
+def aot_builds_in(table, arch, meta):
+    """`aot_builds` for the kernel whose arch modules `table` names."""
     require_tile(meta)
-    entry = arch_module(_ARCH_MODULES, arch)
+    entry = arch_module(table, arch)
 
     def one(overrides):
         knobs = entry.entry_resolve(meta, overrides=overrides or None)
@@ -87,7 +98,7 @@ def aot_builds(arch, meta):
 
     # `verify`, not just `builds`: the code generator's selector relies on the
     # boxes partitioning every call, and on each build being what JIT applies.
-    found = runtime_rules.verify(variants(arch, meta), RUNTIME_VALUES)
+    found = runtime_rules.verify(variants_in(table, arch, meta), RUNTIME_VALUES)
     if len(found) == 1 and found[0][0] == [{}]:
         return one(found[0][1])
     return ((boxes, *one(overrides)) for boxes, overrides in found)
@@ -103,8 +114,18 @@ def plan(arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_k=None):
     rule whose targets it pins is moot; any other rule reading a value not
     passed raises.
     """
+    return plan_in(_ARCH_MODULES,
+                   arch,
+                   meta,
+                   overrides=overrides,
+                   max_seqlen_q=max_seqlen_q,
+                   max_seqlen_k=max_seqlen_k)
+
+
+def plan_in(table, arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_k=None):
+    """`plan` for the kernel whose arch modules `table` names."""
     require_head_dim(meta)
-    entry = arch_module(_ARCH_MODULES, arch)
+    entry = arch_module(table, arch)
     if isinstance(overrides, dict) or overrides is None:
         given = dict(overrides or {})
     else:
@@ -113,7 +134,7 @@ def plan(arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_k=None):
     # nothing, so it must not silence the rules on its knob either.
     user = {k: v for k, v in given.items() if v is not None}
     meta, _ = entry.entry_plan(meta, overrides=user or None)
-    rules = [r for r in variants(arch, meta) if not runtime_rules.overrides(r).keys() <= user.keys()]
+    rules = [r for r in variants_in(table, arch, meta) if not runtime_rules.overrides(r).keys() <= user.keys()]
     values = {'hdim_qk': meta.head_dim, 'max_seqlen_q': max_seqlen_q, 'max_seqlen_k': max_seqlen_k}
     pins = runtime_rules.overrides_at(rules, values, RUNTIME_VALUES) | user
     return entry.entry_plan(meta, overrides=pins or None)

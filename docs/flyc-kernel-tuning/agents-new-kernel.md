@@ -37,6 +37,10 @@ AOTriton and giving it a tuned schedule. Rationale is in
 
 - Yield `ati.derives('<knob>', to=<literal>, when=<pred or tuple of preds>)`.
   Predicates are `ati.eq/lt/le/gt/ge('<runtime value>', <int>)` only.
+- `to` is any PON literal, a string included: `to='wide'` pins the string
+  (a call has no choice variables, so it is not a `VarRef` here). A rule can
+  therefore switch a string knob such as a body, as long as every value builds
+  through the same `FLYC_SOURCE`/`FLYC_KERNEL_NAME` and kernel ABI.
 - `when` forms: one predicate; a tuple of predicates (AND, including two on
   the same value for a range); `None` (every call of the functional). An OR is
   several rules with the same knob and value, each excluding the others' calls.
@@ -56,10 +60,11 @@ AOTriton and giving it a tuned schedule. Rationale is in
    `FLYDSL_EXTRA_SOURCE_DIRS=<checkout>/modules/<family>/flyc`, a fresh
    `FLYDSL_RUNTIME_CACHE_DIR`, `ROCM_PATH` with `llvm/bin/ld.lld`, `ulimit -c 0`.
 2. Sweep, one GPU per shard (`HIP_VISIBLE_DEVICES=<n>`). Flash's harness:
-   `python modules/flash/flyc/gfx950/devtools/coverage_sweep.py --out_dir <d> --kernels ... --head_dims ... --seqlens ...`,
-   with `--dkdv_variants '<json>'` or `--fwd_cross_exact` for extra candidates
-   and `--contenders <json>` for a racing run. A family without a harness
-   copies its structure: compile, check and time passes per group, candidates
+   `python modules/flash/flyc/devtools/coverage_sweep.py --arch <arch> --out_dir <d> --kernels ... --head_dims ... --seqlens ...`,
+   with `--dkdv_variants '<json>'` or `--fwd_cross_exact` (gfx950) for extra
+   candidates and `--contenders <json>` for a racing run. A new arch lists its
+   candidate builds in `<arch>/devtools/coverage_arch.py` (copy gfx942's). A
+   family without a harness copies its structure: compile, check and time passes per group, candidates
    checked against a reference before timing, JSONL records. Records are JSONL under
    `<d>/records-*.jsonl`; `pass` is `compile`/`check`/`time`.
 3. Accept a rule or table entry only if it is >= 3% faster in geomean over

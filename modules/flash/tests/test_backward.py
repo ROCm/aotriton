@@ -35,19 +35,14 @@ from _core_test_backward import (
     core_test_large_bf16_nan_values,
     core_test_bottom_right_fully_masked_rows,
     core_test_sm_scale_magnitude,
+    core_test_head_dim_slices,
+    core_test_fp32_out,
+    core_test_fp32_out_refusals,
 )
 from _core_test_common_mistakes import (
     core_test_common_mistakes,
     COMMON_MISTAKES_CASES,
     COMMON_MISTAKES_DTYPES,
-)
-from _core_test_fp32_out import (
-    core_test_fp32_out_witness,
-    core_test_fp32_out_accuracy,
-    core_test_fp32_out_forward_rounds_alike,
-    core_test_fp32_out_refused,
-    FP32_OUT_CASES,
-    FP32_OUT_IDS,
 )
 from _common_test import (
     ALL_LAYOUTS,
@@ -504,32 +499,6 @@ def test_common_mistakes(gpu_id, case, dtype):
     with torch.cuda.device(gpu_id):
         core_test_common_mistakes(case, dtype, f'cuda:{gpu_id}')
 
-# fp32 Out (attn_fwd_params kVersion 6, ROCm/aotriton#253). Ungated: a handful of
-# small calls, guarding an exact invariant and the dtype contract.
-@pytest.mark.parametrize('dtype', COMMON_MISTAKES_DTYPES)
-@pytest.mark.parametrize('backend,fp32_out', FP32_OUT_CASES, ids=FP32_OUT_IDS)
-def test_fp32_out_witness(gpu_id, backend, fp32_out, dtype):
-    with torch.cuda.device(gpu_id):
-        core_test_fp32_out_witness(backend, fp32_out, dtype, f'cuda:{gpu_id}')
-
-@pytest.mark.parametrize('dtype', COMMON_MISTAKES_DTYPES)
-@pytest.mark.parametrize('backend,fp32_out', FP32_OUT_CASES, ids=FP32_OUT_IDS)
-def test_fp32_out_accuracy(gpu_id, backend, fp32_out, dtype):
-    with torch.cuda.device(gpu_id):
-        core_test_fp32_out_accuracy(backend, fp32_out, dtype, f'cuda:{gpu_id}')
-
-@pytest.mark.parametrize('dtype', COMMON_MISTAKES_DTYPES)
-@pytest.mark.parametrize('dropout_p', [0.0, 0.3])
-@pytest.mark.parametrize('causal', [False, True])
-def test_fp32_out_forward_rounds_alike(gpu_id, causal, dropout_p, dtype):
-    with torch.cuda.device(gpu_id):
-        core_test_fp32_out_forward_rounds_alike(causal, dropout_p, dtype, f'cuda:{gpu_id}')
-
-@pytest.mark.parametrize('dtype', COMMON_MISTAKES_DTYPES)
-def test_fp32_out_refused(gpu_id, dtype):
-    with torch.cuda.device(gpu_id):
-        core_test_fp32_out_refused(dtype, f'cuda:{gpu_id}')
-
 def main2():
     # Memo: False-0.0-dtype0-0.0-False-4-256-8-4-1
     # Memo: False-0.0-dtype0-0.0-False-4-256-8-1-4
@@ -572,3 +541,29 @@ def main():
 if __name__ == '__main__':
     main2()
     # main_npz()
+
+if FOR_RELEASE >= 0 and BWD_IMPL != 'aiter':  # AITER ASM does not support bias
+    # The wide heads, where the forward and dQ split the head dim over waves;
+    # see core_test_head_dim_slices. Level 0: a wrong last bit here is
+    # invisible to every tolerance-based test, and six small cases cost
+    # seconds. triton_fuse stops at 256 (see attn_torch_function.py): 128 only.
+    @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize('D_HEAD', [128] if BWD_IMPL == 'triton_fuse' else [128, 384, 512], ids=fmt_hdim)
+    def test_head_dim_slices(gpu_id, D_HEAD, dtype):
+        with torch.cuda.device(gpu_id):
+            core_test_head_dim_slices(D_HEAD, dtype)
+
+if FOR_RELEASE >= 0:
+    # fp32 Out for fp16/bf16 inputs. Pins its own backends (Triton forward,
+    # split backward), so BWD_IMPL does not apply.
+    @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize('causal', [False, True], ids=['CausalOff', 'CausalOn'])
+    @pytest.mark.parametrize('D_HEAD', [64, 72, 128], ids=fmt_hdim)
+    def test_fp32_out(gpu_id, D_HEAD, causal, dtype):
+        with torch.cuda.device(gpu_id):
+            core_test_fp32_out(D_HEAD, causal, dtype)
+
+    @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+    def test_fp32_out_refusals(gpu_id, dtype):
+        with torch.cuda.device(gpu_id):
+            core_test_fp32_out_refusals(dtype)

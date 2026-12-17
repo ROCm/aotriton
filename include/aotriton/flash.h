@@ -224,9 +224,8 @@ struct AOTRITON_API attn_fwd_params {
   T2       A;
   float    Sm_scale;
   T2       L;                   // Can be T2::get_null_tensor()
-  // Out has Q's dtype, or (kVersion 6) fp32 for fp16/bf16 Q on gfx942/gfx950,
-  // so a backward can read an unrounded O. Anything else: hipErrorInvalidValue.
-  T4       Out;
+  T4       Out;                 // Q's dtype, or fp32 for fp16/bf16 Q (kVersion 6+).
+                                // fp32 Out is Triton-backend only.
   // int32_t  Num_head_q;       // Inferred from Q.size()
   // int32_t  Num_head_k;       // Inferred from Q.size()
   // int32_t  Num_seqlens;      // Inferred from seqinfo_q0 and varlen_bits
@@ -267,8 +266,8 @@ struct AOTRITON_API attn_bwd_params {
   T4        V;
   T4        B;
   float     Sm_scale;
-  T4        Out;                    // attn_fwd_params::Out's dtype rule (kVersion 9)
-  T4        DO;                     // Q's dtype
+  T4        Out;                    // As attn_fwd wrote it: Q's dtype, or fp32 (kVersion 9+)
+  T4        DO;                     // Always Q's dtype, even for an fp32 Out
   T4        DK;
   T4        DV;
   T4        DQ;

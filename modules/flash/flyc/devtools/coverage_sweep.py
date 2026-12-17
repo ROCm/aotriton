@@ -2,10 +2,11 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Coverage sweep of the gfx950 flyc attention kernels (JIT): correctness and speed per build.
+"""Coverage sweep of one arch's flyc attention kernels (JIT): correctness and speed per build.
 
 For every group `(kernel, head_dim, dtype, mask, feature)` in the shard, and
-every candidate build the policy could legitimately pick, three passes:
+every candidate build (the policy's, and the arch's own in
+`<arch>/devtools/coverage_arch.py`), three passes:
 
     compile   warm the FlyDSL JIT disk cache (FLYDSL_COMPILE_ONLY=1, parallel)
     check     dense and packed-varlen cells vs an fp32 torch reference
@@ -24,7 +25,7 @@ HIP_VISIBLE_DEVICES. Each driver appends to its own records file, so several
 may share one `--out_dir`.
 
     source ~/scratch/coverage/env.sh            # ROCM_PATH, kernel root, JIT key
-    HIP_VISIBLE_DEVICES=6 python coverage_sweep.py --out_dir ~/scratch/coverage/run1 \\
+    HIP_VISIBLE_DEVICES=6 python coverage_sweep.py --arch gfx950 --out_dir ~/scratch/coverage/run1 \\
         --head_dims 128 --kernels fwd bwd --phases compile check time
     python coverage_summary.py ~/scratch/coverage/run1
 
@@ -145,6 +146,8 @@ def run_group(group, pass_name, args, env, out_path, log_dir):
         n_before = len(space.load_records(args.out_dir))
         argv = [sys.executable,
                 WORKER,
+                "--arch",
+                args.arch,
                 "--group",
                 json.dumps(group),
                 "--pass_name",
@@ -170,7 +173,8 @@ def run_group(group, pass_name, args, env, out_path, log_dir):
             key = json.loads(payload)
             names = ("kernel", "hd", "dtype", "mask", "feature", "layout", "sq", "sk", "candidate", "pass")
             rec = dict(zip(names, key))
-            rec.update(status="FAULT",
+            rec.update(arch=args.arch,
+                       status="FAULT",
                        error=("hang: no output for %ds" % args.stall_timeout) if stalled else f"worker exit code {rc}",
                        stderr=tail,
                        ts=time.time())
@@ -192,6 +196,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
                                 epilog="\n".join(__doc__.splitlines()[1:]))
+    p.add_argument("--arch", required=True, help="the flyc arch to sweep, e.g. gfx942; the GPU must be one")
     p.add_argument("--out_dir", required=True)
     p.add_argument("--kernels", nargs="+", choices=space.KERNELS, default=list(space.KERNELS))
     p.add_argument("--head_dims", type=int, nargs="+", default=list(space.HEAD_DIMS))
@@ -212,7 +217,7 @@ def main():
                    help='backward: JSON list of {"label": ..., "overrides": {...}} dK/dV variants (see coverage_worker)')
     p.add_argument("--fwd_cross_exact",
                    action="store_true",
-                   help="forward: every geometry with the exact KV walk both on and off")
+                   help="forward (gfx950): every geometry with the exact KV walk both on and off")
     args = p.parse_args()
 
     for var in ("AOTRITON_FLYDSL_KERNEL_ROOT", "FLYDSL_EXTRA_SOURCE_DIRS", "ROCM_PATH"):

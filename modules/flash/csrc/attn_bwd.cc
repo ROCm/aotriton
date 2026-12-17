@@ -8,13 +8,10 @@
 #include <flash/shim.bwd_kernel_dk_dv.h>
 #include <flash/shim.bwd_kernel_dq.h>
 #include <flash/shim.bwd_preprocess.h>
-#include <flash/flyc.flyc_bwd_dkdv.h>
-#include <flash/flyc.flyc_bwd_dq.h>
 #include <flash/iface.op_attn_bwd.h>
 #include <aotriton/_internal/log.h>
 
 #include "varlen.h"
-#include "out_dtype.h"
 #include "params_abi_compat.h"
 
 namespace AOTRITON_NS::v3::flash {
@@ -50,13 +47,6 @@ dim3 BwdKernelDqContext::grid_calculator() const {
 
 attn_bwd_params::attn_bwd_params()
 {
-}
-
-// Whether both flyc backward kernels exist for these inputs; looks up, launches nothing.
-static bool flyc_bwd_available(const OpAttnBwdContext& context, Gpu gpu) {
-  FlycBwdDkdvContext dkdv(context, true);
-  FlycBwdDqContext dq(context, true);
-  return dkdv.lookup_optimal(gpu) == hipSuccess && dq.lookup_optimal(gpu) == hipSuccess;
 }
 
 hipError_t AOTRITON_API
@@ -102,13 +92,6 @@ attn_bwd(const attn_bwd_params& in,
   hipError_t err;
   auto stream = stream_wrap.native();
   auto gpu = getGpuFromStream(stream);
-  if (!out_dtype_supported(in.Q.dtype(), in.Out.dtype(), gpu) || in.DO.dtype() != in.Q.dtype()) {
-    AOTRITON_LOG(LOG_ERROR,
-                 "v3::flash::attn_bwd: Out dtype %d and DO dtype %d with Q dtype %d are "
-                 "not supported on this GPU -- refusing to launch",
-                 int(in.Out.dtype()), int(in.DO.dtype()), int(in.Q.dtype()));
-    return hipErrorInvalidValue;
-  }
   int batch = in.Q.size(0);
   int hdim_qk = in.Q.size(3);
   int hdim_vo = in.V.size(3);
@@ -182,6 +165,34 @@ attn_bwd(const attn_bwd_params& in,
     if (hdim_rounded > 0)
       hdim_rounded = bit_ceil(hdim_rounded);
   }
+  // DO is loaded as-is by the dK/dV/dQ kernels, which take its dtype for the
+  // input dtype. A caller holding an fp32 dO (e.g. from an fp32 Out) casts it.
+  if (in.DO.dtype() != in.Q.dtype()) {
+    AOTRITON_LOG(LOG_ERROR,
+                 "v3::flash::attn_bwd: DO dtype %d differs from Q dtype %d -- refusing to launch",
+                 int(in.DO.dtype()), int(in.Q.dtype()));
+    return hipErrorInvalidValue;
+  }
+  // fp32 Out for fp16/bf16 inputs. Of the split kernels only bwd_preprocess
+  // reads Out, and FP32_OUT selects its variant; Out is relabeled as Q's dtype
+  // as in attn_fwd. The fused and aiter backends compute Delta from a Q-typed
+  // Out, so they are routed around.
+  const bool fp32_out = in.Out.dtype() == DType::kFloat32 && in.Q.dtype() != DType::kFloat32;
+  const T4 out = fp32_out
+      ? T4(reinterpret_cast<intptr_t>(in.Out.data_ptr()), in.Out.sizes(), in.Out.strides(), in.Q.dtype())
+      : in.Out;
+  auto takes_fp32_out = [](int backend) {
+    return backend == OpAttnBwdContext::kMetro_TritonSplit ||
+           backend == OpAttnBwdContext::kMetro_Flyc;
+  };
+  if (fp32_out && options && options->force_backend_index >= 0 &&
+      !takes_fp32_out(options->force_backend_index)) {
+    AOTRITON_LOG(LOG_ERROR,
+                 "v3::flash::attn_bwd: fp32 Out is not supported by forced backend %d "
+                 "-- refusing to launch",
+                 int(options->force_backend_index));
+    return hipErrorInvalidValue;
+  }
   LazyTensorInternal<2> lazy_delta(in.D);
   LazyTensorInternal<4> lazy_dq_acc(in.DQ_ACC);
   OpAttnBwdParams params = {
@@ -190,7 +201,7 @@ attn_bwd(const attn_bwd_params& in,
     .V = &in.V,
     .B = &in.B,
     .sm_scale = in.Sm_scale,
-    .Out = &in.Out,
+    .Out = &out,
     .DO = &in.DO,
     .DK = &in.DK,
     .DV = &in.DV,
@@ -223,6 +234,7 @@ attn_bwd(const attn_bwd_params& in,
     .CAUSAL_TYPE = in.causal_type,
     .ENABLE_DROPOUT = in.dropout_p > 0.0,
     .PADDED_HEAD = (hdim_qk != hdim_rounded || hdim_vo != hdim_rounded),
+    .FP32_OUT = fp32_out,
     .BIAS_TYPE = static_cast<int8_t>(bool(in.B) ? 1 : 0),
   };
   OpAttnBwdContext context;
@@ -247,26 +259,9 @@ attn_bwd(const attn_bwd_params& in,
     if (err != hipSuccess) {
       return err;
     }
-  }
-  // fuse and aiter compute Delta from O in Q's dtype; split and flyc run bwd_preprocess,
-  // which reads Out in its own dtype.
-  const bool delta_from_q_typed_out = context.backend_index == OpAttnBwdContext::kShim_BwdKernelFuse ||
-                                      context.backend_index == OpAttnBwdContext::kSlimAffine_AiterFmhaV3Bwd;
-  if (in.Out.dtype() != in.Q.dtype() && delta_from_q_typed_out) {
-    if (context.disable_fallback) {
-      AOTRITON_LOG(LOG_ERROR,
-                   "v3::flash::attn_bwd: forced backend %d cannot read an Out of a dtype "
-                   "other than Q's -- refusing to launch",
-                   static_cast<int>(context.backend_index));
-      return hipErrorInvalidValue;
+    if (fp32_out && !takes_fp32_out(context.backend_index)) {
+      context.backend_index = OpAttnBwdContext::BackendEnum::kMetro_TritonSplit;
     }
-    // flyc reads the wider Out at the cost of a bf16 one; split covers what it does not.
-    // flyc's varlen backward with a bias is wrong on gfx942, so that pair stays on split.
-    const bool varlen_bias = bool(in.B) && (varlen_mode_to_wire(varlen.qmode) != 0 ||
-                                            varlen_mode_to_wire(varlen.kmode) != 0);
-    context.backend_index = !varlen_bias && flyc_bwd_available(context, gpu)
-                                ? OpAttnBwdContext::kMetro_Flyc
-                                : OpAttnBwdContext::kMetro_TritonSplit;
   }
   AOTRITON_LOG(LOG_DEBUG, "v3::flash::attn_bwd context.backend_index = %d", static_cast<int>(context.backend_index));
   err = context.launch(gpu, stream);

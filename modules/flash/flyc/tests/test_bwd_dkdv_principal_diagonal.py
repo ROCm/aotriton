@@ -114,7 +114,8 @@ def _shape_id(s):
 
 
 @functools.cache
-def _build(build, config):
+def _build(build, config, max_seqlen_q, max_seqlen_k):
+    """`build` under `config` for calls of these maxima (the per-call rules read them)."""
     head_dim, variant = BUILDS[build]
     dtype_str, num_heads, num_kv_heads = CONFIGS[config]
     meta = FmhaInputMetadata(num_heads=num_heads,
@@ -123,7 +124,12 @@ def _build(build, config):
                              head_dim=head_dim,
                              dtype_str=dtype_str,
                              causal_type=3)
-    return jit_arch.build(tuning_dkdv, ARCH, meta, variant)[0]
+    return jit_arch.build(tuning_dkdv,
+                          ARCH,
+                          meta,
+                          variant,
+                          max_seqlen_q=max_seqlen_q,
+                          max_seqlen_k=max_seqlen_k)[0]
 
 
 def _resolve(window, seqlen_q, seqlen_k, p):
@@ -274,9 +280,9 @@ def _dense_call(fn, q, k, v, do, lse, delta, window, varlen, scale, lse_layout_t
 @pytest.mark.parametrize("window_name", list(WINDOWS))
 @pytest.mark.parametrize("shape", DENSE_SHAPES, ids=_shape_id)
 def test_dense(build, config, p, window_name, shape):
-    fn = _build(build, config)
     window = WINDOWS[window_name]
     seqlen_q, seqlen_k = shape
+    fn = _build(build, config, seqlen_q, seqlen_k)
     head_dim = BUILDS[build][0]
     sm_scale = 1.0 / math.sqrt(head_dim)
     q, k, v, do = _dense_inputs(build, config, seqlen_q, seqlen_k, 2, _seed(head_dim, p, window, shape))
@@ -293,8 +299,8 @@ def test_dense_word_th_layout(build, config):
 
     `seqlen_q != num_heads`, so a row check that assumed HT would reject it.
     """
-    fn = _build(build, config)
     seqlen_q, seqlen_k = 48, 160
+    fn = _build(build, config, seqlen_q, seqlen_k)
     window, p = (4, 4), 1
     head_dim = BUILDS[build][0]
     sm_scale = 1.0 / math.sqrt(head_dim)
@@ -328,9 +334,9 @@ def test_dense_varlen_none_is_word_0(build, config, window_name, shape):
 
     `scale=None` too, so the build's own default scale is exercised.
     """
-    fn = _build(build, config)
     window = WINDOWS[window_name]
     seqlen_q, seqlen_k = shape
+    fn = _build(build, config, seqlen_q, seqlen_k)
     head_dim = BUILDS[build][0]
     q, k, v, do = _dense_inputs(build, config, seqlen_q, seqlen_k, 2, _seed(head_dim, window, shape, "word0"))
     lse, delta, _, _, _ = _dense_ref(q, k, v, do, window, 0, 1.0 / math.sqrt(head_dim))
@@ -345,9 +351,9 @@ def test_dense_varlen_none_is_word_0(build, config, window_name, shape):
 @pytest.mark.parametrize("shape", DENSE_SHAPES, ids=_shape_id)
 def test_dense_p1_equals_host_shift(build, config, window_name, shape):
     """Dense `p = 1` is `p = 0` with `(wl - d, wr + d)`: bitwise, same binary."""
-    fn = _build(build, config)
     window = WINDOWS[window_name]
     seqlen_q, seqlen_k = shape
+    fn = _build(build, config, seqlen_q, seqlen_k)
     head_dim = BUILDS[build][0]
     d = seqlen_k - seqlen_q
     shifted = (window[0] - d, window[1] + d)
@@ -372,9 +378,9 @@ def _cu(lens):
 @pytest.mark.parametrize("batch_name", list(VARLEN_BATCHES))
 def test_varlen(build, config, p, window_name, batch_name):
     """Packed 1THD, `d` differing per sequence, the bit in `varlen["bits"]`."""
-    fn = _build(build, config)
-    window = WINDOWS[window_name]
     lens_q, lens_k = VARLEN_BATCHES[batch_name]
+    fn = _build(build, config, max(lens_q), max(lens_k))
+    window = WINDOWS[window_name]
     head_dim = BUILDS[build][0]
     dtype_str, hq, hk = CONFIGS[config]
     sm_scale = 1.0 / math.sqrt(head_dim)
@@ -429,7 +435,7 @@ def test_varlen(build, config, p, window_name, batch_name):
 @pytest.mark.parametrize("key", ("seqinfo_q0", "seqinfo_k0"))
 def test_dense_word_rejects_seqinfo(key):
     """A dense word reads no sequence info; handing it some is a caller error."""
-    fn = _build("d64", "f16_gqa")
+    fn = _build("d64", "f16_gqa", 8, 8)
     dtype_str, hq, hk = CONFIGS["f16_gqa"]
     t = torch.zeros((1, hq, 8, 64), dtype=DTYPES[dtype_str], device="cuda")
     tk = torch.zeros((1, hk, 8, 64), dtype=DTYPES[dtype_str], device="cuda")

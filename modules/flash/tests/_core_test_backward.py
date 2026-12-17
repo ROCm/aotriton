@@ -923,3 +923,136 @@ def core_test_large_bf16_nan_values(hdim):
 
     print(tri_out)
     assert not torch.isnan(tri_out).any(), "Output should not contain NaNs!"
+
+def core_test_head_dim_slices(D_HEAD, dtype):
+    """Every head-dim slice of a row sees the same softmax, and dB is deterministic.
+
+    A wide head is split over waves that each contract a slice of the head dim
+    and then add their partial S (and dP) up; if they add in different orders,
+    one row's waves hold S values a last bit apart. A reference tolerance
+    cannot see that, so this checks invariants that hold bitwise:
+
+    - V with all columns equal: every column of a row of O is the row's P
+      against one vector, so columns 32 apart are equal;
+    - K with all columns equal: the same for dQ = dS.K;
+    - the same forward and backward three times: O, dQ, dK, dV and dB bitwise
+      identical. dB = dS is stored once per element only if one wave owns it;
+      waves that store the same element with different bits make it depend on
+      which store lands last.
+
+    SKIP_BWD=1 runs the forward only and checks O: finite, periodic, bitwise.
+    """
+    BATCH, N_HEADS, seqlen_q, seqlen_k = 2, 4, 1000, 517
+    g = torch.Generator(device='cuda').manual_seed(D_HEAD)
+
+    def equal_columns(seqlen):
+        col = torch.randn((BATCH, N_HEADS, seqlen, 1), generator=g, device='cuda', dtype=dtype)
+        return col.expand(BATCH, N_HEADS, seqlen, D_HEAD).contiguous()
+
+    q = torch.randn((BATCH, N_HEADS, seqlen_q, D_HEAD), generator=g, device='cuda', dtype=dtype)
+    k = equal_columns(seqlen_k)
+    v = equal_columns(seqlen_k)
+    b = torch.randn((BATCH, N_HEADS, seqlen_q, seqlen_k), generator=g, device='cuda', dtype=dtype)
+    dout = torch.randn((BATCH, N_HEADS, seqlen_q, D_HEAD), generator=g, device='cuda', dtype=dtype)
+    sm_scale = 1.0 / math.sqrt(D_HEAD)
+    ext = AttentionExtraArgs(return_encoded_softmax=False,
+                             autotune=False,
+                             return_autotune=False)
+
+    # Columns 32 apart, not all against column 0: a matrix core need not round
+    # one sum identically in every row of its output tile (gfx1201's f16 WMMA
+    # rows 0-7 and 8-15 differ by an ulp on rare rows), but columns a multiple
+    # of the widest tile (the 32x32 MFMA) apart take the same hardware path.
+    def ragged_rows(t):
+        tiles = t.unflatten(-1, (t.shape[-1] // 32, 32))
+        return int((tiles != tiles[..., :1, :]).flatten(-2).any(dim=-1).sum())
+
+    # SKIP_BWD=1: the forward only; the checks below then see O alone.
+    runs = []
+    for _ in range(3):
+        leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v, b)]
+        out, _, _ = attention(*leaves, False, sm_scale, 0.0, ext)
+        grads = () if SKIP_BWD else torch.autograd.grad(out, leaves, dout)
+        runs.append((out.detach(),) + tuple(grads))
+    names = ('O',) if SKIP_BWD else ('O', 'dQ', 'dK', 'dV', 'dB')
+    for name, t in zip(names, runs[0]):
+        assert bool(torch.isfinite(t).all()), f'{name} has non-finite elements'
+    assert ragged_rows(runs[0][0]) == 0, \
+        f'{ragged_rows(runs[0][0])} rows of O differ along the head dim although V\'s columns are equal'
+    if not SKIP_BWD:
+        assert ragged_rows(runs[0][1]) == 0, \
+            f'{ragged_rows(runs[0][1])} rows of dQ differ along the head dim although K\'s columns are equal'
+    for i, run in enumerate(runs[1:], start=1):
+        for name, a, c in zip(names, runs[0], run):
+            ndiff = int((a.view(torch.int16) != c.view(torch.int16)).sum())
+            assert ndiff == 0, f'run {i}: {ndiff} elements of {name} differ from run 0'
+
+
+def core_test_fp32_out(D_HEAD, causal, dtype):
+    """fp32 Out for fp16/bf16 inputs (attn_fwd kVersion 6, attn_bwd kVersion 9).
+
+    Both runs pin the Triton forward and the split backward, the backends an
+    fp32 Out is routed to, so the two differ only in how O is stored:
+
+    - O rounded to the input dtype is the input-dtype O, bitwise: the kernel
+      stores the accumulator it would otherwise have downcast;
+    - dV is bitwise equal: it reads P and dO, never O;
+    - O, dQ and dK are no less accurate against a float64 reference (dQ and dK
+      see O only through Delta).
+    """
+    BATCH, N_HEADS, seqlen_q, seqlen_k = 2, 4, 143, 587
+    g = torch.Generator(device='cuda').manual_seed(D_HEAD)
+    q, k, v, dout = (torch.randn((BATCH, N_HEADS, s, D_HEAD), generator=g, device='cuda', dtype=dtype)
+                     for s in (seqlen_q, seqlen_k, seqlen_k, seqlen_q))
+    sm_scale = 1.0 / math.sqrt(D_HEAD)
+
+    def run(fp32_out):
+        ext = AttentionExtraArgs(force_fwd_backend_index=0,
+                                 force_bwd_backend_index=0,
+                                 fp32_out=fp32_out)
+        leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v)]
+        out, _, _ = attention(*leaves, None, causal, sm_scale, 0.0, ext)
+        return (out.detach(),) + torch.autograd.grad(out, leaves, dout)
+
+    # Top-left causal, which a bool spells; with seqlen_q < seqlen_k no row is
+    # fully masked.
+    leaves = [t.detach().double().requires_grad_(True) for t in (q, k, v)]
+    s = leaves[0] @ leaves[1].transpose(-1, -2) * sm_scale
+    if causal:
+        s = s.masked_fill(torch.ones_like(s, dtype=torch.bool).triu(1), float('-inf'))
+    o = torch.softmax(s, dim=-1) @ leaves[2]
+    ref = (o.detach(),) + torch.autograd.grad(o, leaves, dout.double())
+
+    def rms(t, r):
+        return (t.double() - r).pow(2).mean().sqrt().item()
+
+    base = run(False)
+    wide = run(True)
+    assert wide[0].dtype == torch.float32
+    assert torch.equal(wide[0].to(dtype), base[0]), 'fp32 O does not round to the input-dtype O'
+    assert torch.equal(wide[3], base[3]), 'dV depends on how O is stored'
+    for name, w, b, r in zip(('O', 'dQ', 'dK'), wide, base, ref):
+        assert rms(w, r) <= 1.02 * rms(b, r), f'{name}: fp32 Out is less accurate'
+
+
+def core_test_fp32_out_refusals(dtype):
+    """attn_fwd/attn_bwd refuse an fp32 Out where it cannot be honoured, rather
+    than launch a backend that would read it as the input dtype."""
+    BATCH, N_HEADS, seqlen, D_HEAD = 1, 2, 64, 64
+    q, k, v = (torch.randn((BATCH, N_HEADS, seqlen, D_HEAD), device='cuda', dtype=dtype,
+                           requires_grad=True) for _ in range(3))
+    # aiter (fwd backend 1) reads Out as the input dtype.
+    ext = AttentionExtraArgs(force_fwd_backend_index=1, fp32_out=True)
+    with pytest.raises(AssertionError, match='InvalidValue'):
+        attention(q, k, v, None, False, 0.125, 0.0, ext)
+    # The fused backward (bwd backend 1) computes Delta from an input-dtype O.
+    ext = AttentionExtraArgs(force_fwd_backend_index=0, force_bwd_backend_index=1, fp32_out=True)
+    out, _, _ = attention(q, k, v, None, False, 0.125, 0.0, ext)
+    with pytest.raises(AssertionError, match='InvalidValue'):
+        out.backward(torch.ones_like(out))
+    # dO in fp32 (the backward no longer casts it): refused whatever the backend.
+    ext = AttentionExtraArgs(force_fwd_backend_index=0, fp32_out=True)
+    out, _, _ = attention(q, k, v, None, False, 0.125, 0.0, ext)
+    ext.fp32_out = False
+    with pytest.raises(AssertionError, match='InvalidValue'):
+        out.backward(torch.ones_like(out))

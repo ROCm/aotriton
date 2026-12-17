@@ -22,7 +22,6 @@ What differs from the forward, beyond the operand list:
   note at the bottom.
 """
 
-from dataclasses import asdict
 
 import aotriton.template_instantiation as ati
 from ._flyc_common import FLYC_HEAD_DIM_OPTIONS, FlycBwdHints, flyc_bwd_disabled, flyc_input_metadata
@@ -162,14 +161,8 @@ def flyc_bwd_dkdv(arch, choices, hints):
     and for the invariant this owes (`meta` a pure function of `choices` alone)
     -- true here on both arches for the same reason it is there.
     """
-    from tuning_dkdv import resolve_knobs
+    # `(build, knobs)`, or one `(boxes, build, knobs)` per build when the
+    # arch's per-call rules split the functional (`tuning_fwd.aot_builds`).
+    from tuning_dkdv import aot_builds
 
-    meta = flyc_input_metadata(choices)
-    knobs = resolve_knobs(arch, meta)
-
-    def build():
-        """Deferred: imports flydsl, so only `aotriton.flyc_compile` calls it."""
-        from tuning_dkdv import builder
-        return builder(arch, meta, knobs)
-
-    return build, asdict(knobs)
+    return aot_builds(arch, flyc_input_metadata(choices))

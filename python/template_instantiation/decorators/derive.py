@@ -33,10 +33,12 @@ def derives(targets, *, to, when=None):
     `f -> bool`. Omit it (callable `to`) to always fire.
 
     Yielded by a tuning module's `variants(meta)` instead of stacked on a
-    kernel, the same call is a per-call rule: `when` reads runtime values and
-    `targets` are knobs (`ir/runtime_rules.py`):
+    kernel, the same call is a per-call rule: `when` reads runtime values,
+    `targets` are knobs, and `to` is a literal -- a string included, since a
+    call has no choice variables to reference (`ir/runtime_rules.py`):
 
       ati.derives('exact_kv_tiles', to=False, when=ati.gt('seqlen_k', 128))
+      ati.derives('body', to='wide', when=ati.le('max_seqlen_q', 64))
 
       ati.derives('encoded_softmax', to=0, when=ati.eq('RETURN_ENCODED_SOFTMAX', False))
       ati.derives('Hdim_qk', to='BLOCK_DMODEL', when=ati.eq('PADDED_HEAD', False))

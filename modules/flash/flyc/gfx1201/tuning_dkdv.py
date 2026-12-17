@@ -343,8 +343,8 @@ def lds_bytes(
     those operands strided out of the row-major pair instead -- eight
     `ds_read_u16` where the tile costs one `ds_read_b128`, since gfx1201 has no
     `ds_load_tr16_b128`. The forward measured the equivalent at 2.7% for a
-    single tensor; it is what makes head_dim 512 fit, and only
-    `fmha_bwd_dkdv512_gfx1201_kernel` implements it.
+    single tensor; it is what makes head_dim 512 fit. Both bodies
+    (`dkdv.py`, `dkdv_team.py`) build either source.
     """
     rm = block_m * (head_dim + LDS_PAD) + block_m * (head_dim_v + LDS_PAD)
     tr = head_dim * (block_m + LDS_PAD) + head_dim_v * (block_m + LDS_PAD)
@@ -496,6 +496,12 @@ def entry_plan(meta, *, overrides=None):
     return p.meta, p.knobs
 
 
+def body(knobs: BwdDkDvKnobs) -> str:
+    """Which dK/dV body builds resolved knobs: 'team' (a team of waves shares
+    16 KV rows) under `split_head_dim`, else 'narrow' (one wave per 16 KV rows)."""
+    return "team" if knobs.split_head_dim else "narrow"
+
+
 def entry_build(meta, knobs: BwdDkDvKnobs):
-    from .dkdv import build_bwd_dkdv_module_primary
-    return build_bwd_dkdv_module_primary(meta, knobs)
+    from .dkdv import build_dkdv_module_primary
+    return build_dkdv_module_primary(meta, knobs)

@@ -1,7 +1,7 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""The sweep space of the gfx950 flyc coverage sweep, and the record format.
+"""The sweep space of the flyc coverage sweep, and the record format.
 
 Pure Python, no torch and no FlyDSL, so the driver and the summarizer can
 enumerate and read records without paying for either import.

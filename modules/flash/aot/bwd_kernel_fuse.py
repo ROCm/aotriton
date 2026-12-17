@@ -8,7 +8,7 @@ An ALTERNATIVE fused bwd backend (computes dQ/dK/dV/dB in one kernel), NOT calle
 by the triton_split metro. It cites the metro's sub-kernels for the merged operand
 vocabulary (citation mode (b), rev0 §4.4), declaring only what differs:
 BLOCK_DMODEL capped <= 256 (legacy CHOICE_FILTERS), Out (whose stride names differ
-from the cited preprocess, rev1 §5), and its own perf (no NUM_XCDS). Stacked-@ form
+from bwd_preprocess's, rev1 §5), and its own perf (no NUM_XCDS). Stacked-@ form
 over ../kernel/bwd_kernel_fuse.py.
 """
 
@@ -68,13 +68,14 @@ def gen_autotune_configs(f):
 
 
 @ati.start
-# Cite the bwd metro's sub-kernels for the merged operand practices (mode b).
+# Cite the bwd metro's key sub-kernels for the merged operand practices (mode b).
+# Not bwd_preprocess: its FP32_OUT derive on Out would travel here (an inherited
+# override on Out, the representative of T_io below, bakes T_io), and the fused
+# kernel never takes an fp32 Out. Everything else it shares is on dk_dv.
 @ati.cite('op_attn_bwd.triton_split.bwd_kernel_dk_dv')
 @ati.cite('op_attn_bwd.triton_split.bwd_kernel_dq')
-@ati.cite('op_attn_bwd.triton_split.bwd_preprocess')
-# Out declared locally: its strides stride_o{z,h,m,k} differ from the cited
-# preprocess's stride_o{z,h,m,n}, so they cannot be inherited by name (rev1 §5);
-# the dtype T_io still comes from the cite.
+# Out declared locally: its strides stride_o{z,h,m,k} differ from bwd_preprocess's
+# stride_o{z,h,m,n} (rev1 §5); the dtype T_io comes from the cites.
 @ati.tensor('Out', 'T_io', strides='stride_o?', contiguous=-1)
 # Local override: cap BLOCK_DMODEL at <= 256 (legacy CHOICE_FILTERS) -> 11 values.
 @ati.scalar('BLOCK_DMODEL', options=_block_dmodel_values_capped())

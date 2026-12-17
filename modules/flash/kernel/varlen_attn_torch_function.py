@@ -280,6 +280,7 @@ class _varlen_attention(torch.autograd.Function):
             *o.stride(),
             *b.stride(),
             *alibi_slopes.stride(),
+            Fp32_out=0,
             # MQA/GQA
             Num_head_q=num_head_q,
             Num_head_k=num_head_k,
@@ -425,6 +426,7 @@ class _varlen_attention(torch.autograd.Function):
             hdim_vo=Lv,
             BLOCK_M=PREP_BLOCK, D_HEAD=head_dim_rounded,
             PADDED_HEAD=padded_head,
+            FP32_OUT=0,
         )
 
         def grid_dk_dv(META):

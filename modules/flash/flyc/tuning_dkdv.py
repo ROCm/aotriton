@@ -5,7 +5,7 @@
 Same contract as `tuning_fwd`.
 """
 
-from tuning_fwd import arch_module, require_head_dim, require_tile
+from tuning_fwd import aot_builds_in, arch_module, plan_in, require_tile, variants_in
 
 _ARCH_MODULES = {
     'gfx942': 'gfx942.tuning_dkdv',
@@ -20,13 +20,28 @@ def resolve_knobs(arch, meta, *, overrides=None):
     return arch_module(_ARCH_MODULES, arch).entry_resolve(meta, overrides=overrides)
 
 
-def plan(arch, meta, *, overrides=None):
-    """JIT: `(meta, knobs)`, with `meta`'s real head dims rounded up the ladder.
+def variants(arch, meta):
+    """The per-call rules of `meta`'s functional (none for an arch without them)."""
+    return variants_in(_ARCH_MODULES, arch, meta)
+
+
+def aot_builds(arch, meta):
+    """AOT: what a description's builder returns for `meta` (`tuning_fwd.aot_builds`)."""
+    return aot_builds_in(_ARCH_MODULES, arch, meta)
+
+
+def plan(arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_k=None):
+    """JIT: `(meta, knobs)`, with `meta`'s real head dims rounded up the ladder
+    and the per-call rules matching these runtime values applied (`tuning_fwd.plan`).
 
     Sets the tiles and `padded_head` that AOT takes from the functional.
     """
-    require_head_dim(meta)
-    return arch_module(_ARCH_MODULES, arch).entry_plan(meta, overrides=overrides)
+    return plan_in(_ARCH_MODULES,
+                   arch,
+                   meta,
+                   overrides=overrides,
+                   max_seqlen_q=max_seqlen_q,
+                   max_seqlen_k=max_seqlen_k)
 
 
 def arches():

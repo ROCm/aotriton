@@ -52,6 +52,46 @@ from composed_tensors import (
 def cdiv_fn(x, y):
     return (x + y - 1) // y
 
+# Store the fp32 output tile. With Fp32_out set the storage behind Out is fp32
+# whatever Out's element type: the pointer is retyped BEFORE the element
+# offset is applied, because o_offset counts fp32 elements.
+@triton.jit
+def store_out(acc0, acc1, acc2,
+              Out, o_offset, Fp32_out,
+              BLOCK_M: tl.constexpr,
+              BLOCK_DMODEL0: tl.constexpr,
+              BLOCK_DMODEL1: tl.constexpr,
+              BLOCK_DMODEL2: tl.constexpr,
+              o_start_row, o_rows, o_cols,
+              stride_row, stride_col):
+    if Out.type.element_ty != tl.float32 and Fp32_out != 0:
+        composed_store(acc0, acc1, acc2,
+                       BLOCK_M,
+                       BLOCK_DMODEL0,
+                       BLOCK_DMODEL1,
+                       BLOCK_DMODEL2,
+                       o_base=Out.to(tl.pointer_type(tl.float32), bitcast=True) + o_offset,
+                       o_start_row=o_start_row,
+                       o_start_col=0,
+                       o_rows=o_rows,
+                       o_cols=o_cols,
+                       stride_row=stride_row,
+                       stride_col=stride_col)
+    else:
+        o0, o1, o2 = composed_to(acc0, acc1, acc2, Out.type.element_ty)
+        composed_store(o0, o1, o2,
+                       BLOCK_M,
+                       BLOCK_DMODEL0,
+                       BLOCK_DMODEL1,
+                       BLOCK_DMODEL2,
+                       o_base=Out + o_offset,
+                       o_start_row=o_start_row,
+                       o_start_col=0,
+                       o_rows=o_rows,
+                       o_cols=o_cols,
+                       stride_row=stride_row,
+                       stride_col=stride_col)
+
 @triton.jit
 def remap_xcd(pid, GRID_MN, NUM_XCDS: tl.constexpr = 8):
     if NUM_XCDS == 1:
@@ -94,6 +134,9 @@ def attn_fwd(
         stride_oz, stride_oh, stride_om, stride_on,
         stride_bz, stride_bh, stride_bm, stride_bn,
         stride_az, stride_ah,
+        # Nonzero: Out is fp32 storage for fp16/bf16 inputs, whatever its
+        # pointer type, and the accumulator is stored without the downcast.
+        Fp32_out : constexpr_or_i32,
         # MQA/GQA
         Num_head_q : constexpr_or_i32,
         Num_head_k : constexpr_or_i32,
@@ -290,7 +333,7 @@ def attn_fwd(
             # inf written to LSE. We don't need to do any GEMMs in this case.
             # This block of code determines what N is, and if this WG is operating
             # on those M rows.
-            o_base = Out + batch_index * stride_oz + off_h_q * stride_oh + q_row_off * stride_om
+            o_offset = batch_index * stride_oz + off_h_q * stride_oh + q_row_off * stride_om
             window_left, window_right = parse_window(IS_CAUSAL,
                                                      CAUSAL_TYPE,
                                                      Window_left,
@@ -323,21 +366,20 @@ def attn_fwd(
                 # If we have no blocks after adjusting for seqlen deltas, this WG is part of
                 # the blocks that are all 0. We exit early.
                 if (lb_empty and fb_empty) and rb_empty:
-                    acc0, acc1, acc2 = composed_zeros_2d(BLOCK_M, BLOCK_DMODEL0, BLOCK_DMODEL1, BLOCK_DMODEL2, dtype=Out.type.element_ty)
+                    acc0, acc1, acc2 = composed_zeros_2d(BLOCK_M, BLOCK_DMODEL0, BLOCK_DMODEL1, BLOCK_DMODEL2, dtype=tl.float32)
                     # We still need to write 0s to the result.
                     # Note: only store up to Hdim_vo, not BLOCK_DMODEL.
-                    composed_store(acc0, acc1, acc2,
-                                   BLOCK_M,
-                                   BLOCK_DMODEL0,
-                                   BLOCK_DMODEL1,
-                                   BLOCK_DMODEL2,
-                                   o_base=o_base,
-                                   o_start_row=start_M,
-                                   o_start_col=0,
-                                   o_rows=seqlen_q,
-                                   o_cols=Hdim_vo,
-                                   stride_row=stride_om,
-                                   stride_col=stride_on)
+                    store_out(acc0, acc1, acc2,
+                              Out, o_offset, Fp32_out,
+                              BLOCK_M,
+                              BLOCK_DMODEL0,
+                              BLOCK_DMODEL1,
+                              BLOCK_DMODEL2,
+                              o_start_row=start_M,
+                              o_rows=seqlen_q,
+                              o_cols=Hdim_vo,
+                              stride_row=stride_om,
+                              stride_col=stride_on)
                     # The tensor allocated for L is based on Max_seqlen_q as that is
                     # statically known.
                     if L_not_null:
@@ -596,7 +638,6 @@ def attn_fwd(
                 # any resolved window, shifted or not.
                 end_M = start_M + BLOCK_M
                 causal_start_idx = seqlen_q - seqlen_k if IS_CAUSAL_BOTTOM_RIGHT else 0
-                acc0, acc1, acc2 = composed_to(acc0, acc1, acc2, Out.type.element_ty)
                 if IS_CAUSAL:
                     if causal_start_idx > start_M and causal_start_idx < end_M:
                         mask_m_offsets = start_M + tl.arange(0, BLOCK_M)
@@ -607,7 +648,6 @@ def attn_fwd(
                                                                 BLOCK_DMODEL0,
                                                                 BLOCK_DMODEL1,
                                                                 BLOCK_DMODEL2)
-
                 overflow_size = end_M - seqlen_q
                 if L_not_null:
                     # write back LSE
@@ -641,22 +681,19 @@ def attn_fwd(
                         tl.store(l_ptrs, logsumexp, mask=l_ptrs_mask)
                     else:
                         tl.store(l_ptrs, logsumexp)
-                # tl.device_print('final acc0', acc0)
-                # tl.device_print('acc1', acc1)
-                # tl.device_print('acc2', acc2)
                 # write back O
-                composed_store(acc0, acc1, acc2,
-                               BLOCK_M,
-                               BLOCK_DMODEL0,
-                               BLOCK_DMODEL1,
-                               BLOCK_DMODEL2,
-                               o_base=o_base,
-                               o_start_row=start_m * BLOCK_M,
-                               o_start_col=0,
-                               o_rows=seqlen_q,
-                               o_cols=Hdim_vo,
-                               stride_row=stride_om,
-                               stride_col=stride_on)
+                store_out(acc0, acc1, acc2,
+                          Out, o_offset, Fp32_out,
+                          BLOCK_M,
+                          BLOCK_DMODEL0,
+                          BLOCK_DMODEL1,
+                          BLOCK_DMODEL2,
+                          o_start_row=start_m * BLOCK_M,
+                          o_rows=seqlen_q,
+                          o_cols=Hdim_vo,
+                          stride_row=stride_om,
+                          stride_col=stride_on)
+
 
         if not PERSISTENT or unsupported_by_persistent:
             tile_id = num_tiles_total  # break after single tile

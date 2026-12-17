@@ -114,14 +114,20 @@ def _shape_id(s):
 
 
 @functools.cache
-def _build(dtype_str, variant):
-    """A window dQ build at HEAD_DIM, compiled in-process."""
+def _build(dtype_str, variant, max_seqlen_q, max_seqlen_k):
+    """A window dQ build at HEAD_DIM for calls of these maxima (the per-call
+    rules read them), compiled in-process."""
     meta = FmhaInputMetadata(num_heads=NUM_HEADS,
                              block_dmodel=None,
                              head_dim=HEAD_DIM,
                              dtype_str=dtype_str,
                              causal_type=3)
-    return jit_arch.build(tuning_dq, ARCH, meta, VARIANTS[variant])[0]
+    return jit_arch.build(tuning_dq,
+                          ARCH,
+                          meta,
+                          VARIANTS[variant],
+                          max_seqlen_q=max_seqlen_q,
+                          max_seqlen_k=max_seqlen_k)[0]
 
 
 def _resolve(window, seqlen_q, seqlen_k, p):
@@ -204,7 +210,7 @@ def _bits(p):
 @pytest.mark.parametrize("shape", DENSE_SHAPES, ids=_shape_id)
 def test_dense(variant, dtype_str, p, window_name, shape):
     """Dense: the bit arrives in a dense word, `varlen_dense(principal_diagonal=...)`."""
-    fn = _build(dtype_str, variant)
+    fn = _build(dtype_str, variant, *shape)
     window = WINDOWS[window_name]
     sq, sk = shape
     batch = 2
@@ -244,9 +250,9 @@ def test_varlen(variant, dtype_str, p, window_name, batch_name):
     """Packed (1, H, T, D), so `d` differs per sequence: the shift has to be
     resolved inside the kernel, once per sequence. The bit arrives in
     `varlen['bits']`."""
-    fn = _build(dtype_str, variant)
-    window = WINDOWS[window_name]
     seqs = VARLEN_BATCHES[batch_name]
+    fn = _build(dtype_str, variant, max(s[0] for s in seqs), max(s[1] for s in seqs))
+    window = WINDOWS[window_name]
     sm_scale = 1.0 / math.sqrt(HEAD_DIM)
     lens_q = [s[0] for s in seqs]
     lens_k = [s[1] for s in seqs]
@@ -297,8 +303,8 @@ def test_varlen(variant, dtype_str, p, window_name, batch_name):
 @pytest.mark.parametrize("window", ((BR, BR), (TL, TL)), ids=("BR_BR", "TL_TL"))
 def test_sentinels_ignore_the_bit(variant, dtype_str, window):
     """A fully-sentinel window is bit-identical under p = 0 and p = 1."""
-    fn = _build(dtype_str, variant)
     sq, sk = 150, 70
+    fn = _build(dtype_str, variant, sq, sk)
     sm_scale = 1.0 / math.sqrt(HEAD_DIM)
     q, k, v, do = _inputs((1, NUM_HEADS, sq, HEAD_DIM), (1, NUM_HEADS, sk, HEAD_DIM), dtype_str, 99)
     keep = _keep_mask(window, sq, sk, 0, "cuda")
@@ -331,9 +337,9 @@ def test_dense_word_th_layout(variant, dtype_str):
 
     `seqlen_q != NUM_HEADS`, so a row check that assumed HT would reject it.
     """
-    fn = _build(dtype_str, variant)
-    window = WINDOWS["4_4"]
     sq, sk = 48, 200
+    fn = _build(dtype_str, variant, sq, sk)
+    window = WINDOWS["4_4"]
     batch = 2
     sm_scale = 1.0 / math.sqrt(HEAD_DIM)
     q, k, v, do = _inputs((batch, NUM_HEADS, sq, HEAD_DIM), (batch, NUM_HEADS, sk, HEAD_DIM), dtype_str, 1234)
@@ -374,7 +380,7 @@ def test_dense_word_th_layout(variant, dtype_str):
 @pytest.mark.parametrize("key", ("seqinfo_q0", "seqinfo_k1"))
 def test_dense_word_rejects_seqinfo(key):
     """A dense word reads no sequence info; handing it some is a caller error."""
-    fn = _build("bf16", "policy")
+    fn = _build("bf16", "policy", 8, 8)
     q = torch.zeros((1, NUM_HEADS, 8, HEAD_DIM), dtype=DTYPES["bf16"], device="cuda")
     rows = torch.zeros((NUM_HEADS, 8), dtype=torch.float32, device="cuda")
     varlen = abi.varlen_dense(principal_diagonal=abi.VARLEN_PRINCIPAL_DIAGONAL_BOTTOM_RIGHT)

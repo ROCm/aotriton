@@ -131,7 +131,8 @@ def test_dense(body, head_dim, window, bias, dropout, padded, dtype, rescale_thr
 
 
 def _check_varlen(tag, q, k, v, out, lse, cu_q, cu_k, scale, bias=None, mask_of=None):
-    """Each sequence of a compact batch (HT LSE) against its own fp64 reference."""
+    """Each sequence of a compact batch (HT LSE) against its own fp64 reference. The
+    bias is per sequence (num_seqs, H, max Sq, max Sk), rows and columns local."""
     h, hk = q.shape[1], k.shape[1]
     for z in range(len(cu_q) - 1):
         qs, ks = slice(cu_q[z], cu_q[z + 1]), slice(cu_k[z], cu_k[z + 1])
@@ -140,7 +141,7 @@ def _check_varlen(tag, q, k, v, out, lse, cu_q, cu_k, scale, bias=None, mask_of=
                                      k[0, :, ks].repeat_interleave(h // hk, 0),
                                      v[0, :, ks].repeat_interleave(h // hk, 0),
                                      scale,
-                                     bias=None if bias is None else bias[0, :, qs, ks],
+                                     bias=None if bias is None else bias[z, :, :qs.stop - qs.start, :ks.stop - ks.start],
                                      mask=mask)
         check_fwd(f'{tag} seq{z}', out[0, :, qs], lse[:, qs], ref, ref_lse)
 
@@ -164,7 +165,12 @@ def test_varlen(body, head_dim, causal_type, bias):
     v = torch.randn_like(k)
     out = torch.empty_like(q)
     lse = torch.empty(h, tq, device='cuda')
-    bias_t = torch.randn(1, h, tq, tk, device='cuda', dtype=torch.bfloat16) if bias else None
+    bias_t = torch.randn(len(SEQS),
+                         h,
+                         max(a for a, _ in SEQS),
+                         max(b for _, b in SEQS),
+                         device='cuda',
+                         dtype=torch.bfloat16) if bias else None
     kwargs = dict(seqlen_k=max(b for _, b in SEQS), num_seqlens=len(SEQS), lse=lse, varlen=varlen)
     if bias:
         kwargs['bias'] = bias_t

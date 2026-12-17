@@ -319,8 +319,10 @@ def build_fmha_bwd_dq_gfx942(head_dim,
 
         # Q^T and dO^T stay in VGPRs for the whole loop; slack columns are zeroed in
         # both operands (0 * NaN is NaN), in the resident packs and as K/V reads land.
-        k_masks = flex_gemm.a_col_masks(qk, hdim_qk, lh)
-        v_masks = flex_gemm.a_col_masks(vdo, hdim_vo, lh)
+        # Rebuilt per tile: held, a padded build's masks spilled 322 VGPRs (B4 H32 S4k
+        # hd104: 17.0 -> 4.8 ms; unpadded unchanged).
+        k_masks = flex_gemm.LaneColMasks.rows_a(qk, hdim_qk, lambda lane: (lane >> fx.Int32(5)) & fx.Int32(1))
+        v_masks = flex_gemm.LaneColMasks.rows_a(vdo, hdim_vo, lambda lane: (lane >> fx.Int32(5)) & fx.Int32(1))
         ctx.q_packs = flex_gemm.resident_packs(qk, q_rsrc, q_row, q_row_stride, lh, hdim_qk, masks=k_masks)
         ctx.do_packs = flex_gemm.resident_packs(vdo, do_rsrc, q_row, do_row_stride, lh, hdim_vo, masks=v_masks)
 
@@ -363,9 +365,9 @@ def build_fmha_bwd_dq_gfx942(head_dim,
         # dB stays in this body: its lane exchange (ds_swizzle lane ^ 16 / ^ 8) follows
         # this body's S^T layout; the wide body's differs, so sharing would not pay.
         if const_expr(bias):
-            # (B, H, Sq, Sk), Sk contiguous; rows offset by Q's varlen offset, columns by K's.
-            b_elems = (fx.Int64(q_batch) * stride_b_batch + fx.Int64(head) * stride_b_head
-                       + fx.Int64(q_row_off) * stride_b_seq_q + fx.Int64(k_row_off))
+            # (num_seqs, H, max Sq, max Sk), Sk contiguous: sequence z owns slot z, rows and
+            # columns local to it (the varlen bias contract, `flash.h`); dB alike.
+            b_elems = fx.Int64(z_i32) * stride_b_batch + fx.Int64(head) * stride_b_head
             b_span = smax(fx.Int64(sq_i32 - fx.Int32(1)) * stride_b_seq_q + fx.Int64(sk_i32), fx.Int64(0))
             b_rsrc = rocdl.get_buffer_rsrc(buffer_ops.create_buffer_resource_from_addr(
                 fx.Int64(fx.ptrtoint(B)) + b_elems * fx.Int64(2),
@@ -375,8 +377,7 @@ def build_fmha_bwd_dq_gfx942(head_dim,
             store_db = ((fx.Int64(stride_db_batch) != fx.Int64(0))
                         | (fx.Int64(stride_db_head) != fx.Int64(0))
                         | (fx.Int64(stride_db_seq_q) != fx.Int64(0)))
-            db_elems = (fx.Int64(q_batch) * stride_db_batch + fx.Int64(head) * stride_db_head
-                        + fx.Int64(q_row_off) * stride_db_seq_q + fx.Int64(k_row_off))
+            db_elems = fx.Int64(z_i32) * stride_db_batch + fx.Int64(head) * stride_db_head
             db_span = smax(fx.Int64(sq_i32 - fx.Int32(1)) * stride_db_seq_q + fx.Int64(sk_i32), fx.Int64(0))
             db_addr = fx.Int64(fx.ptrtoint(DB)) + db_elems * fx.Int64(2)
             db_rsrc = rocdl.get_buffer_rsrc(buffer_ops.create_buffer_resource_from_addr(

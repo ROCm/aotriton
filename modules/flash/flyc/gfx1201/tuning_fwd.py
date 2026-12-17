@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 FlyDSL Project Contributors
 
-"""Tuning policy for the gfx1201 attention kernel: which knobs, for which shape.
+"""Tuning policy for the gfx1201 attention forward: which knobs, for which
+shape, and which body builds them.
 
-Split out of `fwd.py` so that the kernel file is about
-correctness and this one is about speed. They change for different reasons and
-on different evidence -- a number here moves when a sweep says so, and nothing
-here can make the kernel *wrong*, only slow.
+Apart from the kernel files so that those are about correctness and this one
+is about speed. They change for different reasons and on different evidence --
+a number here moves when a sweep says so, and nothing here can make the kernel
+*wrong*, only slow. It imports nothing from flydsl: the code generator calls
+it, and the bodies import its geometry helpers (`q_tiles_per_block`,
+`vo_chunks`, `resolve_shards`), which take values -- the V/O width, `block_n`
+-- that a body derives on the way.
 
-**Why a third module rather than folding this into the interface**, which is
-where `sdpa-readability.md` asked for it: the kernel needs these values too. It
-resolves `k_prefetch_dist=None` and friends into defaults, and the geometry
-helpers below are called with values -- `VO_WIDTH`, `BLOCK_N` -- that only
-exist part-way through the builder. Moving the policy into the interface, which
-already imports the kernel, would be either a circular import or a second copy
-of that derivation. A module importing neither is importable by both.
+`body` maps resolved knobs onto the three forward bodies (`fwd.py`,
+`fwd_narrow.py`, `fwd_sharded.py`), and `entry_resolve` / `entry_plan` /
+`entry_build` are the unified entry's arch row (`flyc/tuning_fwd.py`).
 
 Two kinds of thing live here, and the distinction is worth keeping when
 deciding whether a change needs a benchmark or a correctness argument:
@@ -270,7 +270,7 @@ _BP_MIN_HEAD_DIM = 48
 # the table by oversight. Their gains are real but jagged in N -- head_dim 32
 # causal is 0.92 at N=2048 and 1.33 at N=4096 -- and that is not a threshold to
 # key on: a policy fitted to that curve at one (B, H) would regress on every
-# shape it was not fitted to. `variant="m32"` remains for callers who have
+# shape it was not fitted to. The knob `row_subtiles=2` remains for callers who have
 # measured their own shape. The full table is in `sdpa_lore_gfx1201.md`.
 _ROW_SUBTILES_2_HEAD_DIMS = frozenset({80})
 
@@ -339,47 +339,6 @@ def _kv_addr_hoist(head_dim: int, causal: bool) -> bool:
     return head_dim in _KV_ADDR_HOIST_HEAD_DIMS
 
 
-def _row_subtiles(head_dim: int, variant: str) -> int:
-    """Q row sub-tiles per wave: the tuning policy, or 2 where the caller forces it."""
-    if variant == "m32":
-        if head_dim > _ROW_SUBTILES_2_MAX_HEAD_DIM:
-            raise ValueError(
-                f"variant='m32' (row_subtiles=2) requires head_dim <= "
-                f"{_ROW_SUBTILES_2_MAX_HEAD_DIM}, got {head_dim}"
-            )
-        return 2
-    return 2 if head_dim in _ROW_SUBTILES_2_HEAD_DIMS else 1
-
-
-def _use_bp(head_dim: int, use_binding_prefetch: bool, variant: str) -> bool:
-    """Whether K is staged one tile ahead.
-
-    Two row sub-tiles require it, so that case answers here rather than being
-    patched up afterwards. Keeping the coupling in one place matters beyond the
-    knob dict: this result is also an `lru_cache` key for `_get_kernel` and the
-    prefetch distance the caller feeds to `aiw_block_m`, and the three
-    disagreeing is the kind of thing that stays latent until some head_dim makes
-    `block_m` depend on the distance.
-    """
-    if _row_subtiles(head_dim, variant) == 2:
-        return True
-    return use_binding_prefetch or head_dim >= _BP_MIN_HEAD_DIM
-
-
-def _aiw_knobs(head_dim: int, use_bp: bool, variant: str) -> dict:
-    """Map the public options onto aiw's knob space.
-
-    ``use_bp`` is the *resolved* prefetch decision from `_use_bp`, not the
-    caller's raw ``use_binding_prefetch`` flag.
-    """
-    dist = 1 if use_bp else default_prefetch_dist(head_dim)
-    return {
-        "k_prefetch_dist": dist,
-        "v_lds_layout": "transposed" if dist else "row",
-        "row_subtiles": _row_subtiles(head_dim, variant),
-    }
-
-
 # ---------------------------------------------------------------------------
 # Which tile widths exist at all.
 #
@@ -429,7 +388,6 @@ _KNOBS_FALLBACK = FmhaKnobs(
     d_offset=0,
     lpt_tile_order=True,
     unsafe_no_kv_clamp=False,
-    path_tag="auto",
 )
 
 
@@ -536,6 +494,36 @@ def entry_plan(meta, *, overrides=None):
     return p.meta, p.knobs
 
 
+def body(meta: FmhaInputMetadata, knobs: FmhaKnobs) -> str:
+    """Which forward body builds a resolved (meta, knobs) pair.
+
+    'narrow' stages K at prefetch distance 0 (the policy's head dims 16 and
+    32); 'sharded' splits the head dim over waves or stages V^T in column
+    chunks (384 and 512); 'main' is everything else (48-256). The shard count
+    and the chunk count are derived as the bodies derive them: a pinned
+    `shards`, else 1 under two row sub-tiles, else `resolve_shards`.
+
+    Each body asserts the knobs it does not build. Combinations no body builds,
+    never shipped and dropped at the switch-over: `v_prefetch_dist=0`, a
+    `v_lds_layout` other than the prefetch distance's ('row' at distance 0,
+    'transposed' at 1), `row_subtiles=2` outside 'main', and distance 0 with
+    shards.
+    """
+    if knobs.k_prefetch_dist == 0:
+        return "narrow"
+    hd = meta.block_dmodel
+    vo_width = meta.block_dmodel_v
+    if knobs.shards is not None:
+        shards = knobs.shards
+    elif knobs.row_subtiles > 1:
+        shards = 1
+    else:
+        shards = resolve_shards(hd, vo_width, knobs.block_n)
+    if shards > 1 or vo_chunks(vo_width, knobs.block_n, shards) > 1:
+        return "sharded"
+    return "main"
+
+
 def entry_build(meta, knobs: FmhaKnobs):
-    from .fwd import build_flash_attn_func_aiw_module_primary
-    return build_flash_attn_func_aiw_module_primary(meta, knobs)
+    from .fwd import build_fwd_module_primary
+    return build_fwd_module_primary(meta, knobs)

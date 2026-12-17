@@ -17,6 +17,10 @@ value it names -- and:
 - AOT compiles one image per distinct override set of the common refinement
   (`builds`) and selects among them per call by box.
 
+A rule pins a literal. `ati.derives` reads a string `to=` as a choice variable
+(`VarRef`), which a call does not have, so here the string is the literal
+itself: `ati.derives('body', to='wide', when=...)` pins `body='wide'`.
+
 `domains` maps each runtime value a family declares to its inclusive integer
 range, the range of the C++ value it is wired to; "every call" is every value
 in it.
@@ -40,9 +44,8 @@ def box(rule, domains):
     """`{runtime value: (lo, hi)}`: the calls `rule` holds for. Validates the rule."""
     if not isinstance(rule, Override):
         raise TypeError(f'a per-call rule is an ati.derives(...), got {rule!r}')
-    if isinstance(rule.value, (VarRef, ValueFn)):
-        raise ValueError(f'{rule!r}: a per-call rule pins a literal (a string `to=` reads as a '
-                         f'choice variable, which a call does not have)')
+    if isinstance(rule.value, ValueFn):
+        raise ValueError(f'{rule!r}: a per-call rule pins a literal, not a function of the functional')
     found = {}
     for p in predicates(rule):
         if p.var_name not in domains:
@@ -56,9 +59,14 @@ def box(rule, domains):
     return found
 
 
+def value(rule):
+    """The literal `rule` pins: a string `to=` (a `VarRef` to `ati.derives`) is the string."""
+    return rule.value.var_name if isinstance(rule.value, VarRef) else rule.value
+
+
 def overrides(rule):
     """`{knob: value}` that `rule` pins."""
-    return {t: rule.value for t in rule.targets}
+    return {t: value(rule) for t in rule.targets}
 
 
 def reads(rules, domains):

@@ -98,6 +98,7 @@ __all__ = [
     "lse_args",
     "window_args",
     "bias_args",
+    "check_score_tensor",
     "dropout_args",
     "dropout_outputs",
     "u64_scalar",
@@ -1315,6 +1316,59 @@ def bias_args(bias_type, emit_db, bias, dbias, like):
     sb = bias.stride()[:3]
     sdb = dbias.stride()[:3] if emit_db else (0, 0, 0)
     return ptr_arg(bias), db, sb, sdb
+
+
+def check_score_tensor(name, t, num_seqs, num_head_q, max_seqlen_q, max_seqlen_k, dtype, gradient=False):
+    """Host check for a bias or dB tensor against the varlen bias contract.
+
+    The shape is `(num_seqs, num_head_q, max_seqlen_q, max_seqlen_k)`,
+    whatever the VarlenBits mode: sequence `z` owns slot `z`, and the kernel
+    addresses `t[z, h, i, j]` with `i`, `j` local to the sequence. This is
+    TransformerEngine/cuDNN's `bhss` bias for packed (`thd`) layouts, whose
+    batch axis is `len(cu_seqlens_q) - 1`. gfx950's `ParityKernelContext.
+    _score_slab_byte_base` states the contract on the device side. Under a
+    dense word `num_seqs` is the batch and the two maxima are the call's
+    `seqlen_q` and `seqlen_k`, so this is the familiar `(B, H, Sq, Sk)`.
+
+    `num_seqs` is the launch's grid z extent: `num_seqlens` for a packed Q
+    side, `batch_size` otherwise.
+
+    **Broadcasting is a stride, not a shape.** `1HSS`, `B1SS` and `11SS`
+    biases are passed as `bias.expand(num_seqs, num_head_q, ...)`: the first
+    two axes may have any stride, 0 included, and the kernel honours it. So
+    the shape check is exact; a caller who wants one slot shared by every
+    sequence says so with a zero stride.
+
+    **A gradient refuses a zero stride where it would be shared.** With
+    `stride(0) == 0` and more than one sequence (or `stride(1) == 0` and more
+    than one head) every sequence (head) stores its own `dS` over the same
+    rows: the right answer is a sum, the kernel writes whichever store lands
+    last. The caller reduces a per-sequence dB instead.
+
+    `max_seqlen_*` are the decode's MAX fallbacks, i.e. what `varlen_args`
+    returns -- under a `seqused_k` layout that is the slot capacity, not the
+    longest used length.
+    """
+    want = (int(num_seqs), int(num_head_q), int(max_seqlen_q), int(max_seqlen_k))
+    if tuple(t.shape) != want:
+        raise ValueError(
+            f"{name} must be (num_seqs, num_heads_q, max_seqlen_q, max_seqlen_k) = {want}; "
+            f"got {tuple(t.shape)}. Sequence z reads slot z with rows and columns local to it -- "
+            f"a varlen {name} is never packed. Broadcast over sequences or heads with expand() "
+            f"(zero strides), not with a size-1 axis."
+        )
+    if t.stride(3) != 1:
+        raise ValueError(f"{name} needs a contiguous seqlen_k axis; strides are {tuple(t.stride())}")
+    if t.dtype != dtype:
+        raise ValueError(f"{name} must have Q's dtype ({dtype}), got {t.dtype}")
+    if gradient:
+        for axis, count, what in ((0, want[0], "sequences"), (1, want[1], "heads")):
+            if t.stride(axis) == 0 and count > 1:
+                raise ValueError(
+                    f"{name} has stride 0 on axis {axis} with {count} {what}: they would race on "
+                    f"the same rows, and the gradient of a shared bias is their sum. Pass a "
+                    f"tensor with one slot per sequence and head, and reduce it afterwards."
+                )
 
 
 def dropout_args(enable_dropout, dropout_p, seed, offset1, offset2, device=None, stream=None):

@@ -651,14 +651,10 @@ def test_logsumexp_layout(gpu_id, varlen_type, lse_layout):
 # own tokens and slot. The bias differs per slot, so a backend that reads slot
 # 0 for every packed sequence (the old STACKED behaviour) fails.
 #
-# Skipped on gfx1201: its flyc kernels still address a varlen bias the old way.
-# aiter takes no bias at all.
+# Skipped under aiter, which takes no bias at all.
 def _varlen_bias_skip_reason():
     if FWD_IMPL == 'aiter' or BWD_IMPL == 'aiter':
         return 'aiter has no bias support'
-    arch = torch.cuda.get_device_properties(0).gcnArchName if torch.cuda.is_available() else ''
-    if AOTRITON_UT_ARCH.startswith('gfx1201') or arch.startswith('gfx1201'):
-        return 'gfx1201 flyc kernels still read a packed varlen bias from slot 0 (old contract)'
     return None
 
 
