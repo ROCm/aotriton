@@ -13,7 +13,7 @@
 #
 # What is NOT deferred is that .tune needs an answer today: with
 # third_party/flydsl-llvm.txt non-empty, CMakeLists.txt's tripwire fails every
-# image-mode configure that does not pass AOTRITON_USE_LOCAL_FLYDSL_WHEEL, so
+# image-mode configure that does not pass AOTRITON_FLYDSL_PEP508, so
 # libbld and testbld do not build at all. This file is the smallest thing that
 # unblocks them. When .ci/ takes ownership, delete it and repoint the three
 # callers (.tune/host/prebuild_wheel.sh, .tune/container/testbld,
@@ -29,7 +29,7 @@
 #
 # Today the answer is "iff third_party/flydsl-llvm.txt is non-empty", which is
 # the same condition CMakeLists.txt:206 fails on and the same one
-# .ci/releasesuite-git-head.sh:320 uses to imply --flydsl_commit. A non-empty
+# .ci/releasesuite-git-head.sh:320 uses to imply --flydsl. A non-empty
 # pin means the released wheel was built against an LLVM known to miscompile
 # register spills, so the pinned wheel must not be used and a local build is
 # the only thing that can finish.

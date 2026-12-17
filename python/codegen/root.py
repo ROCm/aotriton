@@ -466,9 +466,9 @@ class RootGenerator(object):
         rules = d.get("rules", [])
         self._altwheels = {}
         self._venvpython = {}
-        # Three entry forms, parsed by aotriton.altwheel (shared with CMake):
-        # a .whl path, "pep508:<requirement>" (both installed into
-        # altvenvs/<name>), or "python:<interpreter>" (used as is).
+        # Two entry forms, parsed by aotriton.altwheel (shared with CMake): a PEP 508
+        # requirement (installed into altvenvs/<name>), or "python:<interpreter>"
+        # (used as is).
         for name, entry in altwheel.parse_venvs(d).items():
             if entry.mode == 'python':
                 self._venvpython[name] = Path(entry.value)

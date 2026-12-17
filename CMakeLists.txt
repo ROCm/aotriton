@@ -162,8 +162,8 @@ if(DEFINED ENV{AOTRITON_DEBUG_SKIP_TRITON_KERNELS})
     "'${_AOTRITON_SKIP_TRITON_ENV}' as the default; -D or a value cached by an "
     "earlier configure of this build directory takes precedence).")
 endif()
-option(AOTRITON_INHERIT_SYSTEM_SITE_TRITON "Use system site packages and verify triton availability instead of building from source" OFF)
-set(_triton_pep508_doc "Install Triton with pip from this PEP 508 requirement (e.g. triton==3.9.0) or local wheel path, instead of building third_party/triton.")
+option(AOTRITON_INHERIT_SYSTEM_SITE_TRITON "Use system site packages and verify triton availability instead of installing a Triton wheel" OFF)
+set(_triton_pep508_doc "Install Triton with pip from this PEP 508 requirement (e.g. triton==3.9.0) or local wheel path, instead of the one third_party/triton.txt pins.")
 set(AOTRITON_TRITON_WHEEL_PEP508 "" CACHE STRING "${_triton_pep508_doc}")
 set(AOTRITON_USE_LOCAL_TRITON_WHEEL "" CACHE STRING "Deprecated alias of AOTRITON_TRITON_WHEEL_PEP508.")
 # Move the alias into the new name and clear it, so a reused build directory
@@ -177,7 +177,18 @@ if(AOTRITON_USE_LOCAL_TRITON_WHEEL)
   endif()
   set(AOTRITON_USE_LOCAL_TRITON_WHEEL "" CACHE STRING "Deprecated alias of AOTRITON_TRITON_WHEEL_PEP508." FORCE)
 endif()
-set(AOTRITON_USE_LOCAL_FLYDSL_WHEEL "" CACHE STRING "Substitute the install from third_party/flydsl-compiler.txt with an install from a local flydsl wheel file. Must be an absolute path to an existing .whl.")
+set(AOTRITON_FLYDSL_PEP508 "" CACHE STRING "Install FlyDSL from this PEP 508 requirement (e.g. flydsl==0.4.2, or flydsl @ file:///abs/x.whl) or from an absolute path to a local .whl, instead of third_party/flydsl-compiler.txt.")
+set(AOTRITON_USE_LOCAL_FLYDSL_WHEEL "" CACHE STRING "Deprecated alias of AOTRITON_FLYDSL_PEP508.")
+# Same alias handling as AOTRITON_USE_LOCAL_TRITON_WHEEL above.
+if(AOTRITON_USE_LOCAL_FLYDSL_WHEEL)
+  if(NOT AOTRITON_FLYDSL_PEP508)
+    message(DEPRECATION "AOTRITON_USE_LOCAL_FLYDSL_WHEEL is deprecated, use AOTRITON_FLYDSL_PEP508.")
+    set(AOTRITON_FLYDSL_PEP508 "${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}" CACHE STRING "Install FlyDSL from this PEP 508 requirement or local wheel path, instead of third_party/flydsl-compiler.txt." FORCE)
+  elseif(NOT AOTRITON_FLYDSL_PEP508 STREQUAL AOTRITON_USE_LOCAL_FLYDSL_WHEEL)
+    message(WARNING "Ignoring deprecated AOTRITON_USE_LOCAL_FLYDSL_WHEEL=${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}; AOTRITON_FLYDSL_PEP508=${AOTRITON_FLYDSL_PEP508} takes precedence.")
+  endif()
+  set(AOTRITON_USE_LOCAL_FLYDSL_WHEEL "" CACHE STRING "Deprecated alias of AOTRITON_FLYDSL_PEP508." FORCE)
+endif()
 set(AOTRITON_GPU_BUILD_TIMEOUT "8.0" CACHE STRING "GPU kernel compiler times out after X minutes. 0 for indefinite. Highly recommended if AOTRITON_BUILD_FOR_TUNING=On.")
 option(AOTRITON_TERMINATE_WHEN_GPU_BUILD_TIMEOUT "compile.py will return error when GPU built timeout. Defensive option for CI" OFF)
 set(AOTRITON_TARGET_ARCH "gfx90a;gfx942;gfx950;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1170;gfx1171;gfx1201;gfx1200;gfx1250;gfx1250-strict" CACHE STRING "Target GPU Architecture. Select all GPUs within the given list")
@@ -199,26 +210,57 @@ if(AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE)
   endif()
 endif()
 
-# Validate the local flydsl wheel before the venv is built, not four minutes into
+# AOTRITON_FLYDSL_PEP508 is either a wheel file (an absolute path) or a PEP 508
+# requirement. Validate the file before the venv is built, not four minutes into
 # ninja. The ABI-tag check needs VENV_BIN_PYTHON and so lives with the rest of the
 # flydsl handling further down.
-if(AOTRITON_USE_LOCAL_FLYDSL_WHEEL)
-  cmake_path(IS_ABSOLUTE AOTRITON_USE_LOCAL_FLYDSL_WHEEL flydsl_wheel_is_absolute)
-  if(NOT flydsl_wheel_is_absolute)
-    # The pip install runs with the build directory as cwd, so a relative path
-    # would resolve against the wrong root instead of failing loudly.
-    message(FATAL_ERROR "AOTRITON_USE_LOCAL_FLYDSL_WHEEL must be an absolute path, but configured as ${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}")
+# Percent-decode TEXT (a file URI's path): "%2B" -> "+", "%20" -> " ", "%C3%A9" -> its UTF-8
+# bytes. "%25" last, so that "%2541" is "%41" and not decoded twice.
+function(aotriton_url_decode TEXT OUT)
+  string(REGEX MATCHALL "%[0-9A-Fa-f][0-9A-Fa-f]" _escapes "${TEXT}")
+  list(REMOVE_DUPLICATES _escapes)
+  foreach(_escape IN LISTS _escapes)
+    if(NOT _escape STREQUAL "%25")
+      string(SUBSTRING "${_escape}" 1 2 _hex)
+      math(EXPR _code "0x${_hex}")
+      string(ASCII ${_code} _char)
+      string(REPLACE "${_escape}" "${_char}" TEXT "${TEXT}")
+    endif()
+  endforeach()
+  string(REPLACE "%25" "%" TEXT "${TEXT}")
+  set(${OUT} "${TEXT}" PARENT_SCOPE)
+endfunction()
+
+# The local wheel file a requirement names: the requirement itself if it is an absolute path
+# ending in .whl (a path may hold spaces or '@'), or the path of a `name @ file:///<path>.whl`
+# direct reference (its path percent-encoded, as a URI), with an optional `; marker` after it.
+# Empty for anything else. The file need not exist.
+function(aotriton_local_wheel REQUIREMENT OUT)
+  set(_path "")
+  cmake_path(IS_ABSOLUTE REQUIREMENT _is_absolute)
+  if(_is_absolute AND REQUIREMENT MATCHES "\\.whl$")
+    set(_path "${REQUIREMENT}")
+  elseif(REQUIREMENT MATCHES "@ *file://(/[^ ;]*\\.whl) *(;.*)?$")
+    aotriton_url_decode("${CMAKE_MATCH_1}" _path)
   endif()
-  if(NOT EXISTS "${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}")
-    message(FATAL_ERROR "AOTRITON_USE_LOCAL_FLYDSL_WHEEL does not exist: ${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}")
-  endif()
-  # A wheel file and nothing else. third_party/flydsl-compiler.txt is a pip
-  # requirements file and may hold any requirement pip accepts; this variable is
-  # interpolated bare into `pip install`, so accepting a requirement string here
-  # would let the two channels drift into each other. Same reasoning as the
-  # scalar altwheel entry, docs/AltWheelExample.yaml.
-  if(NOT AOTRITON_USE_LOCAL_FLYDSL_WHEEL MATCHES "\\.whl$")
-    message(FATAL_ERROR "AOTRITON_USE_LOCAL_FLYDSL_WHEEL must name a .whl file, not a pip requirement. To move the pinned version instead, edit third_party/flydsl-compiler.txt. Configured as ${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}")
+  set(${OUT} "${_path}" PARENT_SCOPE)
+endfunction()
+
+set(AOTRITON_FLYDSL_LOCAL_WHEEL "")       # the wheel file AOTRITON_FLYDSL_PEP508 names, if any
+set(AOTRITON_FLYDSL_WHEEL_NAME "")        # its file name, for the ABI-tag check and the tripwire
+if(AOTRITON_FLYDSL_PEP508)
+  aotriton_local_wheel("${AOTRITON_FLYDSL_PEP508}" AOTRITON_FLYDSL_LOCAL_WHEEL)
+  if(AOTRITON_FLYDSL_LOCAL_WHEEL)
+    if(NOT EXISTS "${AOTRITON_FLYDSL_LOCAL_WHEEL}")
+      message(FATAL_ERROR "AOTRITON_FLYDSL_PEP508 does not exist: ${AOTRITON_FLYDSL_LOCAL_WHEEL}")
+    endif()
+    cmake_path(GET AOTRITON_FLYDSL_LOCAL_WHEEL FILENAME AOTRITON_FLYDSL_WHEEL_NAME)
+  elseif(AOTRITON_FLYDSL_PEP508 MATCHES "\\.whl$" AND NOT AOTRITON_FLYDSL_PEP508 MATCHES "[ @=<>!~;]")
+    # The pip install runs with the build directory as cwd, so a relative path would resolve
+    # against the wrong root instead of failing loudly.
+    message(FATAL_ERROR "AOTRITON_FLYDSL_PEP508 names a wheel file, which must be an absolute path (or write flydsl @ file:///abs/x.whl), but configured as ${AOTRITON_FLYDSL_PEP508}")
+  elseif(AOTRITON_FLYDSL_PEP508 MATCHES "@ *file:" AND NOT AOTRITON_FLYDSL_PEP508 MATCHES "@ *file:///")
+    message(FATAL_ERROR "AOTRITON_FLYDSL_PEP508: a file: URL needs an absolute path (file:///...), configured as ${AOTRITON_FLYDSL_PEP508}")
   endif()
 endif()
 
@@ -241,15 +283,18 @@ foreach(_line IN LISTS FLYDSL_LLVM_LINES)
     break()
   endif()
 endforeach()
-if(FLYDSL_LLVM_PIN AND NOT AOTRITON_NOIMAGE_MODE AND NOT AOTRITON_USE_LOCAL_FLYDSL_WHEEL)
+if(FLYDSL_LLVM_PIN AND NOT AOTRITON_NOIMAGE_MODE AND NOT AOTRITON_FLYDSL_WHEEL_NAME)
   message(FATAL_ERROR
     "third_party/flydsl-llvm.txt pins ${FLYDSL_LLVM_PIN}, which means the FlyDSL "
     "wheel this release needs cannot be the one third_party/flydsl-compiler.txt "
     "names: that wheel is built against an LLVM known to miscompile register "
-    "spills, and the result is wrong kernels rather than absent ones. Build a "
-    "wheel against the pinned LLVM with\n"
-    "    bash .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl_commit <sha>\n"
-    "and pass it as -DAOTRITON_USE_LOCAL_FLYDSL_WHEEL=<abs path to .whl> "
+    "spills, and the result is wrong kernels rather than absent ones. Pass a prebuilt "
+    "wheel whose LLVM has the fix as -DAOTRITON_FLYDSL_PEP508=<abs path to .whl> (or a "
+    "file:/// requirement); this check cannot tell which LLVM it used. To build one against "
+    "the pinned LLVM:\n"
+    "    bash .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl \"flydsl @ git+<origin>@<sha>\"\n"
+    "Any other requirement, including the one flydsl-compiler.txt holds, makes pip build "
+    "FlyDSL against its default LLVM, so it is refused here. "
     "(.ci/build-test.sh: --flydsl_wheel). Once upstream LLVM is fixed and "
     "flydsl-compiler.txt moves to a wheel built against it, empty this file.")
 endif()
@@ -376,28 +421,68 @@ execute_process(COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_
 execute_process(COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}" -m pip install "${CMAKE_CURRENT_LIST_DIR}"
   COMMAND_ERROR_IS_FATAL ANY)
 
-# Read venvs.<NAME> of the altwheel config: MODE is wheel, python or pep508.
-# One call per field, so a ';' in VALUE never passes through a CMake list.
-function(aotriton_altwheel_entry NAME OUT_MODE OUT_VALUE)
-  foreach(_field mode value)
+# Shallow checkout of TAG of ORIGIN in DIR, kept current across configures: cloned if missing;
+# otherwise left alone while HEAD is exactly TAG of ORIGIN, and refreshed when either changed
+# (a fork pinned at the same tag name is another tree). Needs GIT_EXECUTABLE.
+function(aotriton_git_checkout_tag DIR ORIGIN TAG)
+  if(NOT EXISTS "${DIR}/.git")
+    get_filename_component(_parent "${DIR}" DIRECTORY)
+    get_filename_component(_name "${DIR}" NAME)
     execute_process(
-      COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}"
-      -m aotriton.altwheel "${AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE}"
-      --venv "${NAME}" --field ${_field}
-      OUTPUT_VARIABLE _out
-      OUTPUT_STRIP_TRAILING_WHITESPACE
-      COMMAND_ERROR_IS_FATAL ANY
-    )
-    set(_${_field} "${_out}")
-  endforeach()
-  set(${OUT_MODE} "${_mode}" PARENT_SCOPE)
-  set(${OUT_VALUE} "${_value}" PARENT_SCOPE)
+      COMMAND ${GIT_EXECUTABLE} clone --depth 1 --branch ${TAG} ${ORIGIN} ${_name}
+      WORKING_DIRECTORY "${_parent}"
+      COMMAND_ERROR_IS_FATAL ANY)
+    return()
+  endif()
+  # Avoid a network fetch on every configure.
+  execute_process(
+    COMMAND ${GIT_EXECUTABLE} describe --tags --exact-match HEAD
+    WORKING_DIRECTORY "${DIR}"
+    RESULT_VARIABLE _describe_result
+    OUTPUT_VARIABLE _current_tag
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  execute_process(
+    COMMAND ${GIT_EXECUTABLE} remote get-url origin
+    WORKING_DIRECTORY "${DIR}"
+    OUTPUT_VARIABLE _current_origin
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(_describe_result EQUAL 0 AND _current_tag STREQUAL "${TAG}" AND _current_origin STREQUAL "${ORIGIN}")
+    return()
+  endif()
+  # One command per execute_process, as cmake documents for sequences. Fetch from the URL
+  # itself and record it as `origin` LAST: if the fetch or checkout fails, the next configure
+  # must still see the old origin and try again, not accept the old sources as current. The
+  # refspec's '+' lets the same tag name from another origin replace the local tag.
+  execute_process(COMMAND ${GIT_EXECUTABLE} fetch --depth 1 ${ORIGIN} +refs/tags/${TAG}:refs/tags/${TAG}
+                  WORKING_DIRECTORY "${DIR}" COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(COMMAND ${GIT_EXECUTABLE} checkout ${TAG}
+                  WORKING_DIRECTORY "${DIR}" COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(COMMAND ${GIT_EXECUTABLE} remote set-url origin ${ORIGIN}
+                  WORKING_DIRECTORY "${DIR}" COMMAND_ERROR_IS_FATAL ANY)
+endfunction()
+
+# FIELD (requirement, origin, ref, sha or commit) of the one PEP 508 requirement a
+# third_party/*.txt pin file holds, read by python/altwheel.py like every other reader of
+# these pins. Needs the venv with the aotriton package installed, i.e. any use after the
+# pip install above.
+function(aotriton_pin_field PIN_FILE FIELD OUT)
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}"
+    -m aotriton.altwheel pin --file "${PIN_FILE}" --field ${FIELD}
+    OUTPUT_VARIABLE _out
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+  # Editing the pin reconfigures.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PIN_FILE}")
+  set(${OUT} "${_out}" PARENT_SCOPE)
 endfunction()
 
 # pip install a PEP 508 REQUIREMENT into VENV, producing OUTPUT.
 function(aotriton_pip_install_pep508)
   # PARSE_ARGV keeps a ";" of an environment marker inside REQUIREMENT.
-  cmake_parse_arguments(PARSE_ARGV 0 _arg "" "OUTPUT;VENV;REQUIREMENT;STAMP" "")
+  cmake_parse_arguments(PARSE_ARGV 0 _arg "" "OUTPUT;VENV;REQUIREMENT;STAMP" "PIP_ARGS")
   # Rewritten only when the requirement changes, so changing it reinstalls.
   # Not file(CONFIGURE): it would substitute the @...@ of a URL.
   set(_old "")
@@ -407,15 +492,43 @@ function(aotriton_pip_install_pep508)
   if(NOT _old STREQUAL "${_arg_REQUIREMENT}\n")
     file(WRITE "${_arg_STAMP}" "${_arg_REQUIREMENT}\n")
   endif()
+  # A wheel file built in place keeps the requirement string (and so the stamp) the same:
+  # depend on the file too, so rebuilding it reruns pip.
+  # pip keeps an installed wheel of the same version, so a rebuilt one is reinstalled by force.
+  set(_depends "${_arg_STAMP}")
+  set(_pip_args ${_arg_PIP_ARGS})
+  aotriton_local_wheel("${_arg_REQUIREMENT}" _local_wheel)
+  if(_local_wheel)
+    list(APPEND _depends "${_local_wheel}")
+    if(NOT "--force-reinstall" IN_LIST _pip_args)
+      list(APPEND _pip_args --force-reinstall)
+    endif()
+  endif()
   # Quoted and VERBATIM: a requirement may contain '>', ';' or spaces.
   # The touch keeps the output newer than the stamp when pip has nothing to do.
   add_custom_command(OUTPUT "${_arg_OUTPUT}"
-    COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${_arg_VENV} "${_arg_VENV}/${VENV_REL_PYTHON}" -m pip install "${_arg_REQUIREMENT}"
+    COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${_arg_VENV} "${_arg_VENV}/${VENV_REL_PYTHON}" -m pip install ${_pip_args} "${_arg_REQUIREMENT}"
     COMMAND ${CMAKE_COMMAND} -E touch "${_arg_OUTPUT}"
-    DEPENDS "${_arg_STAMP}"
+    DEPENDS ${_depends}
     VERBATIM
   )
 endfunction()
+
+# The altwheel config (resolved format): python/altwheel.py writes a CMake include that
+# sets ALT_VENV_NAMES and, per venv NAME, ALT_VENV_<NAME>_MODE (python or requirement)
+# and ALT_VENV_<NAME>_VALUE.
+if(AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE AND NOT AOTRITON_NOIMAGE_MODE)
+  set(_altwheel_venvs "${CMAKE_CURRENT_BINARY_DIR}/altwheel_venvs.cmake")
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}"
+    -m aotriton.altwheel venvs "${AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE}" --cmake "${_altwheel_venvs}"
+    COMMAND_ERROR_IS_FATAL ANY)
+  include("${_altwheel_venvs}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE}")
+  if(NOT DEFINED ALT_VENV_default_MODE)
+    message(FATAL_ERROR "[AOTriton] ${AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE} has no venvs.default entry.")
+  endif()
+endif()
 
 set(ALL_TRITON_SOS "")
 # Triton is needed ONLY to compile the GPU kernel images: the ATI code generator is
@@ -440,22 +553,14 @@ elseif(AOTRITON_INHERIT_SYSTEM_SITE_TRITON)
     message(FATAL_ERROR "[AOTriton] AOTRITON_INHERIT_SYSTEM_SITE_TRITON is enabled but triton is not available in the virtual environment. Please install triton or disable this option. ${TRITON_OUTPUT}")
   endif()
 else()
-  set(TRITON_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/triton_build")
-  execute_process(COMMAND ${CMAKE_COMMAND} -E make_directory "${TRITON_BUILD_DIR}")
-  # set(AOTRITON_TRITON_EGGLINK "${VENV_SITE}/triton.egg-link")
-  # message("AOTRITON_TRITON_EGGLINK ${AOTRITON_TRITON_EGGLINK}")
-
   set(AOTRITON_TRITON_SO "${VENV_SITE}/${VENV_REL_TRITON}")
 
   # The altwheel config's .venvs.default supplies the main venv's Triton
-  # (mutually exclusive with AOTRITON_TRITON_WHEEL_PEP508, enforced above), so
-  # callers using altwheel need not check out third_party/triton/ at all.
-  set(ALT_DEFAULT_MODE "")
-  if(AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE)
-    aotriton_altwheel_entry(default ALT_DEFAULT_MODE ALT_DEFAULT_VALUE)
-  endif()
+  # (mutually exclusive with AOTRITON_TRITON_WHEEL_PEP508, enforced above).
+  set(ALT_DEFAULT_MODE "${ALT_VENV_default_MODE}")
+  set(ALT_DEFAULT_VALUE "${ALT_VENV_default_VALUE}")
 
-  if(AOTRITON_TRITON_WHEEL_PEP508 OR ALT_DEFAULT_MODE STREQUAL "pep508")
+  if(AOTRITON_TRITON_WHEEL_PEP508 OR ALT_DEFAULT_MODE STREQUAL "requirement")
     if(AOTRITON_TRITON_WHEEL_PEP508)
       set(_triton_req "${AOTRITON_TRITON_WHEEL_PEP508}")
     else()
@@ -465,33 +570,31 @@ else()
                                 VENV "${VENV_DIR}"
                                 REQUIREMENT "${_triton_req}"
                                 STAMP "${CMAKE_CURRENT_BINARY_DIR}/triton_wheel_pep508.txt")
-  elseif(ALT_DEFAULT_MODE STREQUAL "wheel")
-    add_custom_command(OUTPUT "${AOTRITON_TRITON_SO}"
-      COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}" -m pip install "${ALT_DEFAULT_VALUE}"
-      VERBATIM
-    )
   elseif(ALT_DEFAULT_MODE STREQUAL "python")
     # Kernels compile with that interpreter; the alt-venv loop below checks it.
     message(STATUS "[AOTriton] .venvs.default is python:${ALT_DEFAULT_VALUE}, no Triton installed into ${VENV_DIR}")
   else()
-    # Check if pip is available at configure time
-    execute_process(
-      COMMAND "${VENV_BIN_PYTHON}" -m pip --version
-      RESULT_VARIABLE _PIP_RESULT
-      OUTPUT_QUIET ERROR_QUIET
-    )
-    if(_PIP_RESULT EQUAL 0)
-      add_custom_command(OUTPUT "${AOTRITON_TRITON_SO}"
-        COMMAND ${CMAKE_COMMAND} -E env TRITON_BUILD_PROTON=OFF VIRTUAL_ENV=${VENV_DIR} TRITON_BUILD_DIR=${TRITON_BUILD_DIR} "${VENV_BIN_PYTHON}" -m pip install .
-        WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/third_party/triton/"
-      )
-    else()
-      message(STATUS "[AOTriton] pip not available, falling back to setup.py develop for triton")
-      add_custom_command(OUTPUT "${AOTRITON_TRITON_SO}"
-        COMMAND ${CMAKE_COMMAND} -E env TRITON_BUILD_PROTON=OFF VIRTUAL_ENV=${VENV_DIR} TRITON_BUILD_DIR=${TRITON_BUILD_DIR} "${VENV_BIN_PYTHON}" setup.py develop
-        WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/third_party/triton/"
-      )
+    # Neither a wheel nor an altwheel default: Triton is whatever
+    # third_party/triton.txt pins. CMake never builds Triton from source.
+    set(_triton_pin_file "${CMAKE_CURRENT_LIST_DIR}/third_party/triton.txt")
+    aotriton_pin_field("${_triton_pin_file}" requirement _triton_req)
+    if(_triton_req MATCHES "git\\+")
+      # A commit, not a wheel: pip would compile Triton here, which is not
+      # supported. Build the wheel first.
+      message(FATAL_ERROR
+        "[AOTriton] No Triton wheel was given, and third_party/triton.txt pins a commit:\n"
+        "    ${_triton_req}\n"
+        "AOTriton does not build Triton from source. Build the wheel from that pin, e.g.\n"
+        "    pip wheel \"$(python3 python/altwheel.py pin --file ${_triton_pin_file} --field pip)\" -w /tmp/triton_wheel/\n"
+        "(inside a container if possible, or with .ci/build_triton_wheels.sh), then configure with\n"
+        "    -DAOTRITON_TRITON_WHEEL_PEP508=/tmp/triton_wheel/<triton wheel>.whl\n"
+        "or with -DAOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE=<resolved altwheel yaml>.")
     endif()
+    message(STATUS "[AOTriton] Triton from third_party/triton.txt: ${_triton_req}")
+    aotriton_pip_install_pep508(OUTPUT "${AOTRITON_TRITON_SO}"
+                                VENV "${VENV_DIR}"
+                                REQUIREMENT "${_triton_req}"
+                                STAMP "${CMAKE_CURRENT_BINARY_DIR}/triton_wheel_pep508.txt")
   endif()
   if(NOT ALT_DEFAULT_MODE STREQUAL "python")
     LIST(APPEND ALL_TRITON_SOS "${AOTRITON_TRITON_SO}")
@@ -501,15 +604,9 @@ endif()
 if(NOT AOTRITON_NOIMAGE_MODE AND AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE)
   # Every entry, default included: root.py maps a non-"python:" default to
   # altvenvs/default, not to VENV_DIR.
-  execute_process(
-    COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR} "${VENV_BIN_PYTHON}"
-    -m aotriton.altwheel "${AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE}"
-    OUTPUT_VARIABLE ALT_VENV_NAMES
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    COMMAND_ERROR_IS_FATAL ANY
-  )
   foreach(ALT_VENV_NAME IN LISTS ALT_VENV_NAMES)
-    aotriton_altwheel_entry("${ALT_VENV_NAME}" ALT_VENV_MODE ALT_VENV_VALUE)
+    set(ALT_VENV_MODE "${ALT_VENV_${ALT_VENV_NAME}_MODE}")
+    set(ALT_VENV_VALUE "${ALT_VENV_${ALT_VENV_NAME}_VALUE}")
     if(ALT_VENV_MODE STREQUAL "python")
       # Use as is: no venv, nothing installed, nothing for ninja to build.
       if(NOT EXISTS "${ALT_VENV_VALUE}")
@@ -541,17 +638,10 @@ if(NOT AOTRITON_NOIMAGE_MODE AND AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE)
       OUTPUT_VARIABLE ALT_VENV_SITE
       COMMAND_ERROR_IS_FATAL ANY)
     set(AOTRITON_TRITON_SO "${ALT_VENV_SITE}/${VENV_REL_TRITON}")
-    if(ALT_VENV_MODE STREQUAL "pep508")
-      aotriton_pip_install_pep508(OUTPUT "${AOTRITON_TRITON_SO}"
-                                  VENV "${ALT_VENV_DIR}"
-                                  REQUIREMENT "${ALT_VENV_VALUE}"
-                                  STAMP "${CMAKE_CURRENT_BINARY_DIR}/altvenvs/${ALT_VENV_NAME}.pep508.txt")
-    else()
-      add_custom_command(OUTPUT "${AOTRITON_TRITON_SO}"
-        COMMAND "${ALT_VENV_BIN_PYTHON}" -m pip install "${ALT_VENV_VALUE}"
-        VERBATIM
-      )
-    endif()
+    aotriton_pip_install_pep508(OUTPUT "${AOTRITON_TRITON_SO}"
+                                VENV "${ALT_VENV_DIR}"
+                                REQUIREMENT "${ALT_VENV_VALUE}"
+                                STAMP "${CMAKE_CURRENT_BINARY_DIR}/altvenvs/${ALT_VENV_NAME}.pep508.txt")
     LIST(APPEND ALL_TRITON_SOS "${AOTRITON_TRITON_SO}")
   endforeach()
 endif(NOT AOTRITON_NOIMAGE_MODE AND AOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE)
@@ -564,31 +654,31 @@ elseif(NOT TARGET aotriton_venv_triton)
 endif()
 
 # Two independent pins: the COMPILER wheel (flydsl-compiler.txt, overridden by
-# AOTRITON_USE_LOCAL_FLYDSL_WHEEL) and the kernel SOURCE TREE (flydsl-kernel.txt).
+# AOTRITON_FLYDSL_PEP508) and the kernel SOURCE TREE (flydsl-kernel.txt).
 if(NOT AOTRITON_NOIMAGE_MODE)
   # Not the bundled-MLIR extension: its filename carries an LLVM version.
   set(AOTRITON_FLYDSL_STAMP "${VENV_SITE}/flydsl/__init__.py")
-  if(AOTRITON_USE_LOCAL_FLYDSL_WHEEL)
-    # flydsl wheels are CPython-ABI specific; pip would reject a mismatch, but
-    # only once ninja gets here. Check up front.
-    execute_process(COMMAND "${VENV_BIN_PYTHON}" -c
-      "import sysconfig; print('cp' + sysconfig.get_config_var('py_version_nodot'), end='')"
-      OUTPUT_VARIABLE VENV_ABI_TAG)
-    cmake_path(GET AOTRITON_USE_LOCAL_FLYDSL_WHEEL FILENAME FLYDSL_WHEEL_NAME)
-    # py3-none-any carries no cp tag and is not a mismatch.
-    if(FLYDSL_WHEEL_NAME MATCHES "-(cp[0-9]+)-" AND NOT CMAKE_MATCH_1 STREQUAL "${VENV_ABI_TAG}")
-      message(FATAL_ERROR "AOTRITON_USE_LOCAL_FLYDSL_WHEEL is built for ${CMAKE_MATCH_1} but the build venv is ${VENV_ABI_TAG}: ${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}")
+  if(AOTRITON_FLYDSL_PEP508)
+    if(AOTRITON_FLYDSL_WHEEL_NAME)
+      # flydsl wheels are CPython-ABI specific; pip would reject a mismatch, but
+      # only once ninja gets here. Check up front.
+      execute_process(COMMAND "${VENV_BIN_PYTHON}" -c
+        "import sysconfig; print('cp' + sysconfig.get_config_var('py_version_nodot'), end='')"
+        OUTPUT_VARIABLE VENV_ABI_TAG)
+      # py3-none-any carries no cp tag and is not a mismatch.
+      if(AOTRITON_FLYDSL_WHEEL_NAME MATCHES "-(cp[0-9]+)-" AND NOT CMAKE_MATCH_1 STREQUAL "${VENV_ABI_TAG}")
+        message(FATAL_ERROR "AOTRITON_FLYDSL_PEP508 is built for ${CMAKE_MATCH_1} but the build venv is ${VENV_ABI_TAG}: ${AOTRITON_FLYDSL_PEP508}")
+      endif()
     endif()
-    message(STATUS "[AOTriton] Using local FlyDSL wheel ${AOTRITON_USE_LOCAL_FLYDSL_WHEEL} "
+    message(STATUS "[AOTriton] Using FlyDSL ${AOTRITON_FLYDSL_PEP508} "
                    "instead of third_party/flydsl-compiler.txt")
-    # --force-reinstall: a rebuilt wheel keeps its version, so pip would call it
-    # already satisfied. DEPENDS catches an overwrite of the same path.
-    add_custom_command(OUTPUT "${AOTRITON_FLYDSL_STAMP}"
-      COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_DIR}
-      "${VENV_BIN_PYTHON}" -m pip install --force-reinstall
-      "${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}"
-      DEPENDS "${AOTRITON_USE_LOCAL_FLYDSL_WHEEL}"
-      VERBATIM)
+    # --force-reinstall: a rebuilt wheel keeps its version, so pip would call it already
+    # satisfied. The helper depends on a local wheel file, so a rebuild in place reruns it.
+    aotriton_pip_install_pep508(OUTPUT "${AOTRITON_FLYDSL_STAMP}"
+                                VENV "${VENV_DIR}"
+                                REQUIREMENT "${AOTRITON_FLYDSL_PEP508}"
+                                PIP_ARGS --force-reinstall
+                                STAMP "${CMAKE_CURRENT_BINARY_DIR}/flydsl_pep508.txt")
   else()
     # Unreachable while the tripwire beside the pin holds; asserted here so a
     # drift in its conditions fails loudly instead of installing a bad wheel.
@@ -597,14 +687,14 @@ if(NOT AOTRITON_NOIMAGE_MODE)
         "third_party/flydsl-llvm.txt pins ${FLYDSL_LLVM_PIN}, so the wheel "
         "third_party/flydsl-compiler.txt names must not be installed: it must be "
         "built against an unmainlined LLVM to fix known bugs. Use "
-        "-DAOTRITON_USE_LOCAL_FLYDSL_WHEEL=<abs path to .whl> instead.")
+        "-DAOTRITON_FLYDSL_PEP508=<abs path to .whl> instead.")
     endif()
     # A VCS direct reference makes pip build from source
     if(FLYDSL_COMPILER_PIN MATCHES "git\\+" AND NOT FLYDSL_COMPILER_PIN MATCHES "\\.whl$")
       message(WARNING
         "third_party/flydsl-compiler.txt is a VCS direct reference "
         "(${FLYDSL_COMPILER_PIN}), so pip will build FlyDSL FROM SOURCE, which takes time. "
-        "Consider prebuilding the wheel and using -DAOTRITON_USE_LOCAL_FLYDSL_WHEEL=<abs path to .whl>.")
+        "Consider prebuilding the wheel and using -DAOTRITON_FLYDSL_PEP508=<abs path to .whl>.")
     endif()
     # DEPENDS on the pin, or an edit leaves the old version installed.
     add_custom_command(OUTPUT "${AOTRITON_FLYDSL_STAMP}"
@@ -619,38 +709,13 @@ if(NOT AOTRITON_NOIMAGE_MODE)
   ## flydsl-kernel.txt, same shape as third_party/aiter.txt. Supplies kernels/common
   ## and kernels/attention, which modules/flash/flyc/ imports and the wheel omits.
   find_package(Git REQUIRED)
-  file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/third_party/flydsl-kernel.txt" FLYDSL_GIT_TAG
-       LIMIT_COUNT 1 ENCODING UTF-8)
+  aotriton_pin_field("${CMAKE_CURRENT_LIST_DIR}/third_party/flydsl-kernel.txt" ref FLYDSL_GIT_TAG)
+  aotriton_pin_field("${CMAKE_CURRENT_LIST_DIR}/third_party/flydsl-kernel.txt" origin FLYDSL_GIT_ORIGIN)
   set(AOTRITON_FLYDSL_KERNEL_ROOT "${CMAKE_CURRENT_BINARY_DIR}/flydsl" CACHE PATH
       "Root of a FlyDSL source tree supplying kernels/common and kernels/attention. OPTIONAL: defaults to a shallow clone at the third_party/flydsl-kernel.txt tag, so no build has to set it. Point it at an existing checkout to build against local kernel changes.")
   if(AOTRITON_FLYDSL_KERNEL_ROOT STREQUAL "${CMAKE_CURRENT_BINARY_DIR}/flydsl")
     # CAVEAT: MUST USE GIT TAG OTHERWISE --depth 1 --branch WILL NOT WORK
-    if(NOT EXISTS "${AOTRITON_FLYDSL_KERNEL_ROOT}/.git")
-      execute_process(
-        COMMAND ${GIT_EXECUTABLE} clone --depth 1 --branch ${FLYDSL_GIT_TAG}
-        https://github.com/ROCm/FlyDSL.git flydsl
-        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-        COMMAND_ERROR_IS_FATAL ANY)
-    else()
-      # Check current HEAD tag to avoid unnecessary network fetches on every configure
-      execute_process(
-        COMMAND ${GIT_EXECUTABLE} describe --tags --exact-match HEAD
-        WORKING_DIRECTORY "${AOTRITON_FLYDSL_KERNEL_ROOT}"
-        RESULT_VARIABLE FLYDSL_DESCRIBE_RESULT
-        OUTPUT_VARIABLE FLYDSL_CURRENT_TAG
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET)
-      if(NOT FLYDSL_DESCRIBE_RESULT EQUAL 0 OR NOT FLYDSL_CURRENT_TAG STREQUAL "${FLYDSL_GIT_TAG}")
-        execute_process(
-          COMMAND ${GIT_EXECUTABLE} fetch origin --depth 1 "tag" "${FLYDSL_GIT_TAG}"
-          WORKING_DIRECTORY "${AOTRITON_FLYDSL_KERNEL_ROOT}"
-          COMMAND_ERROR_IS_FATAL ANY)
-        execute_process(
-          COMMAND ${GIT_EXECUTABLE} checkout ${FLYDSL_GIT_TAG}
-          WORKING_DIRECTORY "${AOTRITON_FLYDSL_KERNEL_ROOT}"
-          COMMAND_ERROR_IS_FATAL ANY)
-      endif()
-    endif()
+    aotriton_git_checkout_tag("${AOTRITON_FLYDSL_KERNEL_ROOT}" "${FLYDSL_GIT_ORIGIN}" "${FLYDSL_GIT_TAG}")
   else()
     message(STATUS "[AOTriton] Using existing FlyDSL source tree ${AOTRITON_FLYDSL_KERNEL_ROOT} "
                    "instead of cloning ${FLYDSL_GIT_TAG}")

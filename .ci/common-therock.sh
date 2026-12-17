@@ -24,6 +24,7 @@
 # wheel build (build_flydsl_wheel.sh) does not have.
 THEROCK_NIGHTLY_INDEX_URL="https://nightly.repo.amd.com/rocm/whl-next/"
 THEROCK_STABLE_INDEX_URL="https://stable.repo.amd.com/rocm/whl-next/"
+THEROCK_RC_INDEX_URL="https://rc.repo.amd.com/rocm/whl-next/"
 THEROCK_LEGACY_STABLE_INDEX_URL="https://repo.amd.com/rocm/whl-multi-arch/"
 
 therock_pip_index_url() {
@@ -31,6 +32,8 @@ therock_pip_index_url() {
   local major="${version%%.*}"
   if [[ "${version}" =~ a[0-9]{8} ]]; then
     printf '%s' "${THEROCK_NIGHTLY_INDEX_URL}"
+  elif [[ "${version}" =~ rc[0-9] ]]; then
+    printf '%s' "${THEROCK_RC_INDEX_URL}"
   elif [[ "${major}" -ge 10 ]]; then
     printf '%s' "${THEROCK_STABLE_INDEX_URL}"
   else

@@ -19,11 +19,12 @@ done
 if [ -z "$WORKDIR" ]; then
   echo "Usage: $0 [--no_build_fallback] <workdir>" >&2
   echo "" >&2
-  echo "  Build the Triton wheel pinned by third_party/triton and cache it in <workdir>/scratch/triton/." >&2
+  echo "  Build the Triton wheel pinned by third_party/triton.txt and cache it in <workdir>/scratch/triton/." >&2
+  echo "  A pin naming a published Triton (triton==3.9.0) needs no build: the requirement itself is printed." >&2
   echo "  Skips rebuild if a wheel matching the current git revision already exists." >&2
   echo "  --no_build_fallback: error out on a cache miss instead of building inline" >&2
   echo "  (for callers, like testbld, that always run after a sibling pre-build)." >&2
-  echo "  Prints the wheel path to stdout on success (suitable for \$(…) capture)." >&2
+  echo "  Prints the wheel path (or requirement) to stdout on success (suitable for \$(…) capture)." >&2
   exit 1
 fi
 
@@ -36,8 +37,22 @@ TRITON_WHEEL_OUTPUT_DIR="$WORKDIR/scratch/triton"
 mkdir -p "$TRITON_WHEEL_OUTPUT_DIR"
 
 set -e # MUST NOT FAIL
-# Gitlink SHA read -- works without third_party/triton checked out locally.
-TRITON_HASH=$(git -C "$AOTRITON_ROOT" rev-parse HEAD:third_party/triton)
+# shellcheck disable=SC1091
+. "$AOTRITON_ROOT/.ci/common-pin.sh"
+TRITON_PIN_FILE="$AOTRITON_ROOT/third_party/triton.txt"
+if ! pin_is_git "$TRITON_PIN_FILE"; then
+  # A published Triton: nothing to build. The consumer (build-tune.sh) takes a
+  # PEP 508 requirement where it would take a wheel.
+  pin_line "$TRITON_PIN_FILE"
+  echo
+  exit 0
+fi
+TRITON_HASH=$(pin_requirement_field "$TRITON_PIN_FILE" sha)
+TRITON_REMOTE=$(pin_requirement_field "$TRITON_PIN_FILE" origin)
+if [ -z "$TRITON_HASH" ]; then
+  echo "Error: $TRITON_PIN_FILE does not pin a commit: write ...@<ref>#<40-digit sha1>." >&2
+  exit 1
+fi
 TRITON_GIT8="${TRITON_HASH:0:8}"
 set +e
 
@@ -72,8 +87,6 @@ if [ -z "$TRITON_WHEEL" ]; then
   fi
 
   echo "Building triton wheel (no pre-built wheel found in cache)..." >&2
-
-  TRITON_REMOTE=$(git config -f "$AOTRITON_ROOT/.gitmodules" --get submodule.third_party/triton.url)
 
   # Redirect to stderr: this is a plain stdout inheritor otherwise, and its
   # subprocesses (git, pip) print progress to stdout too, which would

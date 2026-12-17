@@ -42,17 +42,21 @@ three channels that version separately.
 
 | file | pins | used for |
 |---|---|---|
-| `third_party/flydsl-compiler.txt` | a pip requirement | the wheel: the compiler itself |
-| `third_party/flydsl-kernel.txt` | a git tag | a source tree supplying FlyDSL's shared kernel libraries |
-| `third_party/flydsl-llvm.txt` | a `git+<url>@<ref>` line, or nothing | the LLVM that wheel must be built against |
+| `third_party/flydsl-compiler.txt` | a PEP 508 requirement, `flydsl @ git+<url>@<ref>#<sha>` | the wheel: the compiler itself |
+| `third_party/flydsl-kernel.txt` | a PEP 508 requirement at a git tag, `flydsl @ git+<url>@<tag>` | a source tree supplying FlyDSL's shared kernel libraries (not pip-installed) |
+| `third_party/flydsl-llvm.txt` | `llvm @ git+<url>@<ref>#<sha>`, or nothing | the LLVM that wheel must be built against (`llvm` is a label, not an installable distribution) |
 
-**The compiler is a wheel, not a submodule,** because FlyDSL bundles its own
+Every pin under `third_party/` (these, `triton.txt`, `aiter.txt`) uses the same
+PEP 508 direct-reference syntax, parsed by `python/altwheel.py`.
+
+**The compiler is a wheel, not a source tree,** because FlyDSL bundles its own
 LLVM/MLIR: its `setup.py` wants a prebuilt bundled MLIR, so
-`pip install third_party/flydsl` would not be self-contained the way the
-Triton submodule is. Two ways to move off the pinned wheel, for two different
+`pip install third_party/flydsl` would not be self-contained the way a Triton
+build from source is. Two ways to move off the pinned wheel, for two different
 situations: edit `flydsl-compiler.txt` once a build is published and every
-build should use it; set `AOTRITON_USE_LOCAL_FLYDSL_WHEEL` for a wheel that
-exists only on local disk.
+build should use it; set `AOTRITON_FLYDSL_PEP508` (a PEP 508 requirement, or the
+absolute path of a wheel) for a wheel that exists only on local disk. The
+former name, `AOTRITON_USE_LOCAL_FLYDSL_WHEEL`, is a deprecated alias.
 
 **The kernel tree is a second pin because the wheel ships no `kernels/` at
 all,** and vendored kernels are written against FlyDSL's shared kernel

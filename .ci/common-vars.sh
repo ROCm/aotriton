@@ -53,14 +53,6 @@ aotriton_build_dir_archs() {
   printf '%s\n' "${archs[@]}"
 }
 
-get_llvm_hash() {
-  local script_dir="$(dirname "${BASH_SOURCE[0]}")"
-  if [ -f "${script_dir}/../third_party/triton/cmake/llvm-hash.txt" ]; then
-    cat "${script_dir}/../third_party/triton/cmake/llvm-hash.txt"
-  else
-    echo ""
-  fi
-}
 add_torch_ldconfig() {
   local torch_lib=$(python -c "import torch; from pathlib import Path; print((Path(torch.__file__).parent/'lib').as_posix())")
   export LD_LIBRARY_PATH=${LD_LIBRARY_PATH}:${torch_lib}
@@ -85,10 +77,3 @@ add_rocm_sdk_ldconfig() {
   done
 }
 
-llvm_hash_sha1=$(get_llvm_hash)
-if [ -z "${llvm_hash_sha1}" ]; then
-  echo "common-vars: llvm_hash is unset due to missing third_party/triton/cmake/llvm-hash.txt. Need git clone --recursive" >&2
-  unset llvm_hash_sha1
-else
-  llvm_hash_url=$(echo ${llvm_hash_sha1}|head -c 8)
-fi

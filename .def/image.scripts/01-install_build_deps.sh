@@ -2,7 +2,7 @@
 # Copyright © 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-# Install system packages required to build third_party/triton (e.g. LLVM's
+# Install system packages required to build Triton from source (e.g. LLVM's
 # optional zstd-based compression support, required by Triton's CMake build).
 
 set -ex

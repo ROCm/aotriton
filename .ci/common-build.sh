@@ -140,7 +140,7 @@ function common_build_parse() {
         CB_CMAKE_ARGS+=("-DAOTRITON_FLYDSL_KERNEL_ROOT=$(realpath "$flydsl_kernel_root")")
     fi
     if [ -n "$flydsl_wheel" ]; then
-        CB_CMAKE_ARGS+=("-DAOTRITON_USE_LOCAL_FLYDSL_WHEEL=$(realpath "$flydsl_wheel")")
+        CB_CMAKE_ARGS+=("-DAOTRITON_FLYDSL_PEP508=$(realpath "$flydsl_wheel")")
     fi
     if [ -n "$altwheel_config" ]; then
         CB_ALTWHEEL=1

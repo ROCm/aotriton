@@ -1,38 +1,37 @@
 # Resolved-format AltWheel YAML: consumed directly by CMake via
 # -DAOTRITON_ALT_TRITON_WHEEL_CONFIG_FILE (python/codegen/root.py's
-# _load_altwheel_config). Every venvs.* entry is a string in one of three
-# forms, decided by its prefix (python/altwheel.py parses it for both readers):
+# _load_altwheel_config). Every venvs.* entry is a string, one of two forms
+# (python/altwheel.py parses it for both readers):
 #
-#   <path>.whl              bare: a Triton wheel, pip-installed into a fresh
-#                           venv altvenvs/<name>. Must end in ".whl"; a relative
-#                           path resolves against the build directory.
+#   <PEP 508 requirement>   pip-installed into a fresh venv altvenvs/<name>.
+#                           Changing it reinstalls Triton on the next build.
+#                           Typically a built wheel, `triton @ file:///abs/x.whl`
+#                           (the URL must be absolute: file:/// followed by the
+#                           path), or an index requirement, `triton==3.9.0`.
 #   python:<interpreter>    an existing Python executable (some venv's
 #                           bin/python, or a system one), absolute path, used
 #                           as is: no venv is created and nothing is installed.
 #                           CMake checks at configure time that it can
-#                           `import triton`.
-#   pep508:<requirement>    any PEP 508 requirement pip accepts, pip-installed
-#                           into a fresh venv altvenvs/<name>. Changing it
-#                           reinstalls Triton on the next build.
+#                           `import triton`. For a venv managed outside the
+#                           build.
 #
-# A bare value that is not a .whl path (e.g. "triton==3.9.0") is an error;
-# write it as "pep508:triton==3.9.0".
+# A bare `<path>.whl` is not an entry: write `triton @ file:///<absolute path>`.
 #
 # CMake requires venvs.default. Unless it is "python:", its Triton is also
 # installed into the main build venv. It compiles every Triton kernel no rule
 # matches. FlyDSL kernels always compile in the main build venv.
 #
 # This is normally produced automatically -- .ci/common-altwheel.sh's
-# altwheel_resolve_config rewrites a hash/origin-form yaml (the format .ci's
+# altwheel_resolve_config rewrites a source-format yaml (the format .ci's
 # wheel-building scripts consume, documented at .ci/AltWheelExample.yaml)
 # into this form once the wheels are built. Write one by hand only for a
 # fully manual workflow against already-built wheels.
 venvs:
-  default: /cache/wheels/triton-3.4.0+git6b70e716-cp310-cp310-linux_x86_64.whl
-  navi3x: /cache/wheels/triton-3.3.0+git4280ed11-cp310-cp310-linux_x86_64.whl
+  default: triton @ file:///cache/wheels/triton-3.4.0+git6b70e716-cp310-cp310-linux_x86_64.whl
+  navi3x: triton @ file:///cache/wheels/triton-3.3.0+git4280ed11-cp310-cp310-linux_x86_64.whl
   vllm: python:/opt/venvs/vllm-triton/bin/python
   # Quoting is optional here, but required once a value holds ": " or " #".
-  gfx1250: 'pep508:triton==3.9.0; python_version >= "3.10"'
+  gfx1250: 'triton==3.9.0; python_version >= "3.10"'
 rules:
   - gmatches:  # glob matches
       family: sparse_*
@@ -54,8 +53,8 @@ rules:
 #
 # venvs:
 #   vllm:
-#     - /cache/wheels/triton-3.4.0+git6b70e716-cp310-cp310-linux_x86_64.whl
-#     - pep508:flydsl==0.3.2
+#     - triton @ file:///cache/wheels/triton-3.4.0+git6b70e716-cp310-cp310-linux_x86_64.whl
+#     - flydsl==0.3.2
 #
 # FlyDSL from a git reference would not work there: its setup.py needs a
 # prebuilt bundled MLIR, so use a version pin from an index or a prebuilt wheel.

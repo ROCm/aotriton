@@ -56,7 +56,7 @@
 #                     -DAOTRITON_USE_LOCAL_FLYDSL_WHEEL. Required while
 #                     third_party/flydsl-llvm.txt pins an LLVM (CMake refuses
 #                     otherwise): build one against that LLVM with
-#                     .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl_commit <sha>
+#                     .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl "flydsl @ git+<origin>@<sha>"
 #                     Releases ship images, so neither wheel applies to them.
 #                     PERFMON_HEAD_CMAKE_ARGS (more -D options for head) is
 #                     still honored, after these.
@@ -196,12 +196,11 @@ build_one_subject() {
     # Fail before a long configure, as CMakeLists.txt would after it.
     if [ -f "${SRC_DIR}/third_party/flydsl-llvm.txt" ] && \
        grep -qvE '^[[:space:]]*(#|$)' "${SRC_DIR}/third_party/flydsl-llvm.txt" && \
-       [[ "${HEAD_ARGS}" != *AOTRITON_USE_LOCAL_FLYDSL_WHEEL=* ]]; then
-      echo "[build_subject] ERROR: third_party/flydsl-llvm.txt pins an LLVM, so head needs a FlyDSL" \
-           "wheel built against it: pass --flydsl_wheel <abs .whl> (build one with" \
-           ".ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl_commit <sha>)." \
-           "A local Triton wheel (--triton_wheel; .ci/build_triton_wheels.sh) is needed too" \
-           "unless the build can fetch one." >&2
+       [[ "${HEAD_ARGS}" != *AOTRITON_USE_LOCAL_FLYDSL_WHEEL=* && "${HEAD_ARGS}" != *AOTRITON_FLYDSL_PEP508=* ]]; then
+      # A quoted heredoc: the requirement's own double quotes need no escaping.
+      cat >&2 <<'EOF'
+[build_subject] ERROR: third_party/flydsl-llvm.txt pins an LLVM, so head needs a FlyDSL wheel built against it: pass --flydsl_wheel <abs .whl> (build one with .ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl "flydsl @ git+<origin>@<sha>"). A local Triton wheel (--triton_wheel; .ci/build_triton_wheels.sh) is needed too unless the build can fetch one.
+EOF
       exit 1
     fi
   fi

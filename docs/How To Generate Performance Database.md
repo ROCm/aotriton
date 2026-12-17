@@ -439,7 +439,7 @@ wheel and a FlyDSL wheel built against the LLVM pinned in
 `third_party/flydsl-llvm.txt` (CMake refuses otherwise; `build_subject.sh` stops
 early). Give the paths on the build host after `--`. Build the wheels with
 `.ci/build_triton_wheels.sh` and
-`.ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl_commit <sha>`.
+`.ci/build_flydsl_wheel.sh --wheel_output_dir <dir> --flydsl "flydsl @ git+<origin>@<sha>"`.
 
 Rebuilding head after new commits means repeating the sequence; to measure
 the new build from scratch, clean the old head tasks first (next section).

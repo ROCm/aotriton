@@ -1,9 +1,6 @@
 venvs:
-  gfx117x:
-    hash: f1d8a285813c1de43aeb122adc6ae89df246e768
-    origin: https://github.com/triton-lang/triton
-  gfx1250:
-    pep508: triton==3.9.0
+  gfx117x: triton @ git+https://github.com/triton-lang/triton@f1d8a285813c1de43aeb122adc6ae89df246e768
+  gfx1250: triton==3.9.0
 rules:
   - rmatches:
       arch: '^gfx117[01]$'

@@ -52,7 +52,7 @@ Linux is assumed for all nodes.
 
 ```bash
 # 1. Clone AOTriton
-git clone --recursive https://github.com/ROCm/aotriton.git -b main -o upstream
+git clone https://github.com/ROCm/aotriton.git -b main -o upstream
 cd aotriton
 
 # 2. Create and configure working directory
@@ -138,7 +138,7 @@ cd aotriton
 **IMPORTANT:** Scripts depend on specific git configuration.
 
 ```bash
-git clone --recursive https://github.com/ROCm/aotriton.git -b main -o upstream
+git clone https://github.com/ROCm/aotriton.git -b main -o upstream
 cd aotriton
 ```
 
