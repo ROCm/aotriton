@@ -128,6 +128,9 @@ class AttentionExtraArgs:
     # gfx950 kernels, so pinning them to whatever q/k/v happen to use would
     # leave most of that arithmetic reading one layout forever.
     output_layouts : dict[str, tuple[int, int, int]] | None = None
+    # Allocate O in fp32 for fp16/bf16 inputs. The backward casts dO to the
+    # input dtype, as attn_bwd requires.
+    fp32_out : bool = False
 
 
 def _alloc_output(tname, dims, *, dtype, device, attn_extra_args, narrow_to, like):
@@ -228,7 +231,8 @@ class _attention(torch.autograd.Function):
         # are stored as, and only an explicit `output_layouts['o']` moves it.
         # See `_alloc_output` for the slack.
         o = _alloc_output('o', (q.shape[0], q.shape[1], q.shape[2], v.shape[3]),
-                          dtype=q.dtype, device=q.device,
+                          dtype=torch.float32 if attn_extra_args.fp32_out else q.dtype,
+                          device=q.device,
                           attn_extra_args=attn_extra_args, narrow_to=_pvo, like=None)
 
         # def round_to_16x(x):
@@ -361,6 +365,8 @@ class _attention(torch.autograd.Function):
         attn_extra_args = ctx.attn_extra_args
         autotune = ctx.autotune
         return_autotune = ctx.return_autotune
+        if attn_extra_args.fp32_out:
+            do = do.to(q.dtype)
         # if q.shape[-1] <= 32:
         # do = do.contiguous()
         _pqk, _pvo = _prime_pair(attn_extra_args)

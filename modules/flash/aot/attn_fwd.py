@@ -264,6 +264,9 @@ def _attn_fwd_disabled(f):
 # making it functional would multiply the functional count by the number of
 # shipped configurations.
 @ati.scalar('Varlen_bits', 'i32')
+# Nonzero: Out is fp32 storage for fp16/bf16 inputs. A RUNTIME argument for the
+# same reason as Varlen_bits; Out stays typed T_io, the op relabels it.
+@ati.scalar('Fp32_out', 'i32')
 # Named by ROLE rather than by mode: ?0 is the LENGTH source, ?1 the POSITION
 # source. Which is read (and whether either is) is what Varlen_bits says.
 @ati.tensor(['seqinfo_q0', 'seqinfo_k0',

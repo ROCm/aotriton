@@ -986,3 +986,73 @@ def core_test_head_dim_slices(D_HEAD, dtype):
         for name, a, c in zip(names, runs[0], run):
             ndiff = int((a.view(torch.int16) != c.view(torch.int16)).sum())
             assert ndiff == 0, f'run {i}: {ndiff} elements of {name} differ from run 0'
+
+
+def core_test_fp32_out(D_HEAD, causal, dtype):
+    """fp32 Out for fp16/bf16 inputs (attn_fwd kVersion 6, attn_bwd kVersion 9).
+
+    Both runs pin the Triton forward and the split backward, the backends an
+    fp32 Out is routed to, so the two differ only in how O is stored:
+
+    - O rounded to the input dtype is the input-dtype O, bitwise: the kernel
+      stores the accumulator it would otherwise have downcast;
+    - dV is bitwise equal: it reads P and dO, never O;
+    - O, dQ and dK are no less accurate against a float64 reference (dQ and dK
+      see O only through Delta).
+    """
+    BATCH, N_HEADS, seqlen_q, seqlen_k = 2, 4, 143, 587
+    g = torch.Generator(device='cuda').manual_seed(D_HEAD)
+    q, k, v, dout = (torch.randn((BATCH, N_HEADS, s, D_HEAD), generator=g, device='cuda', dtype=dtype)
+                     for s in (seqlen_q, seqlen_k, seqlen_k, seqlen_q))
+    sm_scale = 1.0 / math.sqrt(D_HEAD)
+
+    def run(fp32_out):
+        ext = AttentionExtraArgs(force_fwd_backend_index=0,
+                                 force_bwd_backend_index=0,
+                                 fp32_out=fp32_out)
+        leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v)]
+        out, _, _ = attention(*leaves, None, causal, sm_scale, 0.0, ext)
+        return (out.detach(),) + torch.autograd.grad(out, leaves, dout)
+
+    # Top-left causal, which a bool spells; with seqlen_q < seqlen_k no row is
+    # fully masked.
+    leaves = [t.detach().double().requires_grad_(True) for t in (q, k, v)]
+    s = leaves[0] @ leaves[1].transpose(-1, -2) * sm_scale
+    if causal:
+        s = s.masked_fill(torch.ones_like(s, dtype=torch.bool).triu(1), float('-inf'))
+    o = torch.softmax(s, dim=-1) @ leaves[2]
+    ref = (o.detach(),) + torch.autograd.grad(o, leaves, dout.double())
+
+    def rms(t, r):
+        return (t.double() - r).pow(2).mean().sqrt().item()
+
+    base = run(False)
+    wide = run(True)
+    assert wide[0].dtype == torch.float32
+    assert torch.equal(wide[0].to(dtype), base[0]), 'fp32 O does not round to the input-dtype O'
+    assert torch.equal(wide[3], base[3]), 'dV depends on how O is stored'
+    for name, w, b, r in zip(('O', 'dQ', 'dK'), wide, base, ref):
+        assert rms(w, r) <= 1.02 * rms(b, r), f'{name}: fp32 Out is less accurate'
+
+
+def core_test_fp32_out_refusals(dtype):
+    """attn_fwd/attn_bwd refuse an fp32 Out where it cannot be honoured, rather
+    than launch a backend that would read it as the input dtype."""
+    BATCH, N_HEADS, seqlen, D_HEAD = 1, 2, 64, 64
+    q, k, v = (torch.randn((BATCH, N_HEADS, seqlen, D_HEAD), device='cuda', dtype=dtype,
+                           requires_grad=True) for _ in range(3))
+    # aiter (fwd backend 1) reads Out as the input dtype.
+    ext = AttentionExtraArgs(force_fwd_backend_index=1, fp32_out=True)
+    with pytest.raises(AssertionError, match='InvalidValue'):
+        attention(q, k, v, None, False, 0.125, 0.0, ext)
+    # The fused backward (bwd backend 1) computes Delta from an input-dtype O.
+    ext = AttentionExtraArgs(force_fwd_backend_index=0, force_bwd_backend_index=1, fp32_out=True)
+    out, _, _ = attention(q, k, v, None, False, 0.125, 0.0, ext)
+    with pytest.raises(AssertionError, match='InvalidValue'):
+        out.backward(torch.ones_like(out))
+    # dO in fp32 (the backward no longer casts it): refused whatever the backend.
+    ext = AttentionExtraArgs(force_fwd_backend_index=0, fp32_out=True)
+    out, _, _ = attention(q, k, v, None, False, 0.125, 0.0, ext)
+    ext.fp32_out = False
+    with pytest.raises(AssertionError, match='InvalidValue'):
+        out.backward(torch.ones_like(out))

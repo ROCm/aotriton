@@ -173,6 +173,23 @@ attn_fwd(const attn_fwd_params& in,
     if (hdim_rounded > 0)
       hdim_rounded = bit_ceil(hdim_rounded);
   }
+  // fp32 Out for fp16/bf16 inputs. Out is passed relabeled as Q's dtype (same
+  // storage, fp32 strides) so it keys no functional, and Fp32_out tells the
+  // Triton kernel to store fp32 through it. Only the Triton backend reads
+  // Fp32_out. A FlyDSL forward that stores fp32 Out is future work, so an
+  // fp32 Out is forced onto the Triton backend below.
+  const bool fp32_out = in.Out.dtype() == DType::kFloat32 && in.Q.dtype() != DType::kFloat32;
+  const T4 out = fp32_out
+      ? T4(reinterpret_cast<intptr_t>(in.Out.data_ptr()), in.Out.sizes(), in.Out.strides(), in.Q.dtype())
+      : in.Out;
+  if (fp32_out && options && options->force_backend_index >= 0 &&
+      options->force_backend_index != OpAttnFwdContext::kMetro_Triton) {
+    AOTRITON_LOG(LOG_ERROR,
+                 "v3::flash::attn_fwd: fp32 Out needs the Triton backend, but backend %d "
+                 "is forced -- refusing to launch",
+                 int(options->force_backend_index));
+    return hipErrorInvalidValue;
+  }
   OpAttnFwdParams params = {
     .Q = &in.Q,
     .K = &in.K,
@@ -181,12 +198,13 @@ attn_fwd(const attn_fwd_params& in,
     .A = &in.A,
     .Sm_scale = in.Sm_scale,
     .L = &in.L,
-    .Out = &in.Out,
+    .Out = &out,
     .Q_descale = false,
     .K_descale = false,
     .P_scale = false,
     .P_descale = false,
     .V_descale = false,
+    .Fp32_out = fp32_out,
     .Num_head_q = num_head_q,
     .Num_head_k = num_head_k,
     // The sign trick on Num_seqlens (negative meant padded varlen) is gone: the
@@ -237,6 +255,8 @@ attn_fwd(const attn_fwd_params& in,
   if (options && options->force_backend_index >= 0) {
     context.backend_index = static_cast<OpAttnFwdContext::BackendEnum>(options->force_backend_index);
     context.disable_fallback = true;
+  } else if (fp32_out) {
+    context.backend_index = OpAttnFwdContext::kMetro_Triton;
   } else {
     err = context.lookup_optimal(gpu);
     if (err != hipSuccess) {

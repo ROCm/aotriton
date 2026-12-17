@@ -103,6 +103,7 @@ def launch_fwd(bits, q, k, v, out, lse,
         0, 0, 0, 0, 0,
         *q.stride(), *k.stride(), *v.stride(), *out.stride(),
         *b.stride(), *alibi.stride(),
+        Fp32_out=0,
         Num_head_q=num_head_q,
         Num_head_k=num_head_k,
         Varlen_bits=bits,
@@ -181,6 +182,7 @@ def launch_bwd(bits, q, k, v, out, do, lse, delta, dq, dk, dv,
         hdim_vo=hdim_vo,
         BLOCK_M=BLOCK_M, D_HEAD=BLOCK_DMODEL,
         PADDED_HEAD=padded_head,
+        FP32_OUT=0,
     )
     grid_dk_dv = (triton.cdiv(max_seqlen_k, BLOCK_N), num_head_k, n_seq)
     bare_bwd_kernel_dk_dv[grid_dk_dv](

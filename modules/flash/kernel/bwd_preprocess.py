@@ -46,6 +46,9 @@ def bwd_preprocess(
     BLOCK_M: tl.constexpr,
     D_HEAD: tl.constexpr,
     PADDED_HEAD: tl.constexpr,
+    # Out's pointer type already says fp32 when this is set; it only keys the
+    # functional, so the body never reads it.
+    FP32_OUT: tl.constexpr,
 ):
     # TODO: Put this decomposition into a @triton.jit function when tuple support is more complete
     tl.static_assert(D_HEAD > 0, 'D_HEAD must be greater than 0')

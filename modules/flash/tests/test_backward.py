@@ -36,6 +36,8 @@ from _core_test_backward import (
     core_test_bottom_right_fully_masked_rows,
     core_test_sm_scale_magnitude,
     core_test_head_dim_slices,
+    core_test_fp32_out,
+    core_test_fp32_out_refusals,
 )
 from _core_test_common_mistakes import (
     core_test_common_mistakes,
@@ -550,3 +552,18 @@ if FOR_RELEASE >= 0 and BWD_IMPL != 'aiter':  # AITER ASM does not support bias
     def test_head_dim_slices(gpu_id, D_HEAD, dtype):
         with torch.cuda.device(gpu_id):
             core_test_head_dim_slices(D_HEAD, dtype)
+
+if FOR_RELEASE >= 0:
+    # fp32 Out for fp16/bf16 inputs. Pins its own backends (Triton forward,
+    # split backward), so BWD_IMPL does not apply.
+    @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize('causal', [False, True], ids=['CausalOff', 'CausalOn'])
+    @pytest.mark.parametrize('D_HEAD', [64, 72, 128], ids=fmt_hdim)
+    def test_fp32_out(gpu_id, D_HEAD, causal, dtype):
+        with torch.cuda.device(gpu_id):
+            core_test_fp32_out(D_HEAD, causal, dtype)
+
+    @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+    def test_fp32_out_refusals(gpu_id, dtype):
+        with torch.cuda.device(gpu_id):
+            core_test_fp32_out_refusals(dtype)

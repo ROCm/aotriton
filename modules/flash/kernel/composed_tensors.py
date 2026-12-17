@@ -266,7 +266,7 @@ def composed_casual_mask(
     return (x, y, z)
 
 @triton.jit
-def composed_store(
+def _composed_store_at(
         regs0, regs1, regs2,
         REG_ROWS  : tl.constexpr,
         REG_COLS0 : tl.constexpr,
@@ -280,6 +280,9 @@ def composed_store(
         stride_row,
         stride_col,
 ):
+    # Split out of composed_store because the fp32-Out branch stores fp32
+    # registers through an fp32 pointer and the other branch stores the
+    # downcast registers: Triton rejects one name holding both dtypes.
     mstore2d(regs0,
              REG_ROWS,
              REG_COLS0,
@@ -312,3 +315,59 @@ def composed_store(
                  o_cols=o_cols,
                  stride_row=stride_row,
                  stride_col=stride_col)
+
+@triton.jit
+def composed_store(
+        regs0, regs1, regs2,
+        REG_ROWS  : tl.constexpr,
+        REG_COLS0 : tl.constexpr,
+        REG_COLS1 : tl.constexpr,
+        REG_COLS2 : tl.constexpr,
+        o_base,
+        o_start_row,
+        o_start_col,
+        o_rows,
+        o_cols,
+        stride_row,
+        stride_col,
+        # fp32 Out for an fp16/bf16 pointer. REBASE means o_base is the tensor
+        # base and elem_off (in elements of the storage dtype) is applied here.
+        # With FP32_OUT set, the pointer is retyped to fp32 BEFORE that offset,
+        # and the fp32 registers are stored unconverted. Both default off, so
+        # every other caller keeps passing an already-addressed, already-cast base.
+        FP32_OUT=0,
+        REBASE: tl.constexpr = False,
+        elem_off=0,
+):
+    if REBASE:
+        if o_base.type.element_ty != tl.float32 and FP32_OUT != 0:
+            _composed_store_at(regs0, regs1, regs2,
+                               REG_ROWS, REG_COLS0, REG_COLS1, REG_COLS2,
+                               o_base=o_base.to(tl.pointer_type(tl.float32), bitcast=True) + elem_off,
+                               o_start_row=o_start_row,
+                               o_start_col=o_start_col,
+                               o_rows=o_rows,
+                               o_cols=o_cols,
+                               stride_row=stride_row,
+                               stride_col=stride_col)
+        else:
+            c0, c1, c2 = composed_to(regs0, regs1, regs2, o_base.type.element_ty)
+            _composed_store_at(c0, c1, c2,
+                               REG_ROWS, REG_COLS0, REG_COLS1, REG_COLS2,
+                               o_base=o_base + elem_off,
+                               o_start_row=o_start_row,
+                               o_start_col=o_start_col,
+                               o_rows=o_rows,
+                               o_cols=o_cols,
+                               stride_row=stride_row,
+                               stride_col=stride_col)
+    else:
+        _composed_store_at(regs0, regs1, regs2,
+                           REG_ROWS, REG_COLS0, REG_COLS1, REG_COLS2,
+                           o_base=o_base,
+                           o_start_row=o_start_row,
+                           o_start_col=o_start_col,
+                           o_rows=o_rows,
+                           o_cols=o_cols,
+                           stride_row=stride_row,
+                           stride_col=stride_col)

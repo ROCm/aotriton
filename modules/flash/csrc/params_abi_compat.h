@@ -35,7 +35,7 @@
 // 0.13b tag field-for-field. There is no plan to reach further back.
 //
 // THE TWO FAMILIES HAVE INDEPENDENT LINEUPS, DELIBERATELY. Forward goes
-// 3 -> 4 -> 5 while backward goes 6 -> 7 -> 8; the numbers have never been in step and are not
+// 3 -> 4 -> 5 -> 6 while backward goes 6 -> 7 -> 8 -> 9; the numbers have never been in step and are not
 // meant to be, because the two structs change for unrelated reasons. Hence two
 // separate version lists rather than one shared constant -- a single "supported
 // version" would force a bump on the family that did not change.
@@ -67,8 +67,8 @@ namespace AOTRITON_NS::v3::flash::internal {
 // whatever feature prompted them stops paying off as they pile up -- nobody
 // recalls which Fedora or Firefox release a codename stands for either. The
 // current version is `attn_*_params::kVersion` and the old ones are numbers.
-#define AOTRITON_FLASH_FWD_LEGACY_VERSIONS(X) X(3) X(4)
-#define AOTRITON_FLASH_BWD_LEGACY_VERSIONS(X) X(6) X(7)
+#define AOTRITON_FLASH_FWD_LEGACY_VERSIONS(X) X(3) X(4) X(5)
+#define AOTRITON_FLASH_BWD_LEGACY_VERSIONS(X) X(6) X(7) X(8)
 
 // ---------------------------------------------------------------------------
 // Per-version params translation.
@@ -249,6 +249,21 @@ struct versioned_attn_bwd_params<7> {
 
   static bool well_formed(const versioned_attn_bwd_params<7>& old);
   static attn_bwd_params translate_to_current(const versioned_attn_bwd_params<7>& old);
+};
+
+// kVersion 5 (fwd) / 8 (bwd) laid the structs out exactly as today. kVersion 6
+// / 9 changed what Out may hold (fp32 for fp16/bf16 inputs), not the layout, so
+// these describe the current struct and translate to it unchanged.
+template<>
+struct versioned_attn_fwd_params<5> : attn_fwd_params {
+  static bool well_formed(const versioned_attn_fwd_params<5>&) { return true; }
+  static attn_fwd_params translate_to_current(const versioned_attn_fwd_params<5>& old) { return old; }
+};
+
+template<>
+struct versioned_attn_bwd_params<8> : attn_bwd_params {
+  static bool well_formed(const versioned_attn_bwd_params<8>&) { return true; }
+  static attn_bwd_params translate_to_current(const versioned_attn_bwd_params<8>& old) { return old; }
 };
 
 // Translate a kVersion 3 params object into the current one.

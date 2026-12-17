@@ -392,12 +392,42 @@ test_principal_diagonal() {
   // The current version is not translated; versions beyond it are not
   // described, which the dispatcher reports as kTooOld (the shims refuse
   // params_version > kVersion before ever calling it).
-  check(attn_fwd_params::kVersion == 5 && attn_bwd_params::kVersion == 8,
-        "kVersion is 5 (fwd) / 8 (bwd)");
+  check(attn_fwd_params::kVersion == 6 && attn_bwd_params::kVersion == 9,
+        "kVersion is 6 (fwd) / 9 (bwd)");
   check(translate_fwd_params(f4_as_current, 6, &fout) != TranslateStatus::kOk,
         "fwd: version 6 is not translated");
   check(translate_bwd_params(b7_as_current, 9, &bout) != TranslateStatus::kOk,
         "bwd: version 9 is not translated");
+}
+
+// kVersion 6 (fwd) / 9 (bwd): fp32 Out for fp16/bf16 inputs. Same layout as
+// 5 / 8, so those translate unchanged, bit 18 included.
+void
+test_fp32_out_bump() {
+  attn_fwd_params f5;
+  f5.varlen_bits = kCompact;
+  f5.varlen_bits.principal_diagonal_choice = VarlenPrincipalDiagonal::BOTTOM_RIGHT;
+  f5.window_left = -3;
+  f5.Max_seqlen_q = 17;
+  f5.Out = T4(1, {2, 3, 17, 64}, {3264, 1088, 64, 1}, AOTRITON_NS::kFloat32);
+  attn_fwd_params fout;
+  check(translate_fwd_params(f5, 5, &fout) == TranslateStatus::kOk,
+        "fwd: version 5 translates");
+  check(varlen_to_wire(fout.varlen_bits) == varlen_to_wire(f5.varlen_bits)
+        && fout.window_left == -3 && fout.Max_seqlen_q == 17
+        && fout.Out.dtype() == AOTRITON_NS::kFloat32 && fout.Out.stride(1) == 1088,
+        "fwd v5: fields, bit 18 and Out survive unchanged");
+
+  attn_bwd_params b8;
+  b8.varlen_bits = kCompact;
+  b8.varlen_bits.principal_diagonal_choice = VarlenPrincipalDiagonal::BOTTOM_RIGHT;
+  b8.window_right = 4;
+  attn_bwd_params bout;
+  check(translate_bwd_params(b8, 8, &bout) == TranslateStatus::kOk,
+        "bwd: version 8 translates");
+  check(varlen_to_wire(bout.varlen_bits) == varlen_to_wire(b8.varlen_bits)
+        && bout.window_right == 4,
+        "bwd v8: fields and bit 18 survive unchanged");
 }
 
 // PR #222 review: the shim keyed Max_seqlen off tensor presence, so a THD side
@@ -734,6 +764,7 @@ main() {
   test_legacy_quirks();
   test_version_translation();
   test_principal_diagonal();
+  test_fp32_out_bump();
   test_max_seqlen_source();
   test_bits_validation();
   test_extent_validation();

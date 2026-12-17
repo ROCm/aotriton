@@ -165,6 +165,36 @@ attn_bwd(const attn_bwd_params& in,
     if (hdim_rounded > 0)
       hdim_rounded = bit_ceil(hdim_rounded);
   }
+  // DO is loaded as-is by the dK/dV/dQ kernels, which take its dtype for the
+  // input dtype. A caller holding an fp32 dO (e.g. from an fp32 Out) casts it.
+  if (in.DO.dtype() != in.Q.dtype()) {
+    AOTRITON_LOG(LOG_ERROR,
+                 "v3::flash::attn_bwd: DO dtype %d differs from Q dtype %d -- refusing to launch",
+                 int(in.DO.dtype()), int(in.Q.dtype()));
+    return hipErrorInvalidValue;
+  }
+  // fp32 Out for fp16/bf16 inputs. Of the split kernels only bwd_preprocess
+  // reads Out, and FP32_OUT selects its variant; Out is relabeled as Q's dtype
+  // as in attn_fwd. The fused and aiter backends compute Delta from a Q-typed
+  // Out, so they are routed around. A FlyDSL backward built for fp32 Out is
+  // future work: flyc is accepted here only because its kernels do not read
+  // Out, not because a FlyDSL fp32-Out variant exists.
+  const bool fp32_out = in.Out.dtype() == DType::kFloat32 && in.Q.dtype() != DType::kFloat32;
+  const T4 out = fp32_out
+      ? T4(reinterpret_cast<intptr_t>(in.Out.data_ptr()), in.Out.sizes(), in.Out.strides(), in.Q.dtype())
+      : in.Out;
+  auto takes_fp32_out = [](int backend) {
+    return backend == OpAttnBwdContext::kMetro_TritonSplit ||
+           backend == OpAttnBwdContext::kMetro_Flyc;
+  };
+  if (fp32_out && options && options->force_backend_index >= 0 &&
+      !takes_fp32_out(options->force_backend_index)) {
+    AOTRITON_LOG(LOG_ERROR,
+                 "v3::flash::attn_bwd: fp32 Out is not supported by forced backend %d "
+                 "-- refusing to launch",
+                 int(options->force_backend_index));
+    return hipErrorInvalidValue;
+  }
   LazyTensorInternal<2> lazy_delta(in.D);
   LazyTensorInternal<4> lazy_dq_acc(in.DQ_ACC);
   OpAttnBwdParams params = {
@@ -173,7 +203,7 @@ attn_bwd(const attn_bwd_params& in,
     .V = &in.V,
     .B = &in.B,
     .sm_scale = in.Sm_scale,
-    .Out = &in.Out,
+    .Out = &out,
     .DO = &in.DO,
     .DK = &in.DK,
     .DV = &in.DV,
@@ -206,6 +236,7 @@ attn_bwd(const attn_bwd_params& in,
     .CAUSAL_TYPE = in.causal_type,
     .ENABLE_DROPOUT = in.dropout_p > 0.0,
     .PADDED_HEAD = (hdim_qk != hdim_rounded || hdim_vo != hdim_rounded),
+    .FP32_OUT = fp32_out,
     .BIAS_TYPE = static_cast<int8_t>(bool(in.B) ? 1 : 0),
   };
   OpAttnBwdContext context;
@@ -229,6 +260,9 @@ attn_bwd(const attn_bwd_params& in,
     err = context.lookup_optimal(gpu);
     if (err != hipSuccess) {
       return err;
+    }
+    if (fp32_out && !takes_fp32_out(context.backend_index)) {
+      context.backend_index = OpAttnBwdContext::BackendEnum::kMetro_TritonSplit;
     }
   }
   AOTRITON_LOG(LOG_DEBUG, "v3::flash::attn_bwd context.backend_index = %d", static_cast<int>(context.backend_index));
