@@ -75,7 +75,8 @@ def test_follows_a_new_origin_at_the_same_tag(tmp_path, checkout):
 def _tripwire(llvm_pin, flydsl):
     """Run the AOTRITON_FLYDSL_PEP508 validation and the tripwire of CMakeLists.txt."""
     text = (ROOT / 'CMakeLists.txt').read_text()
-    validation = (re.search(r'^function\(aotriton_local_wheel.*?^endfunction\(\)\n', text, re.S | re.M).group(0)
+    validation = (re.search(r'^function\(aotriton_url_decode.*?^endfunction\(\)\n', text, re.S | re.M).group(0)
+                  + re.search(r'^function\(aotriton_local_wheel.*?^endfunction\(\)\n', text, re.S | re.M).group(0)
                   + re.search(r'^set\(AOTRITON_FLYDSL_LOCAL_WHEEL.*?^endif\(\)\n', text, re.S | re.M).group(0))
     tripwire = re.search(r'^if\(FLYDSL_LLVM_PIN AND NOT AOTRITON_NOIMAGE_MODE.*?^endif\(\)\n', text, re.S | re.M).group(0)
     with tempfile.NamedTemporaryFile('w', suffix='.cmake') as script:
@@ -153,7 +154,7 @@ def _function(name):
 ])
 def test_aotriton_local_wheel(requirement, expected):
     with tempfile.NamedTemporaryFile('w', suffix='.cmake') as script:
-        script.write(f'{_function("aotriton_local_wheel")}\n'
+        script.write(f'{_function("aotriton_url_decode")}\n{_function("aotriton_local_wheel")}\n'
                      f'aotriton_local_wheel([==[{requirement}]==] OUT)\nmessage("[[${{OUT}}]]")\n')
         script.flush()
         r = subprocess.run(['cmake', '-P', script.name], capture_output=True, text=True)
@@ -193,7 +194,7 @@ def test_rebuilding_a_local_wheel_reruns_pip(tmp_path, requirement_of):
     src.mkdir()
     (src / 'CMakeLists.txt').write_text(
         'cmake_minimum_required(VERSION 3.20)\nproject(t NONE)\nset(VENV_REL_PYTHON bin/python)\n'
-        f'{_function("aotriton_local_wheel")}\n{_function("aotriton_pip_install_pep508")}\n'
+        f'{_function("aotriton_url_decode")}\n{_function("aotriton_local_wheel")}\n{_function("aotriton_pip_install_pep508")}\n'
         f'aotriton_pip_install_pep508(OUTPUT "${{CMAKE_BINARY_DIR}}/out.stamp" VENV "{tmp_path}/venv"\n'
         f'  REQUIREMENT [==[{requirement_of(wheel)}]==] PIP_ARGS --force-reinstall STAMP "${{CMAKE_BINARY_DIR}}/req.txt")\n'
         'add_custom_target(install_all ALL DEPENDS "${CMAKE_BINARY_DIR}/out.stamp")\n')
@@ -212,3 +213,89 @@ def test_rebuilding_a_local_wheel_reruns_pip(tmp_path, requirement_of):
     assert pip_runs() == 2
     assert 'force-reinstall' in log.read_text().splitlines()[-1] and str(wheel) in log.read_text().splitlines()[-1]
     assert pip_runs() == 2
+
+
+# --- percent-encoded file URIs, as Path.as_uri() writes them ---
+
+def _cmake_eval(text):
+    with tempfile.NamedTemporaryFile('w', suffix='.cmake') as script:
+        script.write(text)
+        script.flush()
+        r = subprocess.run(['cmake', '-P', script.name], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return r.stderr.strip()
+
+
+@pytest.mark.parametrize('encoded, decoded', [
+    ('a%2Bb', 'a+b'), ('a%2bb', 'a+b'), ('my%20wheels', 'my wheels'), ('x%23y', 'x#y'),
+    ('%C3%A9', 'é'), ('%2541', '%41'), ('plain', 'plain'), ('100%', '100%'),
+])
+def test_aotriton_url_decode(encoded, decoded):
+    out = _cmake_eval(f'{_function("aotriton_url_decode")}\naotriton_url_decode([==[{encoded}]==] OUT)\nmessage("[[${{OUT}}]]")\n')
+    assert out == f'[[{decoded}]]'
+
+
+def test_a_wheel_uri_from_path_as_uri_is_found(tmp_path):
+    wheel = tmp_path / 'my wheels' / 'flydsl-0.4.2+git01234567-cp312-cp312-manylinux_2_28_x86_64.whl'
+    wheel.parent.mkdir()
+    wheel.write_text('')
+    uri = wheel.as_uri()
+    assert '%2B' in uri and '%20' in uri
+    r = _tripwire(PIN, f'flydsl @ {uri} ; python_version >= "3.12"')
+    assert r.returncode == 0, r.stderr
+
+
+# --- the install step for a local wheel, as Triton calls it (no extra pip arguments) ---
+
+def test_a_rebuilt_triton_wheel_is_reinstalled_by_force(tmp_path):
+    wheel = tmp_path / 'triton.whl'
+    wheel.write_text('v1')
+    log = tmp_path / 'pip.log'
+    python = tmp_path / 'venv' / 'bin' / 'python'
+    python.parent.mkdir(parents=True)
+    python.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+    python.chmod(0o755)
+    src = tmp_path / 'src'
+    src.mkdir()
+    (src / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.20)\nproject(t NONE)\nset(VENV_REL_PYTHON bin/python)\n'
+        f'{_function("aotriton_local_wheel")}\n{_function("aotriton_url_decode")}\n{_function("aotriton_pip_install_pep508")}\n'
+        f'aotriton_pip_install_pep508(OUTPUT "${{CMAKE_BINARY_DIR}}/a.stamp" VENV "{tmp_path}/venv"\n'
+        f'  REQUIREMENT [==[{wheel}]==] STAMP "${{CMAKE_BINARY_DIR}}/a.txt")\n'
+        f'aotriton_pip_install_pep508(OUTPUT "${{CMAKE_BINARY_DIR}}/b.stamp" VENV "{tmp_path}/venv"\n'
+        '  REQUIREMENT "triton==3.9.0" STAMP "${CMAKE_BINARY_DIR}/b.txt")\n'
+        'add_custom_target(all_ ALL DEPENDS "${CMAKE_BINARY_DIR}/a.stamp" "${CMAKE_BINARY_DIR}/b.stamp")\n')
+    build = tmp_path / 'build'
+    subprocess.run(['cmake', '-S', str(src), '-B', str(build), '-G', 'Ninja' if shutil.which('ninja') else 'Unix Makefiles'],
+                   check=True, capture_output=True)
+    subprocess.run(['cmake', '--build', str(build)], check=True, capture_output=True)
+    runs = {line.split()[-1]: line for line in log.read_text().splitlines()}
+    assert '--force-reinstall' in runs[str(wheel)]                  # a local wheel: forced
+    assert '--force-reinstall' not in runs['triton==3.9.0']         # an index requirement: not
+
+
+# --- a pin file is a configure dependency ---
+
+def test_editing_a_pin_file_reconfigures(tmp_path):
+    pin = tmp_path / 'pin.txt'
+    pin.write_text('triton==3.9.0\n')
+    python = tmp_path / 'venv' / 'bin' / 'python'
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\ncat "$5"\n')            # `-m aotriton.altwheel pin --file F ...`: print the file
+    python.chmod(0o755)
+    src = tmp_path / 'src'
+    src.mkdir()
+    (src / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.20)\nproject(t NONE)\n'
+        f'set(VENV_DIR "{tmp_path}/venv")\nset(VENV_BIN_PYTHON "{python}")\n'
+        f'{_function("aotriton_pin_field")}\n'
+        f'aotriton_pin_field("{pin}" requirement REQ)\nfile(WRITE "${{CMAKE_BINARY_DIR}}/seen.txt" "${{REQ}}")\n'
+        'add_custom_target(noop ALL)\n')
+    build = tmp_path / 'build'
+    generator = 'Ninja' if shutil.which('ninja') else 'Unix Makefiles'
+    subprocess.run(['cmake', '-S', str(src), '-B', str(build), '-G', generator], check=True, capture_output=True)
+    assert (build / 'seen.txt').read_text().strip() == 'triton==3.9.0'
+    time.sleep(1.1)
+    pin.write_text('triton==3.10.0\n')
+    subprocess.run(['cmake', '--build', str(build)], check=True, capture_output=True)        # no explicit configure
+    assert (build / 'seen.txt').read_text().strip() == 'triton==3.10.0'

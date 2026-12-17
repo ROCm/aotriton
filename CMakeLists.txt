@@ -214,18 +214,34 @@ endif()
 # requirement. Validate the file before the venv is built, not four minutes into
 # ninja. The ABI-tag check needs VENV_BIN_PYTHON and so lives with the rest of the
 # flydsl handling further down.
+# Percent-decode TEXT (a file URI's path): "%2B" -> "+", "%20" -> " ", "%C3%A9" -> its UTF-8
+# bytes. "%25" last, so that "%2541" is "%41" and not decoded twice.
+function(aotriton_url_decode TEXT OUT)
+  string(REGEX MATCHALL "%[0-9A-Fa-f][0-9A-Fa-f]" _escapes "${TEXT}")
+  list(REMOVE_DUPLICATES _escapes)
+  foreach(_escape IN LISTS _escapes)
+    if(NOT _escape STREQUAL "%25")
+      string(SUBSTRING "${_escape}" 1 2 _hex)
+      math(EXPR _code "0x${_hex}")
+      string(ASCII ${_code} _char)
+      string(REPLACE "${_escape}" "${_char}" TEXT "${TEXT}")
+    endif()
+  endforeach()
+  string(REPLACE "%25" "%" TEXT "${TEXT}")
+  set(${OUT} "${TEXT}" PARENT_SCOPE)
+endfunction()
+
 # The local wheel file a requirement names: the requirement itself if it is an absolute path
 # ending in .whl (a path may hold spaces or '@'), or the path of a `name @ file:///<path>.whl`
-# direct reference, with an optional `; marker` after it. Empty for anything else. The file
-# need not exist.
+# direct reference (its path percent-encoded, as a URI), with an optional `; marker` after it.
+# Empty for anything else. The file need not exist.
 function(aotriton_local_wheel REQUIREMENT OUT)
   set(_path "")
   cmake_path(IS_ABSOLUTE REQUIREMENT _is_absolute)
   if(_is_absolute AND REQUIREMENT MATCHES "\\.whl$")
     set(_path "${REQUIREMENT}")
   elseif(REQUIREMENT MATCHES "@ *file://(/[^ ;]*\\.whl) *(;.*)?$")
-    set(_path "${CMAKE_MATCH_1}")
-    string(REPLACE "%20" " " _path "${_path}")
+    aotriton_url_decode("${CMAKE_MATCH_1}" _path)
   endif()
   set(${OUT} "${_path}" PARENT_SCOPE)
 endfunction()
@@ -477,15 +493,20 @@ function(aotriton_pip_install_pep508)
   endif()
   # A wheel file built in place keeps the requirement string (and so the stamp) the same:
   # depend on the file too, so rebuilding it reruns pip.
+  # pip keeps an installed wheel of the same version, so a rebuilt one is reinstalled by force.
   set(_depends "${_arg_STAMP}")
+  set(_pip_args ${_arg_PIP_ARGS})
   aotriton_local_wheel("${_arg_REQUIREMENT}" _local_wheel)
   if(_local_wheel)
     list(APPEND _depends "${_local_wheel}")
+    if(NOT "--force-reinstall" IN_LIST _pip_args)
+      list(APPEND _pip_args --force-reinstall)
+    endif()
   endif()
   # Quoted and VERBATIM: a requirement may contain '>', ';' or spaces.
   # The touch keeps the output newer than the stamp when pip has nothing to do.
   add_custom_command(OUTPUT "${_arg_OUTPUT}"
-    COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${_arg_VENV} "${_arg_VENV}/${VENV_REL_PYTHON}" -m pip install ${_arg_PIP_ARGS} "${_arg_REQUIREMENT}"
+    COMMAND ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${_arg_VENV} "${_arg_VENV}/${VENV_REL_PYTHON}" -m pip install ${_pip_args} "${_arg_REQUIREMENT}"
     COMMAND ${CMAKE_COMMAND} -E touch "${_arg_OUTPUT}"
     DEPENDS ${_depends}
     VERBATIM
