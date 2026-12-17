@@ -20,7 +20,7 @@ import yaml
 
 from aotriton import altwheel
 
-ROOT = Path(altwheel.__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]       # the checkout: aotriton may be installed elsewhere
 CI = ROOT / '.ci'
 SHA = '0123456789abcdef0123456789abcdef01234567'
 SHA2 = '4280ed1150881bab98c4ecb3e5becb1b3c70fabe'
@@ -171,13 +171,26 @@ def test_resolve(host, tmp_path):
     r = host(f'altwheel_resolve_config {src} {out} {wheels} /cache/wheels 3.12')
     assert r.returncode == 0, r.stderr
     doc = yaml.safe_load(out.read_text())
-    assert doc['venvs'] == {'default': f'triton @ file:///cache/wheels/{a}',
-                            'fork': f'triton @ file:///cache/wheels/{b}',
+    # a real file URI: the '+' of a local version is %2B
+    assert doc['venvs'] == {'default': f'triton @ file:///cache/wheels/{a.replace("+", "%2B")}',
+                            'fork': f'triton @ file:///cache/wheels/{b.replace("+", "%2B")}',
                             'idx': f'triton @ file:///cache/wheels/{idx}'}
     assert doc['rules'] == [{'matches': {'arch': 'gfx1100'}, 'venv': 'fork'}]
     # and the CMake/codegen reader takes exactly that
     entries = altwheel.parse_venvs(doc)
     assert {k: v.mode for k, v in entries.items()} == dict.fromkeys(doc['venvs'], 'requirement')
+
+
+def test_resolve_writes_valid_file_uris_for_awkward_paths(host, tmp_path):
+    wheels = tmp_path / 'wheels'
+    name = _wheel(wheels, whl(SHA))
+    src = _write(tmp_path, {'default': ENTRIES['git']})
+    out = tmp_path / 'resolved.yaml'
+    r = host(f"altwheel_resolve_config {src} {out} {wheels} '/cache/my wheels#1' 3.12")
+    assert r.returncode == 0, r.stderr
+    url = yaml.safe_load(out.read_text())['venvs']['default']
+    assert url == f'triton @ file:///cache/my%20wheels%231/{name.replace("+", "%2B")}'
+    assert altwheel.parse_venvs(yaml.safe_load(out.read_text()))['default'].mode == 'requirement'
 
 
 @pytest.mark.parametrize('args, message', [

@@ -302,7 +302,8 @@ def resolve_source(d, wheel_dir, container_wheel_dir, pyver) -> dict:
         if not wheel:
             what = f'commit {entry.commit[:8]}' if entry.commit else f'requirement {entry.requirement}'
             raise ValueError(f'no wheel found for altwheel venv {key!r} ({what}, python {pyver}) in {wheel_dir}')
-        d['venvs'][key] = f'triton @ file://{container_wheel_dir.rstrip("/")}/{Path(wheel).name}'
+        # as_uri(): a path with a space, '#' or '+' is not a valid URL written bare
+        d['venvs'][key] = f'triton @ {(Path(container_wheel_dir) / Path(wheel).name).as_uri()}'
     return d
 
 
@@ -337,7 +338,8 @@ def _pin(a):
     values = {'requirement': text, 'pip': text}
     if git is not None:
         values |= {'origin': git.origin, 'ref': git.ref, 'sha': git.sha or '', 'commit': git.sha or git.ref,
-                   'pip': f'{git.name} @ git+{git.origin}@{git.sha or git.ref}'}
+                   # only the URL's revision changes: extras and a marker stay
+                   'pip': text.replace(req.url, f'git+{git.origin}@{git.sha or git.ref}', 1)}
     return ''.join(f'{values[f]}\n' for f in a.field)
 
 

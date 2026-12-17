@@ -237,7 +237,7 @@ def _script(*args, no_packages=False):
     """The CLI the way a build host runs it: a plain file, no aotriton importable; with
     no_packages, on a host that has neither packaging nor PyYAML."""
     import os
-    path = Path(altwheel.__file__)
+    path = Path(__file__).resolve().parents[1] / 'altwheel.py'      # the checkout's file, as a host runs it
     cmd = ([sys.executable, '-c', _NO_PACKAGES, str(path.parent), str(path)] if no_packages
            else [sys.executable, str(path)])
     return subprocess.run([*cmd, *map(str, args)], capture_output=True, text=True, cwd='/',
@@ -254,6 +254,10 @@ def test_pin_command(tmp_path, no_packages):
     # `pip` ignores the #sha1 fragment, so the requirement for it carries the commit as its ref
     assert _script('pin', req, '--field', 'pip', **kw).stdout == f'triton @ git+{GH}@{SHA}\n'
     assert _script('pin', 'triton==3.9.0', '--field', 'pip', **kw).stdout == 'triton==3.9.0\n'
+    # only the URL's revision changes: extras and the marker stay
+    marked = f'triton[extra] @ git+{GH}@aotriton-hyperjump#{SHA} ; python_version >= "3.10"'
+    assert _script('pin', marked, '--field', 'pip', **kw).stdout == \
+        f'triton[extra] @ git+{GH}@{SHA} ; python_version >= "3.10"\n'
     assert _script('pin', req, '--is_git', **kw).returncode == 0
     assert _script('pin', 'triton==3.9.0', '--is_git', **kw).returncode == 1
     assert _script('pin', 'triton==3.9.0', **kw).returncode == 0                   # validates only
