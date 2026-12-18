@@ -33,6 +33,8 @@ inline bool fd_is_valid(fd_t fd) {
 }
 
 fd_t fd_open(const std::filesystem::path& pathname);
+// Win32 error code from the most recent fd_open failure on this thread.
+unsigned long fd_open_last_error();
 #else
 using fd_t = int;
 
