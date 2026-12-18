@@ -45,6 +45,9 @@ FLYC = os.path.dirname(os.path.dirname(HERE))
 # The ladders: the forward's and dQ's, and dK/dV's (which adds 320 and 448).
 HEAD_DIMS = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 384, 512)
 DKDV_HEAD_DIMS = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512)
+# The sequence lengths a build is planned for: long enough that no per-call
+# rule for short sequences applies, so each entry is its functional's own build.
+PLAN_SEQLEN = 8192
 
 # (name, causal_type, bias, dropout, padded): the features that change a build.
 FEATURES = (
@@ -125,7 +128,9 @@ DQ_KNOB_ARMS = tuple((hd, ct, ov) for hd in HEAD_DIMS for ov in (_PF, _KT, {**_P
     (128, 1, {'lpt_tile_order': False}),
     (128, 0, {'kv_addr_hoist': True}),
     (512, 1, {'kv_addr_hoist': False}),
-    (512, 0, {'sched_strategy': ''}),
+    (512, 0, {'sched_strategy': 'max-memory-clause'}),
+    (128, 0, {'tile_fastest_kv_bytes': 0}),
+    (512, 1, {'tile_fastest_kv_bytes': -1}),
     (64, 0, {'block_n': 16}),
     (128, 0, {'num_waves': 4}),
     (384, 0, {'shards': 2, 'num_waves': 8}),
@@ -157,6 +162,9 @@ DKDV_KNOB_ARMS = (
     (256, 0, {'contraction_shards': 2}),
     (192, 0, {'split_head_dim': False}),
     (512, 1, {'lpt_tile_order': True}),
+    (192, 0, {'q_prefetch_dist': 1}),
+    (384, 1, {'q_prefetch_dist': 0, 'waves_per_eu': 0}),
+    (128, 0, {'waves_per_eu': 8}),
 )
 
 KERNELS = ('fwd', 'dq', 'dkdv')
@@ -231,7 +239,15 @@ def run_one(flyc, b):
                              causal_type=b['causal_type'],
                              bias=b['bias'],
                              dropout=b['dropout'])
-    meta, knobs = dispatcher.plan('gfx1201', meta, overrides=b.get('overrides') or None)
+    # Planned for long sequences (`PLAN_SEQLEN`), whatever length the launch
+    # below has. An older tree's `plan` may take no runtime values.
+    import inspect
+    runtime = dict(max_seqlen_q=PLAN_SEQLEN, max_seqlen_k=PLAN_SEQLEN)
+    takes = inspect.signature(dispatcher.plan).parameters
+    meta, knobs = dispatcher.plan('gfx1201',
+                                  meta,
+                                  overrides=b.get('overrides') or None,
+                                  **{k: v for k, v in runtime.items() if k in takes})
     fn = dispatcher.builder('gfx1201', meta, knobs)
     dt = torch.bfloat16 if b['dtype'] == 'bf16' else torch.float16
     s = 64

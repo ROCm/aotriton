@@ -38,7 +38,8 @@ f32 per thread, not a WMMA map), the Q-block runner and the schedule.
 Distance 0, one buffer, every iteration masked: the loop has one body. This
 body is the kernel with `split_head_dim` off. Knobs: `block_m` (16 or 32: Q
 sub-tiles per block), `num_waves`, `transposed_source`, `addr_hoist`,
-`sched_strategy`, `fp_mode`, `lpt_tile_order`.
+`sched_strategy`, `waves_per_eu`, `fp_mode`, `lpt_tile_order`
+(`q_prefetch_dist` is the team body's).
 
 This file is also the dK/dV kernel's entry: `build_dkdv_module_primary` builds
 the body `tuning_dkdv.body` selects, this one or `dkdv_team.py` (under
@@ -91,6 +92,7 @@ class DkdvNarrowTraits:
     block_m: int             # Q rows per block: block_m / 16 sub-tiles
     num_waves: int           # one per 16 KV rows
     transposed: str          # Q^T / dO^T source: "tile" or "derived"
+    waves_per_eu: int        # 0: the compiler's occupancy
     addr_hoist: bool
     lpt_tile_order: bool
     fp_mode: str
@@ -158,6 +160,7 @@ def dkdv_narrow_traits(meta, knobs):
     assert not knobs.split_head_dim, "split_head_dim: the team body, not the narrow one"
     assert knobs.contraction_shards == 1, knobs.contraction_shards
     assert knobs.transposed_source in ("tile", "derived"), knobs.transposed_source
+    assert knobs.q_prefetch_dist == 0, f"q_prefetch_dist {knobs.q_prefetch_dist}: the team body only"
     assert hd % 16 == 0 and hd > 0 and hdv % 16 == 0 and hdv > 0, (hd, hdv)
     assert knobs.block_m % MMA == 0 and knobs.block_m > 0, knobs.block_m
     assert knobs.num_waves >= 1, knobs.num_waves
@@ -173,6 +176,7 @@ def dkdv_narrow_traits(meta, knobs):
                             block_m=knobs.block_m,
                             num_waves=knobs.num_waves,
                             transposed=knobs.transposed_source,
+                            waves_per_eu=knobs.waves_per_eu,
                             addr_hoist=bool(knobs.addr_hoist),
                             lpt_tile_order=bool(knobs.lpt_tile_order),
                             fp_mode=knobs.fp_mode,
@@ -272,7 +276,8 @@ def build_dkdv_narrow_module_primary(meta, knobs):
         do_ptr = utils.pointer_to_llvm_ptr(DO)
         do_ptr_i64 = fx.as_ir_value(fx.Int64(fx.ptrtoint(DO)))
         if const_expr(tr.bias):
-            ctx.b_ptr = utils.pointer_to_llvm_ptr(B)
+            # The bias is read by `global_load_tr_b128` (`softmax_bwd._bias_tr`).
+            ctx.b_ptr_i64 = fx.as_ir_value(fx.Int64(fx.ptrtoint(B)))
         dk_ptr = utils.pointer_to_llvm_ptr(DK)
         dv_ptr = utils.pointer_to_llvm_ptr(DV)
         l_ptr = utils.pointer_to_llvm_ptr(LSE)
@@ -350,8 +355,8 @@ def build_dkdv_narrow_module_primary(meta, knobs):
         ctx.sm_log2e = fastmath.mul(sm_scale, fx.Float32(softmax_bwd.LOG2E))
 
         # Padded head: a column is valid iff < hdim. Unpadded builds emit no masking.
-        qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
-        vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
+        qk_cols = utils.HeadCols(hdim_qk, active=tr.padded, elem_dtype=elem)
+        vo_cols = utils.HeadCols(hdim_vo, active=tr.padded, elem_dtype=elem)
 
         # K, V, dK, dV: this KV head's.
         _addr_kw_k = dict(seqlen_k=seqlen_k_v, seq_last=k_seq_last, hoist=tr.addr_hoist, clamp=True)
@@ -382,19 +387,6 @@ def build_dkdv_narrow_module_primary(meta, knobs):
         def fetch_v(row, col):
             return tensor_io.load_vec(v_ptr, v_tile_base, v_toff(row, col), 8, elem)
 
-        # ---- K and V: resident B packs, read as the forward reads Q ----
-        # The Index-typed row for the bound, once (an early i32 copy measured 6%).
-        _kv_in, _kv_safe = k_ap.rows.gate(ctx.kv_row, kv_row_in_tile)
-        k_packs = flex_gemm.resident_row(s_gemm, k_ap, fetch_k, _kv_in, _kv_safe, k_cols)
-        v_packs = flex_gemm.resident_row(dp_gemm, v_ap, fetch_v, _kv_in, _kv_safe, v_cols)
-
-        # ---- Q and dO: staging plans (transposed: which 16x16 block a wave loads) ----
-        if const_expr(tr.transposed == "tile"):
-            qt_plan = gemm_load_plan(dk_gemm, lanes=lanes, wave=wave_id)
-            dot_plan = gemm_load_plan(dv_gemm, lanes=lanes, wave=wave_id)
-        q_plan = gemm_load_plan(s_gemm, tid)
-        do_plan = gemm_load_plan(dp_gemm, tid)
-
         # ---- the band, and the visited Q-block range ----
         if const_expr(tr.causal):
             # Resolved per sequence (causal sentinels, VarlenBits bit 18
@@ -422,10 +414,27 @@ def build_dkdv_narrow_module_primary(meta, knobs):
                                                  _alive)
         _n_blocks_i32 = _regions.n_left + _regions.n_full + _regions.n_right
         _first_row_i32 = _regions.left_col0
+        # The range comes before K and V: a KV block no query row sees (above
+        # the band when Sk > Sq, left of a window, an empty sequence) loads
+        # neither, and stores its dK = dV = 0.
+        _sees_q = _n_blocks_i32 > fx.Int32(0)
         # Clamped only against a zero divisor; with no block the loop has no trip.
         _nb_safe_i32 = common_utils.smax(_n_blocks_i32, fx.Int32(1))
         # The GQA group folds into the loop index: one division, one scf.for.
         _total_i32 = group_i32 * _n_blocks_i32
+
+        # ---- K and V: resident B packs, read as the forward reads Q ----
+        # The Index-typed row for the bound, once (an early i32 copy measured 6%).
+        _kv_in, _kv_safe = flex_gemm.gate_live(k_ap.rows.gate(ctx.kv_row, kv_row_in_tile), _sees_q)
+        k_packs = flex_gemm.resident_row(s_gemm, k_ap, fetch_k, _kv_in, _kv_safe, k_cols)
+        v_packs = flex_gemm.resident_row(dp_gemm, v_ap, fetch_v, _kv_in, _kv_safe, v_cols)
+
+        # ---- Q and dO: staging plans (transposed: which 16x16 block a wave loads) ----
+        if const_expr(tr.transposed == "tile"):
+            qt_plan = gemm_load_plan(dk_gemm, lanes=lanes, wave=wave_id)
+            dot_plan = gemm_load_plan(dv_gemm, lanes=lanes, wave=wave_id)
+        q_plan = gemm_load_plan(s_gemm, tid)
+        do_plan = gemm_load_plan(dp_gemm, tid)
 
         # Dropout: the Triton kernels' stream; the plane moves with the query head.
         if const_expr(tr.dropout):
@@ -659,7 +668,9 @@ def build_dkdv_narrow_module_primary(meta, knobs):
                                    stride_b_batch,
                                    stride_b_head,
                                    stride_b_seq_q,
-                                   value_attrs=fmha.kernel_attrs(tr.block_size, sched_strategy=tr.sched_strategy))
+                                   value_attrs=fmha.kernel_attrs(tr.block_size,
+                                                                 waves_per_eu=tr.waves_per_eu,
+                                                                 sched_strategy=tr.sched_strategy))
         launcher.launch(grid=(num_kv_tiles, fx.Index(num_head_k), nseq_idx),
                         block=(tr.block_size, 1, 1),
                         stream=stream)

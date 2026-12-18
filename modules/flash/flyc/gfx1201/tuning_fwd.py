@@ -32,6 +32,8 @@ from dataclasses import dataclass, replace
 
 from fmha_knobs import knobs_of, pinned
 from fmha_meta import FmhaInputMetadata
+import ati_bootstrap  # noqa: F401  (aotriton from this checkout)
+import aotriton.template_instantiation as ati
 from .knobs import FmhaKnobs
 
 # ---------------------------------------------------------------------------
@@ -117,6 +119,26 @@ _ROWS_PER_Q_TILE = 16
 # no longer fits; 8 is 92.5/92.0 against 84.4/81.2 TFLOPS non-causal/causal.
 # 48/80/96/160 were swept at the same time and are unchanged; 192 is already
 # at its optimum.
+#
+# Re-swept on the layout-API bodies, tile-fastest (B2 H32 S8192 bf16,
+# 0.4.2, interleaved medians, non-causal/causal TFLOPS). With the K/V re-reads
+# served by the cache, BLOCK_M no longer buys bandwidth, and no entry moved:
+#
+#   hd   (shards, BLOCK_M): TFLOPS
+#    64  (1, 256) 88.5/82.6   (1, 128) 88.3/84.0
+#    96  (1, 256) 97.1/91.1   (1, 128) 94.1/88.7
+#   128  (1, 128) 97.4/92.2   (1, 256) 80.0/79.8   (1, 64) 88.3/84.4
+#   192  (1, 128) 98.1/93.0   (1, 256) 98.3/92.6
+#   256  (1, 256) 95.0/90.9   (1, 128) 35.7/46.8
+#   384  (2, 64)  77.0/75.6   (2, 96) 78.9/75.1   (3, 64) 63.5/61.8   (4, 48) 64.8/63.2
+#   512  (4, 32)  54.0/54.2   (4, 64) 53.3/53.4   (4, 48) 45.9/36.6   (2, 64) 30.8/29.6
+#
+# hd 512 at (4, 48) and (4, 64) fit LDS only since the S reduction's scratch
+# may alias K (`fwd_sharded.py`); (4, 64) spills nothing where (4, 32) spills
+# 24 VGPRs, and is no faster: hd 512 is bound by the per-tile barriers and the
+# shards' duplicated softmax, not by spills or bandwidth. On FlyDSL 0.5.4 it
+# is 53.6/60.0 against 56.2/50.1 at (4, 32): revisit at the pin bump. More V
+# passes (`vo_chunks` 4 at hd 512, 2 at hd 384) cost 8-20%: two barriers each.
 _SHARDS_BY_HEAD_DIM = {224: 1, 256: 1, 384: 2}
 _Q_TILES_BY_HEAD_DIM = {48: 8, 64: 16, 80: 16, 96: 16, 128: 8, 160: 16, 192: 8, 224: 16, 256: 16, 384: 4, 512: 2}
 
@@ -152,6 +174,143 @@ _DIST0_BLOCK_M_BY_HEAD_DIM = {224: 64}
 # it requires NUM_S_VALS == 16, i.e. BLOCK_N == 32. Widening it would mean
 # rewriting that unroll (planned for the interval-decomposition work).
 _DIST0_BLOCK_N_BY_HEAD_DIM_NONCAUSAL = {16: 128, 32: 64}
+
+
+# Which blocks run side by side (`tile_fastest_kv_bytes`, `utils.grid_q_tile`).
+# The launch grid is head-fastest, so the blocks resident at once are Q tiles of
+# *different* heads, each streaming its own K and V. Where those do not fit the
+# cache, every block reads every KV tile from DRAM: at S8192, TFLOPS / BLOCK_M
+# (flops per K/V byte) put hd 384 (BLOCK_M 64, 41.0 TFLOPS) and 512 (BLOCK_M 32,
+# 21.0) both at ~650 GB/s, the card's DRAM bandwidth. Renumbering the grid so
+# consecutive blocks are Q tiles of one head lets them share each KV tile
+# through the cache. Interleaved medians, B2 H32 S8192 bf16, 0.4.2,
+# head-fastest -> tile-fastest:
+#
+#   hd   non-causal      causal        |  hd   non-causal      causal
+#   16   55.7 ->  55.7   51.0 ->  49.9 |  128  79.7 ->  96.8   86.5 ->  93.3
+#   32   71.5 ->  72.4   69.3 ->  67.2 |  160  91.0 ->  95.6   81.8 ->  85.8
+#   48   76.1 ->  76.5   74.2 ->  73.1 |  192  79.5 ->  98.2   79.8 ->  95.0
+#   64   85.8 ->  86.4   82.0 ->  80.5 |  224  94.6 ->  99.9   90.9 ->  95.6
+#   80   90.8 ->  95.2   87.1 ->  86.9 |  256  91.1 ->  95.8   88.0 ->  92.4
+#   96   91.5 ->  95.7   89.1 ->  90.4 |  384  41.0 ->  75.8   53.6 ->  74.4
+#                                      |  512  21.0 ->  53.9   26.5 ->  53.8
+#
+# Where the K and V fit the cache, there is nothing to gain and causal loses:
+# a head's tiles cost 1..n KV tiles each, and head-fastest keeps the resident
+# blocks on one tile index, hence of one duration (why the grid is
+# head-fastest). Causal, head-fastest -> tile-fastest, at shorter sequences:
+#
+#   B2 H16 S2048:  hd 128  91.3 -> 82.0   192  87.9 -> 82.9   256  80.8 -> 76.9
+#   B1 H8  S4096:  hd 128  94.9 -> 80.4   192  97.2 -> 86.7   256  92.2 -> 81.3
+#
+# (non-causal there: within +-4%, noise at these durations). So the kernel
+# renumbers at run time, when one batch entry's K and V (num_head_k *
+# max_seqlen_k * (hd + hd_v) * 2 bytes) exceed the last-level cache (64 MiB).
+# At S8192 H32 that is from hd 80 up (80 MiB); hd 64 (64 MiB) stays head-fastest,
+# which it prefers causal (82.0 vs 80.5) and barely loses non-causal (85.8 vs
+# 86.4). The threshold does not depend on the build, so it is one value.
+_TILE_FASTEST_KV_BYTES = 64 << 20
+
+
+# A bias build's bias read in tile pairs (`bias_pair_read`, `softmax.bias_pair_read`):
+# an even tile reads its bias and the next tile's, a whole 128-byte line of each
+# row, so the second half is not fetched again. It is for a row pitch that is a
+# multiple of 4 KiB (Sk a power of two, the 8xD minimum `ceil8(Sk)`), where a
+# block's bias rows all land in one cache set and one memory channel and the
+# line is evicted before the next tile wants its other half; the README's bias
+# section has the measurements. Interleaved medians, B2 H32 S8192 bf16, 0.4.2,
+# TFLOPS at pitch 8192 / 8256, off -> on:
+#
+#   hd   pitch 8192     pitch 8256  |  hd   pitch 8192     pitch 8256
+#   48   28.3 -> 30.3   39.7 -> 36.8 |  160  45.0 -> 28.0   83.7 -> 59.8
+#   64   35.0 -> 37.8   55.0 -> 53.1 |  192  44.9 -> 27.4   55.6 -> 44.2
+#   80   41.1 -> 26.6   80.6 -> 62.8 |  224  56.1 -> 37.6   75.7 -> 74.9
+#   96   52.0 -> 54.8   83.6 -> 81.0 |  256  54.2 -> 27.0   87.2 -> 62.4
+#   128  42.0 -> 63.9   79.6 -> 84.8 |
+#
+# Only 128 wins, at both pitches, and at longer sequences too (B1 H16 S16384:
+# 41.2 -> 64.8, 79.8 -> 85.1; B1 H4 S32768: 34.6 -> 51.2, 80.7 -> 83.9). The
+# carried tile costs 8 VGPRs per row sub-tile (hd 128: 222 -> 234), which the
+# builds from 160 up, and hd 80 (two row sub-tiles), cannot spare: they slow
+# down at either pitch. Carrying it in LDS instead (a private slot per thread)
+# measured the same at 128 and no better elsewhere (hd 80: 41.9 / 74.7; 160:
+# 25.2 / 67.3), so the VGPR carry is the one kept. hd 48-96 look bound by the
+# channel, not the refetch, by that measure: pairing barely moves them.
+_BIAS_PAIR_READ_HEAD_DIMS = frozenset({128})
+
+
+def default_bias_pair_read(head_dim, bias):
+    """Whether a bias build reads its bias in tile pairs at this head_dim."""
+    return bool(bias) and head_dim in _BIAS_PAIR_READ_HEAD_DIMS
+
+
+# A bias build at a row pitch that is a multiple of 4 KiB keeps the grid
+# head-fastest where `tile_fastest_kv_bytes` would renumber it
+# (`bias_pitch_head_fastest`, `utils.unless_bias_pitch_aliases`; a run-time
+# test of the pitch, so a padded bias keeps the renumbered grid). Renumbered,
+# the resident blocks are consecutive Q tiles of one head, and their bias
+# rows in one KV tile share a memory channel; head-fastest, they are rows of
+# different heads. Whether that beats the K/V reuse the renumbering buys
+# depends on the build. Interleaved medians, B2 H32 S8192 bf16 bias at pitch
+# 8192, 0.4.2, renumbered (forced at 16-64) -> head-fastest:
+#
+#   hd   TFLOPS         |  hd   TFLOPS         |  hd   TFLOPS
+#   16   17.4 -> 16.7   |  80   41.1 -> 40.5   |  192  44.5 -> 40.3
+#   32   26.4 -> 23.5   |  96   52.2 -> 47.1   |  224  56.2 -> 59.3
+#   48   33.2 -> 28.3   |  128  64.0 -> 49.0   |  256  54.4 -> 66.6
+#   64   36.6 -> 34.9   |  160  44.7 -> 56.1   |  384  53.9 -> 36.8
+#                       |                      |  512  33.0 -> 19.5
+#
+# (hd 128 with `bias_pair_read`.) At pitch 8256 the knob does nothing (hd
+# 256: 87.3 -> 87.5).
+_BIAS_PITCH_HEAD_FASTEST_HEAD_DIMS = frozenset({160, 224, 256})
+
+
+def default_bias_pitch_head_fastest(head_dim, bias):
+    """Whether a bias build at an aliasing pitch keeps the grid head-fastest."""
+    return bool(bias) and head_dim in _BIAS_PITCH_HEAD_FASTEST_HEAD_DIMS
+
+
+# `skip_unit_rescale` (`softmax.rescale_unless_unit`): `O *= corr` behind one
+# ballot per wave and tile, skipped when every lane's corr is exactly 1.0 (no
+# row max of the wave moved). Bit-identical (ab.py: 376/376 forward cases, every
+# body and feature). The branch is `v_cmp_neq_f32 vcc` + `s_cbranch_vccz`
+# around the in-place multiplies (hd 128: 32 `v_dual_mul_f32`); how often it
+# fires depends on the data. Per 16-row wave group and KV tile, on random
+# normal inputs (the tests' and the sweep's): ~30% at S1024, ~50% at S2048,
+# 80% at S8192, 88% at S16384 (causal a little less); with an attention sink
+# (key 0 large along a direction all queries share) 94-100% everywhere.
+#
+# Interleaved medians, off -> on, bf16, 0.4.2, randn / sink, non-causal |
+# causal (B2 H32 S8192, B1 H32 S16384, B4 H32 S2048, B8 H32 S1024):
+#
+#   hd 128 randn  +5.8 +5.9 +9.1 +4.8 | +4.7 +5.4 +4.1 +3.3
+#          sink   +6.5 +6.5 +6.6 +5.8 | +5.9 +6.1 +6.4 +5.8
+#          (bias +0.4..+1.4 at five cells, dropout +4.2..+5.3: on for all)
+#   hd 224 randn  +4.2 +3.8 +1.9 +1.3 | +1.6 +2.1 -0.1 -1.1
+#          sink   +5.0 +4.3 +4.3 +3.8 | +2.8 +2.9 +1.9 +1.0
+#          (bias -2.0..-3.1, dropout -4.3 / -2.7 non-causal: plain only)
+#
+# Elsewhere it is not taken:
+#   - 16, 32, 48, 64, 80, 96: mostly +1-3% (randn and sink alike; 80 up to
+#     +5% on sink), a few cells -1..-3%: below the 3% bar. The user's call.
+#   - 160, 192, 256, 384, 512 lose (-1..-9%, -30%, -4..-12%, -21..-49%,
+#     -32%): these sit at 256 VGPRs, and the run-time branch splits the
+#     scheduling region around O, so the allocator spills more (hd 192:
+#     12 -> 75 VGPRs spilled, 384: 18 -> 90, 512: 24 -> 87, 256: 5 -> 27).
+#     hd 224 spills 6 -> 11 and still wins.
+# 128 drops 232 -> 222 VGPRs (and its padded build's 4 spills go away).
+# f16 was not timed; its ISA moves as bf16's does.
+_SKIP_UNIT_RESCALE_HEAD_DIMS = frozenset({128})
+_SKIP_UNIT_RESCALE_PLAIN_NON_CAUSAL_HEAD_DIMS = frozenset({224})
+
+
+def default_skip_unit_rescale(head_dim, causal, bias, dropout):
+    """Whether the forward skips a rescale by 1.0 at this head_dim."""
+    if head_dim in _SKIP_UNIT_RESCALE_HEAD_DIMS:
+        return True
+    plain = not (causal or bias or dropout)
+    return plain and head_dim in _SKIP_UNIT_RESCALE_PLAIN_NON_CAUSAL_HEAD_DIMS
 
 
 def default_prefetch_dist(head_dim):
@@ -416,6 +575,8 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "FmhaKnobs | None" = None)
         raise ValueError(f"row_subtiles=2 requires head_dim <= {_ROW_SUBTILES_2_MAX_HEAD_DIM}, " f"got {hd}")
     if s.kv_addr_hoist is None:
         s = replace(s, kv_addr_hoist=_kv_addr_hoist(hd, meta.causal))
+    if s.tile_fastest_kv_bytes is None:
+        s = replace(s, tile_fastest_kv_bytes=_TILE_FASTEST_KV_BYTES)
     if s.k_prefetch_dist is None:
         # Two row sub-tiles require the prefetched, transposed V layout.
         s = replace(
@@ -435,7 +596,31 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "FmhaKnobs | None" = None)
         # BLOCK_M is invariant to row_subtiles by construction; see the
         # Q_TILES_PER_BLOCK comment in the kernel.
         s = replace(s, block_m=default_block_m(hd, s.k_prefetch_dist))
+    if s.bias_pair_read is None:
+        s = replace(s, bias_pair_read=default_bias_pair_read(hd, meta.bias))
+    if s.bias_pitch_head_fastest is None:
+        s = replace(s, bias_pitch_head_fastest=default_bias_pitch_head_fastest(hd, meta.bias))
+    if s.q_heads_per_block is None:
+        s = replace(s, q_heads_per_block=1)
+    check_head_packing(s.q_heads_per_block, s.block_m, _ROWS_PER_Q_TILE * s.row_subtiles)
+    if s.skip_unit_rescale is None:
+        s = replace(s,
+                    skip_unit_rescale=default_skip_unit_rescale(hd,
+                                                                meta.causal,
+                                                                bool(meta.bias),
+                                                                bool(meta.dropout)))
     return s.with_flyc_fields()
+
+
+def check_head_packing(q_heads, block_m, rows_per_wave):
+    """GQA head packing's geometry: `q_heads` (a power of two) heads of
+    `block_m / q_heads` rows each, every wave (`rows_per_wave` rows) inside one
+    head. Raises ValueError otherwise."""
+    if q_heads < 1 or q_heads & (q_heads - 1):
+        raise ValueError(f"q_heads_per_block must be a power of two, got {q_heads}")
+    if block_m % (q_heads * rows_per_wave):
+        raise ValueError(f"q_heads_per_block {q_heads} splits block_m {block_m} into rows that are not "
+                         f"whole waves of {rows_per_wave} rows")
 
 
 @dataclass(frozen=True)
@@ -475,6 +660,213 @@ def plan(request: FmhaInputMetadata, overrides: FmhaKnobs | None = None) -> Fmha
                    block_dmodel_v=block_dmodel_v,
                    padded_head=block_dmodel != head_dim)
     return FmhaPlan(meta, resolve_knobs(meta, overrides))
+
+
+# ---------------------------------------------------------------------------
+# Per-call rules (`ati.derives` yielded by `variants`, `ir/runtime_rules.py`):
+# JIT applies the ones holding for a call, AOT builds one image per distinct
+# override set and its selector picks one per call.
+#
+# AOT builds the masks as CAUSAL_TYPE 0 or 3: causal rides the window build,
+# fed the sentinel bounds (`host.fwd_causal_types`). So the rules key on
+# `meta.causal`, and JIT's causal types 1 and 2 take the window build's rules.
+# Bias and dropout functionals keep one build unless a table names them: the
+# sweep measured bias at three head dims and dropout not at all.
+# ---------------------------------------------------------------------------
+
+# BLOCK_M by `max_seqlen_q`: (head_dim, mask) -> (largest max_seqlen_q, BLOCK_M),
+# mask "none", "causal" (the window build) or "bias" (non-causal).
+#
+# A query block of BLOCK_M rows over fewer rows idles most of its waves and
+# still streams all of K and V, and BLOCK_M 256 (`_Q_TILES_BY_HEAD_DIM` 16)
+# does so up to Sq 256. From the short-sequence sweep (2026-12-09, bf16, fixed
+# B*H*pairs, Sq x Sk 16..8192 with the rows below the bound, every Sk), the
+# geomean / worst cell of the rule's cells against the per-functional BLOCK_M;
+# causal is bottom-right causal and the 128-wide window together:
+#
+#   head_dim  mask    BLOCK_M  rule              geomean  worst
+#   16        none    128      Sq <= 64:   32     1.60    1.23
+#   16        causal  128      Sq <= 512:  32     1.30    0.98
+#   64        none    256      Sq <= 128: 128     1.60    0.97   (fp16 the same)
+#   64        causal  256      Sq <= 128: 128     1.62    0.98   (fp16 the same)
+#   64        bias    256      Sq <= 64:  128     1.43    1.04   (Sq 128 loses 5%)
+#   80        none    256      Sq <= 64:  128     1.44    0.97
+#   80        causal  256      Sq <= 64:   64     1.56    1.08
+#   96        none    256      Sq <= 128: 128     1.44    0.98
+#   96        causal  256      Sq <= 128: 128     1.42    0.97
+#   160       none    256      Sq <= 32:   64     1.41    1.07
+#   160       causal  256      Sq <= 128: 128     1.55    0.98
+#
+# The bound is where the gain stops: past it BLOCK_M 256 is ahead again, and
+# from Sq 256 the smaller blocks lose up to 25% (160, non-causal: 0.76). The
+# BLOCK_M 128 builds (128, 192) and the sharded ones gain nothing; 224 and 256
+# lose at every Sq, their registers set by the 16-wave block.
+_SHORT_Q_BLOCK_M: dict[tuple[int, str], tuple[int, int]] = {
+    (16, "none"): (64, 32),
+    (16, "causal"): (512, 32),
+    (64, "none"): (128, 128),
+    (64, "causal"): (128, 128),
+    (64, "bias"): (64, 128),
+    (80, "none"): (64, 128),
+    (80, "causal"): (64, 64),
+    (96, "none"): (128, 128),
+    (96, "causal"): (128, 128),
+    (160, "none"): (32, 64),
+    (160, "causal"): (128, 128),
+}
+
+# BLOCK_N by `max_seqlen_k`: (head_dim, mask) -> (largest max_seqlen_k, BLOCK_N).
+#
+# The narrow body's wide KV tile (`_DIST0_BLOCK_N_BY_HEAD_DIM_NONCAUSAL`, 128
+# at head_dim 16) amortises the per-tile softmax over keys a short sequence
+# does not have: at Sk <= 64 a 128-column tile is mostly padding. BLOCK_N 64
+# there, same sweep: 1.16-1.72x on every Sq (geomean 1.53). A numerics change
+# for those calls: the KV loop sums 64-column tiles instead of one.
+_SHORT_K_BLOCK_N: dict[tuple[int, str], tuple[int, int]] = {
+    (16, "none"): (64, 64),
+}
+
+# BLOCK_M of the window build by the window's width: head_dim -> (widest
+# `window_left` and `window_right`, BLOCK_M), for calls past the short-Q rule
+# with `max_seqlen_k` >= `_WINDOW_MIN_SEQLEN_K`.
+#
+# A 256-row block under a band of W keys walks 256 + W key columns for W per
+# row; 64 or 128 rows waste less of each tile. Causal (the sentinels, `ge(...,
+# 0)` fails) keeps 256: there the long-sequence tables chose it. Bottom-right
+# windows (L, 0), Sq x Sk over {256..8192} x {1024..8192}, bf16, fixed
+# B*H*pairs, interleaved, geomean / worst cell against BLOCK_M 256:
+#
+#   head_dim  BLOCK_M  L=128          L=512          L=2048         causal
+#   64        128      1.233 / 1.076  1.255 / 1.154  1.094 / 1.044  1.058 / 0.978
+#   80         64      1.180 / 1.059  1.077 / 0.984  0.841 / 0.765
+#   96         64      1.245 / 1.027  1.171 / 0.979  1.016 / 0.969
+#   160       128      1.232 / 1.031  1.167 / 1.035  1.071 / 1.036  1.045 / 0.982
+#
+# Hence the widths: 2048 where 2048 still gains 6-9%, 512 where it stops.
+# Short Sk is left out: with Sq well past Sk most rows are dead and the smaller
+# block lost up to 5% (Sk 256-512 at Sq >= 2048).
+_WINDOW_MIN_SEQLEN_K = 1024
+_WINDOW_BLOCK_M: dict[int, tuple[int, int]] = {
+    64: (2048, 128),
+    80: (512, 64),
+    96: (512, 64),
+    160: (2048, 128),
+}
+
+
+# GQA head packing (`q_heads_per_block`) by `max_seqlen_q` and the GQA ratio
+# (`gqa_group`): (head_dim, mask) -> {ratio: ((largest max_seqlen_q, q heads
+# per block), ...)}, tiers in Sq order. BLOCK_M stays what the other rules
+# make it (`_SHORT_Q_BLOCK_M`), so the wave count does not move: a block packs
+# q heads of BLOCK_M / q rows each and reads each K/V tile once for them.
+#
+# At short Sq a one-head block idles most of its rows; packing fills them. It
+# is the only short-Sq route at 224 and 256, whose smaller blocks spill (BLOCK_M
+# 256, 16 waves: each thread's share of the cooperative K/V loads). From the
+# GQA sweep (2026-12-09, `coverage_space.gqa_groups`: bf16, Hq 16, Sq x Sk
+# 16..8192, packed and unpacked interleaved): per Sq, the packing with the best
+# geomean over Sk, kept while it clears 3% with no cell under 0.98 (the
+# previous tier's packing kept where within 3% of the best). Geomean / worst
+# cell at Sq 16 and at the last tier's bound, packed over unpacked:
+#
+#   head_dim mask   ratio  tiers (Sq <= bound: q heads)   Sq 16        bound
+#   64       none   2/4/8  64: 2/4/8                      1.69-4.49    1.37-1.56 / 0.98
+#   64       causal 2/4/8  1024: 2/4/8                    1.72-4.60    1.05-1.10 / 0.98
+#   128      none   2      64: 2                          1.54 / 1.28  1.31 / 0.98
+#   128      none   4/8    32: 4/8                        2.57-4.10    2.14-2.59 / 1.07
+#   128      causal 2/4    128: 2/4                       1.56-2.65    1.09-1.16 / 1.01
+#   128      causal 8      256: 8                         4.16 / 2.08  1.08 / 1.00
+#   192      none   2/4/8  32: 2/4/8                      1.54-4.05    1.37-2.61 / 1.03
+#   192      causal 2      32: 2                          1.55 / 1.46  1.38 / 1.03
+#   192      causal 4      512: 4, 1024: 2                2.63 / 1.89  1.04 / 1.00
+#   192      causal 8      256: 8, 512: 4, 1024: 2        4.06 / 2.15  1.04 / 1.01
+#   224      none   2/8    64: 2/8                        1.84-6.20    1.70-2.92 / 1.24
+#   224      none   4      128: 4                         3.49 / 2.89  1.62 / 0.99
+#   224      causal 2      4096: 2                        1.87 / 1.69  1.04 / 1.00
+#   224      causal 4      4096: 4                        3.54 / 3.04  1.05 / 0.99
+#   224      causal 8      2048: 8, 4096: 4               6.15 / 4.00  1.05 / 0.99
+#   256      none   2      32: 2                          1.87 / 1.66  1.92 / 1.54
+#   256      none   4/8    128: 4/8                       3.52-6.32    1.63-1.67 / 0.99
+#   256      causal 2      32: 2                          1.86 / 1.61  1.94 / 1.79
+#   256      causal 4      2048: 4                        3.52 / 2.89  1.06 / 0.98
+#   256      causal 8      512: 8, 2048: 4                6.41 / 4.08  1.07 / 1.00
+#
+# The before/after run (packed against `q_heads_per_block` 1, interleaved, the
+# 128-wide window too) cut the 224 causal tiers at 4096: at 8192 they were
+# 1.00-1.02. Over its 2380 changed forward cells: 24 under 0.99, none under
+# 0.976, all Sk <= 32 at Sq 64 (ratio 2, 64 and 128) or Sk 256 under Sq >=
+# 2048 (rows that see no key).
+#
+# (causal: bottom-right; the window build shares the rules.) Banded blocks keep
+# gaining past a short Sq, as from the smaller per-head row tile a BLOCK_M rule
+# would give, without the spills of fewer waves. Head dims not swept (48, 80,
+# 96, 160) do not pack, nor do the narrow and sharded bodies (16, 32, 384,
+# 512), which build no packing.
+_GQA_PACKING: dict[tuple[int, str], dict[int, tuple[tuple[int, int], ...]]] = {
+    (64, "none"): {2: ((64, 2),), 4: ((64, 4),), 8: ((64, 8),)},
+    (64, "causal"): {2: ((1024, 2),), 4: ((1024, 4),), 8: ((1024, 8),)},
+    (128, "none"): {2: ((64, 2),), 4: ((32, 4),), 8: ((32, 8),)},
+    (128, "causal"): {2: ((128, 2),), 4: ((128, 4),), 8: ((256, 8),)},
+    (192, "none"): {2: ((32, 2),), 4: ((32, 4),), 8: ((32, 8),)},
+    (192, "causal"): {2: ((32, 2),), 4: ((512, 4), (1024, 2)), 8: ((256, 8), (512, 4), (1024, 2))},
+    (224, "none"): {2: ((64, 2),), 4: ((128, 4),), 8: ((64, 8),)},
+    (224, "causal"): {2: ((4096, 2),), 4: ((4096, 4),), 8: ((2048, 8), (4096, 4))},
+    (256, "none"): {2: ((32, 2),), 4: ((128, 4),), 8: ((128, 8),)},
+    (256, "causal"): {2: ((32, 2),), 4: ((2048, 4),), 8: ((512, 8), (2048, 4))},
+}
+
+
+# GQA head packing splits the block's waves over its heads, so its rules hold
+# on the geometry they were measured with: a call that pins the block's rows,
+# row sub-tiles or shards keeps one head per block (`tuning_fwd.plan_in`).
+RULE_GEOMETRY = {'q_heads_per_block': frozenset({'block_m', 'row_subtiles', 'shards'})}
+
+
+def gqa_packing_rules(table):
+    """The `ati.derives` rules of a `_GQA_PACKING` row: `q_heads_per_block` by
+    the GQA ratio (exactly: a block's heads must share a KV head) and
+    `max_seqlen_q`, one per tier."""
+    for ratio, tiers in sorted(table.items()):
+        lo = 0
+        for bound, q_heads in tiers:
+            when = (ati.eq('gqa_group', ratio), ati.le('max_seqlen_q', bound))
+            if lo:
+                when = when + (ati.gt('max_seqlen_q', lo),)
+            yield ati.derives('q_heads_per_block', to=q_heads, when=when)
+            lo = bound
+
+
+def _mask(meta: FmhaInputMetadata) -> str | None:
+    """The rule tables' mask key; None for a functional the tables do not cover."""
+    if meta.dropout:
+        return None
+    if meta.causal:
+        return None if meta.bias else "causal"
+    return "bias" if meta.bias else "none"
+
+
+def variants(meta: FmhaInputMetadata):
+    """The per-call rules of `meta`'s functional."""
+    key = (meta.block_dmodel, _mask(meta))
+    short_q = 0
+    if key in _SHORT_Q_BLOCK_M:
+        short_q, block_m = _SHORT_Q_BLOCK_M[key]
+        yield ati.derives('block_m', to=block_m, when=ati.le('max_seqlen_q', short_q))
+    if key[1] == "causal" and meta.block_dmodel in _WINDOW_BLOCK_M:
+        width, block_m = _WINDOW_BLOCK_M[meta.block_dmodel]
+        yield ati.derives('block_m',
+                          to=block_m,
+                          when=(ati.gt('max_seqlen_q', short_q),
+                                ati.ge('max_seqlen_k', _WINDOW_MIN_SEQLEN_K),
+                                ati.ge('window_left', 0),
+                                ati.le('window_left', width),
+                                ati.ge('window_right', 0),
+                                ati.le('window_right', width)))
+    if key in _SHORT_K_BLOCK_N:
+        bound, block_n = _SHORT_K_BLOCK_N[key]
+        yield ati.derives('block_n', to=block_n, when=ati.le('max_seqlen_k', bound))
+    if key in _GQA_PACKING:
+        yield from gqa_packing_rules(_GQA_PACKING[key])
 
 
 # Unified entry (flyc/tuning_fwd.py): the shared metadata, pinned.

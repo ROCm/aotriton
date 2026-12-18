@@ -85,6 +85,10 @@ EXIT_WRONG = 3
 # or 134 through a shell).
 FAULT_EXITS = (-6, 134)
 FAULT_MESSAGE = "Memory access fault by GPU"
+# What ROCr prints first, from its queue error handler. After it, the faulting
+# process can hang in teardown instead of aborting, intermittently, when other
+# processes use the same GPU: seen in parallel suite runs on gfx1201.
+QUEUE_FAULT_MESSAGE = "HSA_STATUS_ERROR_MEMORY_FAULT"
 
 
 def _mask(sq, sk, causal, device):
@@ -148,7 +152,12 @@ def _child_dq(case):
                              head_dim=head_dim,
                              dtype_str=dtype_str,
                              causal_type=0)
-    fn, _ = jit_arch.build(tuning_dq, ARCH, meta, DQ_VARIANTS[case["variant"]])
+    fn, _ = jit_arch.build(tuning_dq,
+                           ARCH,
+                           meta,
+                           DQ_VARIANTS[case["variant"]],
+                           max_seqlen_q=SEQLEN_Q,
+                           max_seqlen_k=sk)
     dtype = DTYPES[dtype_str]
     k, v, _hold = _guarded_kv(sk, head_dim, dtype, head_dim + sk)
     q = torch.randn(1, 1, SEQLEN_Q, head_dim, device="cuda", dtype=dtype)
@@ -245,11 +254,20 @@ def test_guard_faults():
     above for the wrong reason.
     """
     # This fault is expected: no GPU core dump (about 160 MB, in the cwd).
-    proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), json.dumps({"kernel": "poke"})],
-                          capture_output=True,
-                          text=True,
-                          timeout=600,
-                          env=dict(os.environ, HSA_DISABLE_COREDUMP_ON_EXCEPTION="1"))
+    try:
+        proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), json.dumps({"kernel": "poke"})],
+                              capture_output=True,
+                              text=True,
+                              timeout=120,
+                              env=dict(os.environ, HSA_DISABLE_COREDUMP_ON_EXCEPTION="1"))
+    except subprocess.TimeoutExpired as e:
+        # The child faulted and then hung in the runtime's teardown, which it
+        # can do when other processes use the GPU: the fault itself is what
+        # this test asks for. Still alive without a fault message, it fails.
+        err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        assert QUEUE_FAULT_MESSAGE in err or FAULT_MESSAGE in err, \
+            f"reading past a guarded tensor hung without faulting:\n{err[-2000:]}"
+        return
     if proc.returncode == EXIT_UNSUPPORTED:
         pytest.skip(proc.stderr.strip())
     # The fault the cases above guard against: the HIP runtime reports it and

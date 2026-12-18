@@ -30,7 +30,9 @@ import math
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import math as fmath
 from flydsl.expr.typing import Vector as Vec
 from kernels.common import buffer_ops
 
@@ -64,46 +66,83 @@ def flatten(s_accs, dp_accs):
 
 
 @flyc.jit
-def scores(ctx, s, kv_start, masked):
+def scores(ctx, s, kv_start, masked, bias=None):
     """S of the KV tile at `kv_start`: scaled to base 2 (`ctx.sm_log2e`), bias
     added (as bias * log2(e)), masked to -inf where `masked` (the forward's
-    mask: KV tail and band)."""
+    mask: KV tail and band). `bias` is the tile's `load_bias`, if the body
+    issued it ahead; else it is loaded here."""
     fm = ctx.fastmath
     s = [fm.mul(v, ctx.sm_log2e) for v in s]
     if const_expr(ctx.traits.bias):
-        s = _bias(ctx, s, kv_start, masked)
+        if const_expr(bias is None):
+            bias = load_bias(ctx, kv_start, len(s) // 8, masked)
+        s = softmax.add_bias(ctx, s, bias, kv_start, masked, 0)
     if const_expr(masked):
         s = softmax.mask(ctx, s, kv_start, 0)
     return s
 
 
-@flyc.jit
-def _bias(ctx, s, kv_start, masked):
-    """After the scale, before the mask (a column past seqlen_k stays -inf).
+def load_bias(ctx, kv_start, groups, clamp):
+    """The bias of the KV tile at `kv_start`, raw: one v8 per accumulator group
+    (`softmax.bias_groups`; `clamp` in a tile that may reach past seqlen_k).
     `ctx.b_row` is the row's element offset (its row clamped: a block's dead
     rows still run this load); columns count from the bias row's start."""
+    return softmax.bias_groups(ctx, ctx.b_row, kv_start, 0, groups, clamp)
+
+
+def bias_prefetch(ctx, kv_start, t):
+    """`load_bias` of the KV tile at `kv_start`, the S GEMM `t`'s groups,
+    clamped: the body issues it a tile ahead (`bias_prefetch_dist=1`) and
+    carries it (`ctx.b_regs`), and the tile ahead of the last is past
+    seqlen_k."""
+    return load_bias(ctx, kv_start, t.out_tiles, True)
+
+
+def bias_first(ctx, kv_start, live, t, elem):
+    """The first tile's `bias_prefetch` if `live` (an Index 0 or 1), else zeros."""
+    zeros = [Vec.filled(8, 0.0, elem).ir_value() for _ in range(t.out_tiles)]
+    return ctx.first_tile(lambda: bias_prefetch(ctx, kv_start, t), live, zeros)
+
+
+@flyc.jit
+def p_carried_bias(ctx, s, kv_start, masked, bias):
+    """`scores` then `p_from_lse` for the bias prefetch arm (`bias`: the tile's
+    carried `load_bias`), with the fused multiply-adds spelled out in the order
+    the compiler gives the bias loaded in its tile:
+
+        full tile:    fma(b, log2(e), fma(s, c, -lse2))
+        masked tile:  fma(b, log2(e), s * c), masked, - lse2
+
+    Written as `scores` does, s * c + b * log2(e) - lse2 under `reassoc` and
+    `contract` is the compiler's to associate and fuse. LLVM's Reassociate
+    ranks each operand by where it is defined: a bias loaded in the tile comes
+    after the S GEMM and outranks s * c, so -lse2 joins s * c; a bias carried
+    in from the loop header ranks below it, and -lse2 joined b * log2(e)
+    instead, a different rounding (1 ulp in some exponents, hence in P, dB and
+    dQ). Explicit `fma`s are not reassociated, so the prefetch arm computes
+    the other arm's values bit for bit."""
     fm = ctx.fastmath
-    elem = ctx.elem
+    c = ctx.sm_log2e
+    log2e = fx.Float32(LOG2E)
     if const_expr(masked):
-        # One element at a time, its address clamped: a group's eight columns
-        # can run past seqlen_k, and a v8 would issue the whole 16 bytes anyway.
         cols = ctx.s_cols(0, fx.Int32(kv_start))
-        for i in range_constexpr(len(s)):
-            bcol = cols[i]
-            bin_ = bcol < ctx.seqlen_k
-            bsafe = fx.Index(fx.Int32(bcol) if bin_ else fx.Int32(0))
-            braw = fx.Float32(fx.as_dsl_value(tensor_io.load_elem(ctx.b_ptr, ctx.b_row + bsafe, elem)).to(fx.Float32))
-            bs = fx.Float32(braw if bin_ else fx.Float32(0.0))
-            s[i] = fm.add(s[i], fm.mul(bs, fx.Float32(LOG2E)))
     else:
-        # Full tiles: every column exists, one v8 per accumulator.
-        cols = ctx.s_cols(0, fx.Index(kv_start))
-        for o in range_constexpr(len(s) // 8):
-            bv = tensor_io.load_vec(ctx.b_ptr, ctx.b_row + cols[o * 8], fx.Index(0), 8, elem)
-            for r in range_constexpr(8):
-                bs = fx.Float32(Vec(bv)[r].to(fx.Float32))
-                s[o * 8 + r] = fm.add(s[o * 8 + r], fm.mul(bs, fx.Float32(LOG2E)))
-    return s
+        neg_lse2 = fm.sub(fx.Float32(0.0), ctx.lse2)
+    out = list(s)
+    for o in range_constexpr(len(s) // 8):
+        for r in range_constexpr(8):
+            i = o * 8 + r
+            b = fx.Float32(Vec(bias[o])[r].to(fx.Float32))
+            if const_expr(masked):
+                # A column at or past seqlen_k adds 0, as in `softmax.add_bias`.
+                b = fx.Float32(b if cols[i] < ctx.seqlen_k else fx.Float32(0.0))
+                out[i] = fx.Float32(fmath.fma(b, log2e, fm.mul(fx.Float32(s[i]), c)))
+            else:
+                out[i] = fx.Float32(fmath.fma(b, log2e, fmath.fma(fx.Float32(s[i]), c, neg_lse2)))
+    if const_expr(masked):
+        return p_from_lse(ctx, softmax.mask(ctx, out, kv_start, 0))
+    f32 = ir.F32Type.get()
+    return [rocdl.exp2(f32, fx.as_ir_value(v)) for v in out]
 
 
 def p_from_lse(ctx, s):
@@ -138,27 +177,64 @@ def ds(ctx, p, dp):
 
 
 @flyc.jit
-def store_db(ctx, ds_vals, kv_start):
-    """dB = dS, one element at a time: dB's KV pitch is exactly seqlen_k, so a
-    v8 straddling the end would land in the next row. Guarded by the row
-    (`ctx.q_in`), the caller wanting dB (`ctx.store_db`: nonzero dB strides)
-    and, per element, the column."""
+def store_db(ctx, ds_vals, kv_start, masked):
+    """dB = dS, one v8 per group of 8 columns (non-temporal under the
+    `db_nontemporal` knob). Guarded by the row (`ctx.q_in`)
+    and the caller wanting dB (`ctx.store_db`: nonzero dB strides). In a masked
+    tile a group past seqlen_k is skipped, and the group holding seqlen_k is
+    stored element by element up to it: dB's columns at or past seqlen_k (the
+    row's slack under the 8xD pitch) are never written."""
     s_cols = ctx.s_cols
     seq = ctx.seqlen_k
     db_ptr = ctx.db_ptr
     db_row = ctx.db_row
     elem = ctx.elem
+    nt = ctx.traits.db_nontemporal
     if ctx.q_in & ctx.store_db:
-        _store_db(s_cols, ds_vals, kv_start, seq, db_ptr, db_row, elem)
+        _store_db(s_cols, ds_vals, kv_start, seq, db_ptr, db_row, elem, masked, nt)
 
 
 @flyc.jit
-def _store_db(s_cols, ds_vals, kv_start, seq, db_ptr, db_row, elem):
+def _store_db(s_cols, ds_vals, kv_start, seq, db_ptr, db_row, elem, masked, nt):
     cols = s_cols(0, fx.Int32(kv_start))
-    for i in range_constexpr(len(ds_vals)):
-        col = cols[i]
+    for o in range_constexpr(len(ds_vals) // 8):
+        c0 = cols[o * 8]
+        vals = [_db_value(ds_vals[o * 8 + r], elem) for r in range_constexpr(8)]
+        if const_expr(masked):
+            if c0 + fx.Int32(8) <= seq:
+                _db_group(db_ptr, db_row, c0, vals, elem, nt)
+            if (c0 < seq) & (c0 + fx.Int32(8) > seq):
+                _db_tail(db_ptr, db_row, c0, vals, seq, elem)
+        else:
+            _db_group(db_ptr, db_row, c0, vals, elem, nt)
+
+
+def _db_value(v, elem):
+    """dS rounded to f32 and then converted, behind an arithmetic fence: with
+    the store beside `packs`, the backend would otherwise fuse dS's multiply
+    and the f16 conversion (`v_fma_mix*_f16`, one rounding instead of two)
+    for dB as it does for the dQ GEMM's operand, changing dB's bits."""
+    return fx.Float32(_llvm.intr_arithmetic_fence(fx.as_ir_value(fx.Float32(v)))).to(elem)
+
+
+def _db_group(db_ptr, db_row, c0, vals, elem, nt):
+    # `nt` (the `db_nontemporal` knob): a streaming store. dB is written once
+    # and never read here, while the bias rows it would evict are (a 128-byte
+    # line serves two tiles).
+    tensor_io.store_vec(db_ptr,
+                        db_row + fx.Index(c0),
+                        fx.Index(0),
+                        Vec.from_elements(vals, elem).ir_value(),
+                        elem,
+                        nontemporal=True if nt else None)
+
+
+@flyc.jit
+def _db_tail(db_ptr, db_row, c0, vals, seq, elem):
+    for r in range_constexpr(8):
+        col = c0 + fx.Int32(r)
         if col < seq:
-            tensor_io.store_elem(db_ptr, db_row + fx.Index(col), fx.Float32(ds_vals[i]).to(elem), elem)
+            tensor_io.store_elem(db_ptr, db_row + fx.Index(col), vals[r], elem)
 
 
 def packs(ctx, ds_vals):

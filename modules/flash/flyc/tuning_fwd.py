@@ -23,7 +23,7 @@ from dataclasses import asdict, fields
 
 import ati_bootstrap  # noqa: F401  (aotriton from this checkout)
 from aotriton.template_instantiation.ir import runtime_rules
-from fmha_meta import RUNTIME_VALUES
+from fmha_meta import CAUSAL_WINDOW_BOUNDS, RUNTIME_VALUES
 
 _ARCH_MODULES = {
     'gfx942': 'gfx942.tuning_fwd',
@@ -104,25 +104,55 @@ def aot_builds_in(table, arch, meta):
     return ((boxes, *one(overrides)) for boxes, overrides in found)
 
 
-def plan(arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_k=None):
+def plan(arch,
+         meta,
+         *,
+         overrides=None,
+         max_seqlen_q=None,
+         max_seqlen_k=None,
+         window_left=None,
+         window_right=None,
+         gqa_group=None):
     """JIT: `(meta, knobs)` for calls with these runtime values.
 
     Rounds `meta`'s real head dims up the ladder (setting the tiles and
     `padded_head` AOT takes from the functional), then applies the rules
     matching the call: `hdim_qk` is `meta.head_dim`, the sequence lengths are
-    the call's maxima. `overrides` (dict or knobs) wins over the rules, so a
-    rule whose targets it pins is moot; any other rule reading a value not
-    passed raises.
+    the call's maxima, `window_left` / `window_right` the window bounds the
+    kernel receives (filled for causal types 0-2, whose bounds the type
+    fixes: `fmha_meta.CAUSAL_WINDOW_BOUNDS`), `gqa_group` the GQA ratio
+    (default: `meta.num_heads // meta.num_kv_heads`). `overrides` (dict or knobs) wins
+    over the rules, so a rule whose targets it pins is moot; any other rule
+    reading a value not passed raises.
     """
     return plan_in(_ARCH_MODULES,
                    arch,
                    meta,
                    overrides=overrides,
                    max_seqlen_q=max_seqlen_q,
-                   max_seqlen_k=max_seqlen_k)
+                   max_seqlen_k=max_seqlen_k,
+                   window_left=window_left,
+                   window_right=window_right,
+                   gqa_group=gqa_group)
 
 
-def plan_in(table, arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_k=None):
+def contains_value(found_box, name, value):
+    """Whether a rule's box admits `value` for runtime value `name` (any, if it
+    does not read it)."""
+    lo, hi = found_box.get(name, (value, value))
+    return lo <= value <= hi
+
+
+def plan_in(table,
+            arch,
+            meta,
+            *,
+            overrides=None,
+            max_seqlen_q=None,
+            max_seqlen_k=None,
+            window_left=None,
+            window_right=None,
+            gqa_group=None):
     """`plan` for the kernel whose arch modules `table` names."""
     require_head_dim(meta)
     entry = arch_module(table, arch)
@@ -135,7 +165,31 @@ def plan_in(table, arch, meta, *, overrides=None, max_seqlen_q=None, max_seqlen_
     user = {k: v for k, v in given.items() if v is not None}
     meta, _ = entry.entry_plan(meta, overrides=user or None)
     rules = [r for r in variants_in(table, arch, meta) if not runtime_rules.overrides(r).keys() <= user.keys()]
-    values = {'hdim_qk': meta.head_dim, 'max_seqlen_q': max_seqlen_q, 'max_seqlen_k': max_seqlen_k}
+    # A knob some rules set may hold only on the geometry they were measured
+    # with (the arch module's `RULE_GEOMETRY`: knob -> the knobs it needs left
+    # to the policy): a caller who pins any of those gets no rule on it.
+    geometry = getattr(entry, 'RULE_GEOMETRY', {})
+    rules = [r for r in rules
+             if not any(user.keys() & geometry.get(k, frozenset()) for k in runtime_rules.overrides(r))]
+    values = {
+        'hdim_qk': meta.head_dim,
+        'max_seqlen_q': max_seqlen_q,
+        'max_seqlen_k': max_seqlen_k,
+        'window_left': window_left,
+        'window_right': window_right,
+        # The GQA ratio, from the metadata's head counts unless the call gives it.
+        'gqa_group': meta.num_heads // meta.num_kv_heads if gqa_group is None else gqa_group,
+    }
+    # A rule for another GQA ratio holds for no call with this one: dropped, it
+    # asks for no other value (an MHA call needs no sequence length for the
+    # packing rules).
+    rules = [r for r in rules
+             if contains_value(runtime_rules.box(r, RUNTIME_VALUES), 'gqa_group', values['gqa_group'])]
+    # A call of causal type 0-2 hands the kernel bounds its type fixes.
+    if meta.causal_type in CAUSAL_WINDOW_BOUNDS:
+        for name, bound in zip(('window_left', 'window_right'), CAUSAL_WINDOW_BOUNDS[meta.causal_type]):
+            if values[name] is None:
+                values[name] = bound
     pins = runtime_rules.overrides_at(rules, values, RUNTIME_VALUES) | user
     return entry.entry_plan(meta, overrides=pins or None)
 

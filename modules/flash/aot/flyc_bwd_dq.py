@@ -75,6 +75,9 @@ from ._flyc_common import FLYC_HEAD_DIM_OPTIONS, FlycBwdHints, flyc_bwd_disabled
 @ati.scalar('dropout_scale', 'fp32', wires_to=ati.context_helper('flyc_dropout_scale'))
 @ati.scalar('num_head_q', 'i32',  wires_to='num_head_q')
 @ati.scalar('num_head_k', 'i32',  wires_to='num_head_k')
+# Not a kernel argument: the GQA ratio, for the per-call rules only. See
+# flyc_attn_fwd.py.
+@ati.scalar('gqa_group', 'i32', wires_to=ati.context_helper('flyc_gqa_group'))
 @ati.scalar('hdim_qk',    'i32',  wires_to='hdim_qk')
 @ati.scalar('hdim_vo',    'i32',  wires_to='hdim_vo')
 @ati.scalar('sm_scale',   'fp32', wires_to='sm_scale')
