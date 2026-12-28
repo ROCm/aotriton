@@ -1,0 +1,39 @@
+#!/usr/bin/env -S python -m aotriton.database.interpreter
+# Route the bf16 / head_dim 96 / key-padding-bias backward with a short query and
+# a long key to the FlyDSL ("flyc") backend on gfx950 (MI355X).
+#
+# Functional 22 is bf16, BLOCK_DMODEL=96, CAUSAL_TYPE=0, ENABLE_DROPOUT=0,
+# PADDED_HEAD=0, BIAS_TYPE=1 (.metadata/op_attn_bwd/functional.csv, 1-based).
+# This is the action-expert cross-attention of flow-matching VLA policies
+# (MolmoAct2: B=128 H=8 Sq=10 Sk~535, mask (B,1,1,Sk) broadcast over queries):
+# max_seqlen_q<=16 -> row 0, max_seqlen_k in (512,1024] -> column 6.
+#
+# The base tuning prefers triton_fuse there. Measured on MI355X with this tree
+# (forced backends vs the unforced pick, bf16, H=8, D=96, broadcast key-padding
+# bias, dq/dk/dv checked against an fp64 reference for every backend):
+#
+#   B    Sq  Sk     auto=triton_fuse  triton_split   flyc
+#   128  10  535        568 us           410 us      255 us  (2.23x)
+#   128  16  1024      1052 us           756 us      443 us  (2.38x)
+#   128  10  2048      2091 us          1532 us      860 us  (2.43x)
+#    32  16  513        162 us           123 us       69 us  (2.35x)
+#    32  16  1024       284 us           216 us      107 us  (2.66x)
+#    32  16  2048       583 us           389 us      216 us  (2.70x)
+#     8  16  1024        99 us           116 us       69 us  (1.43x)
+#     8  16  2048       177 us           185 us      118 us  (1.50x)
+#
+# Requires the query-broadcast bias fix (#281): before it, the flyc bias slab
+# bound read a (B,1,1,Sk) mask as all-zero.
+#
+# Precedence 14 = flyc (bord 4, most preferred) then triton_split (bord 1), the
+# faster of the two Triton backends across these cells.
+#! tuning keys
+max_seqlen_q,16,32,64,128,256,512,1024,2048,4096,8192
+max_seqlen_k,16,32,64,128,256,512,1024,2048,4096,8192
+#! precedence
+bits_per_slot,4
+chars_per_slot,1
+#! sparse tuning tensor
+functional,precedence<-coordinates
+22,
+14<-0{6,7}
