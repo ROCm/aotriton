@@ -210,7 +210,16 @@ class SdpaReference(KFTDesc):
         hpb = clone_hp(b)
         enable_gqa = q.shape[1] != k.shape[1]
         is_causal = inputs.window_sizes is not None
-        # print(f"{q.shape=} {k.shape=} {v.shape=} {enable_gqa=}")
+        # LSE is a tuning input. Compute it before either attention graph is live.
+        with torch.no_grad():
+            logsumexp = sdpa_logsumexp(hpq,
+                                       hpk,
+                                       hpv,
+                                       attn_mask=hpb,
+                                       scale=inputs.sm_scale,
+                                       is_causal=is_causal,
+                                       enable_gqa=enable_gqa)
+            inputs.logsumexp = logsumexp.to(torch.float32)
         if inputs.dropout_p > 0.0:
             encoded_softmax = torch.zeros((q.shape[0], q.shape[1], q.shape[2], k.shape[2]), dtype=q.dtype)
             view = Namespace()
@@ -227,40 +236,35 @@ class SdpaReference(KFTDesc):
             dropout_mask = encoded_softmax > 0.0
         else:
             dropout_mask = None
-        out, _ = sdpa_math(q,
-                           k,
-                           v,
-                           attn_mask=b,
-                           scale=inputs.sm_scale,
-                           is_causal=is_causal,
-                           dropout_p=inputs.dropout_p,
-                           dropout_mask=dropout_mask,
-                           enable_gqa=enable_gqa)
-        hpout, _ = sdpa_math(hpq,
-                             hpk,
-                             hpv,
-                             attn_mask=hpb,
-                             scale=inputs.sm_scale,
-                             is_causal=is_causal,
-                             dropout_p=inputs.dropout_p,
-                             dropout_mask=dropout_mask,
-                             enable_gqa=enable_gqa)
-        logsumexp = sdpa_logsumexp(hpq,
-                                   hpk,
-                                   hpv,
-                                   attn_mask=hpb,
-                                   scale=inputs.sm_scale,
-                                   is_causal=is_causal,
-                                   enable_gqa=enable_gqa)
-        # print(f"{logsumexp.shape=}")
-        delta = sdpa_odo(hpout.to(torch.float32), inputs.dout.to(torch.float32))
-        inputs.delta = delta.reshape(delta.shape[0] * delta.shape[1], delta.shape[2])
-        inputs.out = hpout.to(inputs.q.dtype)
-        inputs.logsumexp = logsumexp.to(torch.float32)
-        if False:  # Debugging, keep it for selective tuning
+        forward_only = False  # Debugging, keep it for selective tuning
+        out = sdpa_math(q,
+                        k,
+                        v,
+                        attn_mask=b,
+                        scale=inputs.sm_scale,
+                        is_causal=is_causal,
+                        dropout_p=inputs.dropout_p,
+                        dropout_mask=dropout_mask,
+                        enable_gqa=enable_gqa)[0]
+        # Release the saved tensors before building the high-precision graph.
+        if not forward_only:
+            out.backward(inputs.dout)
+        hpout = sdpa_math(hpq,
+                          hpk,
+                          hpv,
+                          attn_mask=hpb,
+                          scale=inputs.sm_scale,
+                          is_causal=is_causal,
+                          dropout_p=inputs.dropout_p,
+                          dropout_mask=dropout_mask,
+                          enable_gqa=enable_gqa)[0]
+        with torch.no_grad():
+            delta = sdpa_odo(hpout.to(torch.float32), inputs.dout.to(torch.float32))
+            inputs.delta = delta.reshape(delta.shape[0] * delta.shape[1], delta.shape[2])
+            inputs.out = hpout.to(inputs.q.dtype)
+        if forward_only:
             outputs = SdpaGoldenOutputs(out=adiff2(hpout, out), dq=None, dk=None, dv=None, db=None)
             return SdpaBidiInputs(**detach_member_tensors(inputs)), SdpaGoldenOutputs(**detach_member_tensors(outputs))
-        out.backward(inputs.dout)
         hpout.backward(inputs.dout.to(dtype=hpout.dtype))
         outputs = SdpaGoldenOutputs(out=adiff2(hpout, out),
                                     dq=strip_grad_l1(hpq, q),

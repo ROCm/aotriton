@@ -181,8 +181,8 @@ class FlashTune(TuningDescription):
         def current_cost():
             elem = 4 if dtype == 'float32' else 2
             hp = 8 if dtype == 'float32' else 4   # reference's high-precision dtype
-            # reference.py runs sdpa_math twice (input dtype and hp) plus
-            # sdpa_logsumexp in hp; each retains scores+probs for backward.
+            # Keep the conservative budget for the two SDPA passes and LSE.
+            # The reference now runs these phases one at a time.
             bytes_per_elem = 2 * elem + 4 * hp
             if bias_type != 0:
                 bytes_per_elem += 2 * elem + 2 * hp   # bias/db, and their hp copies
