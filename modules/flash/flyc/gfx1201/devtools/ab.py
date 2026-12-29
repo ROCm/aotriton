@@ -12,15 +12,17 @@
 `run` builds every case through `tuning_<kernel>.plan` and `.builder` of the
 `--flyc` tree (default: this one), launches it once on inputs that depend only
 on the case's name, and saves the outputs, NaN-filled beforehand (slack
-columns included), as `<out>/<case>.pt`. Run both trees with this file, so the
-inputs match. `compare` reports, per kernel, how many cases are bit-for-bit
-equal (NaN payloads included) and which differ.
+columns included, dB's too: its row pitch is ceil8(Sk)), as `<out>/<case>.pt`.
+Run both trees with this file, so the inputs match. `compare` reports, per
+kernel, how many cases are bit-for-bit equal (NaN payloads included) and which
+differ.
 
 The cases: `isa.py`'s build matrix (every head dim of the ladders, each
 feature in bf16 and f16, the knob arms), plus, per head dim, bottom-right
 causal, a numeric window under the bottom-right diagonal, and a compact
 varlen batch (plain, BHSS bias, dropout). Shapes are ragged (Sq 157, Sk 211:
-tails and rows without keys) with GQA (Hq 4, Hk 2), except under
+tails and rows without keys), plus tall and wide shapes (whole blocks that
+see nothing), with GQA (Hq 4, Hk 2), except under
 `strides_constexpr`, whose folded strides are a contiguous BHSD tensor with
 Sq == Sk and no GQA; dQ and dK/dV take random LSE and Delta, one LSE row
 +inf.
@@ -28,10 +30,22 @@ Sq == Sk and no GQA; dQ and dK/dV take random LSE and Delta, one LSE row
 Use it to check a change that must not move numerics (a refactor, a port, a
 schedule change claimed exact). The compiled ISA of the two trees may differ;
 this compares what the kernels compute.
+
+`--heads H,HK` sets the head counts (default 4,2). `--pack G` and
+`--pack_reference G` compare GQA head packing within one tree: every forward
+(main body) and dQ case whose planned BLOCK_M B allows it runs packed
+(`q_heads_per_block` G at BLOCK_M B) under `--pack`, and unpacked at BLOCK_M
+B / G under `--pack_reference`; a case that allows neither runs as planned in
+both. Run both with the same `--heads` (a GQA ratio that G divides):
+
+    python ab.py run --out /tmp/pack --heads 16,2 --pack 8 --kernel fwd
+    python ab.py run --out /tmp/ref --heads 16,2 --pack_reference 8 --kernel fwd
+    python ab.py compare /tmp/ref /tmp/pack
 """
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import subprocess
@@ -48,10 +62,24 @@ KERNELS = isa.KERNELS
 SQ, SK, H, HK = 157, 211, 4, 2
 SEQS = ((61, 97), (157, 13), (1, 211), (40, 40))
 WINDOW = (37, 11)
+# Tall and wide shapes: whole Q blocks (tall, bottom-right) and KV blocks
+# (wide, top-left or a window) that see nothing, past any BLOCK_M or BLOCK_N.
+TALL, WIDE = (700, 90), (90, 700)
+# `unsafe_no_kv_clamp` promises seqlen_k % BLOCK_N == 0 (`tuning_fwd`); at SK
+# the kernel reads rows past K and V, whose contents vary from run to run, so
+# its cases take a seqlen_k that is a multiple of every BLOCK_N (<= 128).
+NO_CLAMP_SK = 256
+# Padded head dims as callers pass them, besides the matrix's rung - 5 (whose
+# last vector straddles the head dim): multiples of 8 below the rung (whole
+# slack vectors) and of 4 (half a vector), as (head dim, the rung the policy
+# pads it to).
+PADDED_HEAD_DIMS = ((120, 128), (152, 160), (176, 192), (216, 224), (360, 384), (500, 512))
+DKDV_PADDED_HEAD_DIMS = PADDED_HEAD_DIMS + ((300, 320), (440, 448))
 
 
-def cases(kernels):
-    """Every case of `kernels`: `isa.matrix(kernel, 'full')` plus the extras."""
+def cases(kernels, only=None):
+    """Every case of `kernels`: `isa.matrix(kernel, 'full')` plus the extras;
+    with `only`, those whose name contains it."""
     out = []
     for kernel in kernels:
         out.extend(isa.matrix(kernel, 'full'))
@@ -63,19 +91,70 @@ def cases(kernels):
             out.append(dict(base, hd=hd, causal_type=0, varlen=True))
             out.append(dict(base, hd=hd, causal_type=0, varlen=True, bias=True))
             out.append(dict(base, hd=hd, causal_type=2, varlen=True, dropout=True))
+            out.append(dict(base, hd=hd, causal_type=2, shape=TALL))
+            out.append(dict(base, hd=hd, causal_type=3, window=WINDOW, shape=TALL))
+            out.append(dict(base, hd=hd, causal_type=1, shape=WIDE))
+            out.append(dict(base, hd=hd, causal_type=3, window=WINDOW, shape=WIDE))
+        padded = DKDV_PADDED_HEAD_DIMS if kernel == 'dkdv' else PADDED_HEAD_DIMS
+        for head_dim, hd in padded:
+            pad = dict(base, hd=hd, padded=True, head_dim=head_dim)
+            out.append(dict(pad, causal_type=0))
+            out.append(dict(pad, causal_type=2))
+            out.append(dict(pad, causal_type=3, window=WINDOW))
+            out.append(dict(pad, causal_type=0, varlen=True, bias=True))
+            out.append(dict(pad, causal_type=2, varlen=True, dropout=True))
+            out.append(dict(pad, dtype='f16', causal_type=1, shape=WIDE))
+    for b in out:
+        if (b.get('overrides') or {}).get('unsafe_no_kv_clamp') and not b.get('shape'):
+            b['shape'] = (SQ, NO_CLAMP_SK)
+    if only:
+        out = [b for b in out if only in case_name(b)]
     return out
 
 
 def case_name(b):
     name = isa.build_name(b)
+    if b.get('head_dim'):
+        name += f"_h{b['head_dim']}"
     if b.get('window'):
         name += '_w{}.{}'.format(*b['window'])
     if b.get('varlen'):
         name += '_varlen'
+    if b.get('shape'):
+        name += '_s{}x{}'.format(*b['shape'])
     return name
 
 
-def run_case(b, out):
+def pack_overrides(dispatcher, meta, knobs, given, runtime, g):
+    """`(packed, reference)` overrides for GQA head packing at `g` heads, or
+    None where a case allows neither (another body, a BLOCK_M too small, a
+    pinned geometry, folded strides). Planned both ways, so both runs decide alike."""
+    import importlib
+
+    import tuning_fwd as root_fwd
+
+    if 'q_heads_per_block' not in knobs.__dataclass_fields__:
+        return None
+    given = dict(given or {})
+    if given.keys() & {'block_m', 'num_waves', 'q_heads_per_block'}:
+        return None
+    # A `strides_constexpr` case folds its strides as a contiguous BHSD tensor
+    # without GQA (`run_case`), which no packed build takes.
+    if given.get('strides_constexpr'):
+        return None
+    packed = dict(given, block_m=knobs.block_m, q_heads_per_block=g)
+    reference = dict(given, block_m=knobs.block_m // g)
+    for over in (packed, reference):
+        try:
+            m, k = dispatcher.plan('gfx1201', meta, overrides=over, **runtime)
+            if dispatcher is root_fwd and importlib.import_module('gfx1201.tuning_fwd').body(m, k) != 'main':
+                return None
+        except (ValueError, AssertionError):
+            return None
+    return packed, reference
+
+
+def run_case(b, out, pack=None):
     import torch
 
     import fmha_utils as fmha
@@ -83,7 +162,7 @@ def run_case(b, out):
 
     dispatcher = __import__(f"tuning_{b['kernel']}")
     hd = b['hd']
-    head_dim = hd - 5 if b['padded'] else hd
+    head_dim = b.get('head_dim') or (hd - 5 if b['padded'] else hd)
     hdv = b.get('head_dim_v')
     head_dim_v = hdv if hdv and b['kernel'] == 'fwd' else (hdv - 5 if b['padded'] else hdv) if hdv else head_dim
     meta = FmhaInputMetadata(num_heads=H,
@@ -94,10 +173,31 @@ def run_case(b, out):
                              causal_type=b['causal_type'],
                              bias=b['bias'],
                              dropout=b['dropout'])
-    meta, knobs = dispatcher.plan('gfx1201', meta, overrides=b.get('overrides') or None)
+    folded = bool((b.get('overrides') or {}).get('strides_constexpr'))
+    # The call's runtime values, for the per-call rules.
+    if b.get('varlen'):
+        plan_q, plan_k = max(a for a, _ in SEQS), max(c for _, c in SEQS)
+    else:
+        plan_q, plan_k = SQ, SQ if folded else SK
+    # A causal type fixes its window bounds (`plan` fills them); a window case
+    # has its own. An older tree's `plan` may take fewer values (`--flyc`).
+    runtime = dict(max_seqlen_q=plan_q, max_seqlen_k=plan_k)
+    if b.get('window'):
+        runtime.update(window_left=b['window'][0], window_right=b['window'][1])
+    takes = inspect.signature(dispatcher.plan).parameters
+    runtime = {k: v for k, v in runtime.items() if k in takes}
+    plan_meta = meta
+    meta, knobs = dispatcher.plan('gfx1201',
+                                  meta,
+                                  overrides=b.get('overrides') or None,
+                                  **runtime)
+    if pack is not None and b['kernel'] != 'dkdv':
+        g, reference = pack
+        over = pack_overrides(dispatcher, plan_meta, knobs, b.get('overrides'), runtime, g)
+        if over is not None:
+            meta, knobs = dispatcher.plan('gfx1201', plan_meta, overrides=over[1 if reference else 0], **runtime)
     fn = dispatcher.builder('gfx1201', meta, knobs)
     dt = torch.bfloat16 if b['dtype'] == 'bf16' else torch.float16
-    folded = bool((b.get('overrides') or {}).get('strides_constexpr'))
     hk = H if folded else HK
     gen = torch.Generator(device='cuda')
     gen.manual_seed(int(hashlib.sha256(case_name(b).encode()).hexdigest()[:15], 16))
@@ -122,7 +222,8 @@ def run_case(b, out):
         kw = dict(num_seqlens=nseq, varlen=varlen)
         z = nseq
     else:
-        batch, sq_t, sk_t, mq, mk = 2, SQ, SK, SQ, SK
+        sq, sk = b.get('shape') or (SQ, SK)
+        batch, sq_t, sk_t, mq, mk = 2, sq, sk, sq, sk
         if folded:
             sk_t = mk = SQ
         kw = dict(varlen=fmha.varlen_dense(principal_diagonal=fmha.VARLEN_PRINCIPAL_DIAGONAL_BOTTOM_RIGHT)
@@ -141,8 +242,15 @@ def run_case(b, out):
         w = d if folded else -(-d // 8) * 8
         return torch.full((batch, heads, rows, w), float('nan'), device='cuda', dtype=dt)
 
+    def score(src):
+        # A bias or dB row pitch covers ceil8(max_seqlen_k) (the 8xD contract,
+        # `host._check_score_pitch`), the slack NaN.
+        full = torch.full((z, H, mq, -(-mk // 8) * 8), float('nan'), device='cuda', dtype=dt)
+        full[..., :mk] = src
+        return full
+
     if b['bias']:
-        kw['bias'] = randn(z, H, mq, mk)
+        kw['bias'] = score(randn(z, H, mq, mk))[..., :mk]
     if b['dropout']:
         kw.update(dropout_p=0.2,
                   philox_seed=0x123456789ABCDEF0,
@@ -166,8 +274,8 @@ def run_case(b, out):
         if b['kernel'] == 'dq':
             dq = nan_like(H, sq_t, head_dim)
             if b['bias']:
-                kw['dbias'] = torch.full_like(kw['bias'], float('nan'))
-                saved['dbias'] = kw['dbias']
+                saved['dbias'] = score(float('nan'))
+                kw['dbias'] = saved['dbias'][..., :mk]
             fn(q, k, v, do, dq[..., :head_dim], lse, delta, batch, mq, **kw)
             saved['dq'] = dq
         else:
@@ -179,17 +287,19 @@ def run_case(b, out):
     torch.save({n: t.cpu() for n, t in saved.items()}, os.path.join(out, case_name(b) + '.pt'))
 
 
-def worker(flyc, out, kernels, shard, nshards):
+def worker(flyc, out, kernels, shard, nshards, heads, pack, only):
+    global H, HK
+    H, HK = heads
     sys.path.insert(0, flyc)
     sys.path.append(os.environ['AOTRITON_FLYDSL_KERNEL_ROOT'])
     os.environ['FLYDSL_RUNTIME_ENABLE_CACHE'] = '0'
     failed = 0
-    for i, b in enumerate(cases(kernels)):
+    for i, b in enumerate(cases(kernels, only)):
         if i % nshards != shard:
             continue
         print(case_name(b), flush=True)
         try:
-            run_case(b, out)
+            run_case(b, out, pack)
         except Exception:
             failed += 1
             print(f'FAILED {case_name(b)}', flush=True)
@@ -197,7 +307,7 @@ def worker(flyc, out, kernels, shard, nshards):
     sys.exit(1 if failed else 0)
 
 
-def run(flyc, out, kernels, gpus, per_gpu):
+def run(flyc, out, kernels, gpus, per_gpu, heads, pack, only):
     os.makedirs(out, exist_ok=True)
     jobs = len(gpus) * per_gpu
     procs = []
@@ -205,10 +315,11 @@ def run(flyc, out, kernels, gpus, per_gpu):
         env = dict(os.environ, HIP_VISIBLE_DEVICES=gpus[s % len(gpus)])
         log = open(os.path.join(out, f'worker{s}.log'), 'w')
         cmd = [sys.executable, __file__, 'worker', '--flyc', flyc, '--out', out,
-               '--kernels', json.dumps(kernels), '--shard', str(s), '--nshards', str(jobs)]
+               '--kernels', json.dumps(kernels), '--shard', str(s), '--nshards', str(jobs),
+               '--heads', ','.join(map(str, heads)), '--pack', json.dumps(pack), '--only', only or '']
         procs.append(subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=flyc))
     rcs = [p.wait() for p in procs]
-    n = len(cases(kernels))
+    n = len(cases(kernels, only))
     done = sum(1 for f in os.listdir(out) if f.endswith('.pt'))
     print(f'{done}/{n} cases saved to {out}' + ('' if not any(rcs) else ' (failures: see worker*.log)'))
     return not any(rcs)
@@ -255,21 +366,50 @@ def main():
     r.add_argument('--flyc', default=FLYC, help='the modules/flash/flyc directory whose kernels to build')
     r.add_argument('--gpus', default='0', help='HIP device ids, one worker set per id')
     r.add_argument('--per_gpu', type=int, default=4, help='worker processes per GPU')
+    r.add_argument('--heads', default=f'{H},{HK}', help='H,HK: query and KV head counts')
+    r.add_argument('--pack', type=int, default=None, help='GQA head packing: G query heads per block')
+    r.add_argument('--pack_reference',
+                   type=int,
+                   default=None,
+                   help='the unpacked reference of --pack G: BLOCK_M / G rows, one head')
+    r.add_argument('--only', default=None, help='the cases whose name contains this (`_p1`: padded)')
     w = sub.add_parser('worker')
     w.add_argument('--flyc', required=True)
     w.add_argument('--out', required=True)
     w.add_argument('--kernels', required=True)
     w.add_argument('--shard', type=int, required=True)
     w.add_argument('--nshards', type=int, required=True)
+    w.add_argument('--heads', required=True)
+    w.add_argument('--pack', required=True)
+    w.add_argument('--only', default='')
     c = sub.add_parser('compare')
     c.add_argument('a')
     c.add_argument('b')
     a = p.parse_args()
     if a.cmd == 'worker':
-        worker(a.flyc, a.out, json.loads(a.kernels), a.shard, a.nshards)
+        pack = json.loads(a.pack)
+        worker(a.flyc,
+               a.out,
+               json.loads(a.kernels),
+               a.shard,
+               a.nshards,
+               tuple(int(x) for x in a.heads.split(',')),
+               tuple(pack) if pack else None,
+               a.only or None)
     elif a.cmd == 'run':
         kernels = list(KERNELS if a.kernel == 'all' else (a.kernel,))
-        sys.exit(0 if run(os.path.abspath(a.flyc), a.out, kernels, a.gpus.split(','), a.per_gpu) else 1)
+        if a.pack and a.pack_reference:
+            sys.exit('--pack and --pack_reference are the two runs of one comparison: give one')
+        pack = (a.pack, False) if a.pack else (a.pack_reference, True) if a.pack_reference else None
+        heads = tuple(int(x) for x in a.heads.split(','))
+        sys.exit(0 if run(os.path.abspath(a.flyc),
+                          a.out,
+                          kernels,
+                          a.gpus.split(','),
+                          a.per_gpu,
+                          heads,
+                          pack,
+                          a.only) else 1)
     else:
         sys.exit(0 if compare(a.a, a.b) else 1)
 

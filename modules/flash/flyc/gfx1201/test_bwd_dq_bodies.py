@@ -10,7 +10,8 @@ varlen with both LSE layouts, and the TH layout on a dense call; VarlenBits bit 
 (`principal_diagonal_choice`) over dense and varlen shapes; and every value of
 the knobs: `kv_prefetch_dist` (0, 1) and `kt_lds_layout` ('scalar', i.e. K^T
 derived from the K tile, and 'transposed') at every head dim, plus fp_mode,
-lpt_tile_order, kv_addr_hoist, sched_strategy, block_n, num_waves and shards.
+lpt_tile_order, kv_addr_hoist, sched_strategy, block_n, num_waves, shards and
+tile_fastest_kv_bytes (the grid order).
 
 Each build comes from the dispatcher (`tuning_dq.plan` / `builder`, plus the
 case's knob overrides). Rows that see no key run twice, with the forward's +inf
@@ -62,8 +63,9 @@ HEAD_DIMS = (16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256, 384, 512)
 
 
 @functools.cache
-def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=()):
-    """(launcher, knobs) of the plan for real head dim `d`, `overrides` pinned."""
+def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=(), **runtime):
+    """(launcher, knobs) of the plan for real head dim `d`, `overrides` pinned,
+    for a call with these runtime values (`fmha.plan_runtime`)."""
     meta = FmhaInputMetadata(num_heads=num_heads,
                              block_dmodel=None,
                              head_dim=d,
@@ -71,7 +73,7 @@ def _build(d, dtype, causal_type, bias, dropout, num_heads, overrides=()):
                              causal_type=causal_type,
                              bias=bias,
                              dropout=dropout)
-    meta, knobs = tuning_dq.plan("gfx1201", meta, overrides=dict(overrides) or None)
+    meta, knobs = tuning_dq.plan("gfx1201", meta, overrides=dict(overrides) or None, **runtime)
     return tuning_dq.builder("gfx1201", meta, knobs), knobs, meta.block_dmodel
 
 
@@ -79,7 +81,11 @@ def _run(tag, key, args, dq, dbias, kwargs, db_owned=None):
     """One launch on NaN-filled dQ and dB; every owned element written. `db_owned`
     lists the blocks of dB (index tuples) a varlen launch owns: each sequence's
     slot, its local rows and columns."""
-    fn = _build(*key)[0]
+    runtime = fmha.plan_runtime(key[2],
+                                args[-1],
+                                kwargs.get("seqlen_k"),
+                                kwargs.get("window"))
+    fn = _build(*key, **runtime)[0]
     dq.fill_(float("nan"))
     if dbias is not None:
         dbias.fill_(float("nan"))
@@ -103,11 +109,13 @@ def _dense_case(head_dim,
                 dtype="bf16",
                 overrides=(),
                 nan_slack=None,
-                lse_layout="ht"):
-    """B2 H4 Hk2 (GQA) on `shape`, against fp64, with each LSE variant of rows that
-    see no key. `nan_slack` (default: `padded`) NaN-fills the padded slack."""
+                lse_layout="ht",
+                heads=(4, 2)):
+    """B2 H4 Hk2 (GQA; `heads`: (H, Hk)) on `shape`, against fp64, with each LSE
+    variant of rows that see no key. `nan_slack` (default: `padded`) NaN-fills
+    the padded slack. Returns (dQ, dB or None) per LSE variant."""
     dt = dtype_of(dtype)
-    b, h, hk = 2, 4, 2
+    b, (h, hk) = 2, heads
     sq, sk = shape
     d = head_dim - 5 if padded else head_dim     # slack up to ceil8(d)
     nan_slack = padded if nan_slack is None else nan_slack
@@ -126,7 +134,7 @@ def _dense_case(head_dim,
     dq = operand(b, h, sq, d, dt=dt, nan_slack=padded)
     scale = d ** -0.5
     mask = band(causal_type, window, p, sq, sk)
-    bias_t = torch.randn(b, h, sq, sk, device="cuda", dtype=dt) if bias else None
+    bias_t = operand(b, h, sq, sk, dt=dt, nan_slack=True) if bias else None
     keep = dense_keep(b, h, sq, sk) if dropout else None
     r = bwd_reference(q, k, v, do, scale, mask=mask, bias=bias_t, keep=keep)
     kw = dict(seqlen_k=sk, scale=scale)
@@ -135,22 +143,25 @@ def _dense_case(head_dim,
     kw["varlen"] = fmha.varlen_dense(principal_diagonal=PRINCIPAL_DIAGONAL[p], lse_layout=LSE_LAYOUTS[lse_layout])
     dbias = None
     if bias:
-        dbias = torch.empty(b, h, sq, sk, device="cuda", dtype=dt)
+        dbias = operand(b, h, sq, sk, dt=dt, nan_slack=True)
         kw["bias"] = bias_t
     if dropout:
         kw.update(dropout_kwargs())
     key = (d, dtype, causal_type, bias, dropout, h, tuple(sorted(overrides)))
+    outs = []
     for lse_name, lse in dead_lse_variants(r["lse"], r["live"]):
         rows = (lse, r["delta"])
         if lse_layout == "th":      # (B, H, Sq) -> (B * Sq, H)
             rows = tuple(t.transpose(1, 2).reshape(b * sq, h).contiguous() for t in rows)
         else:
             rows = tuple(t.reshape(b * h, sq).contiguous() for t in rows)
-        tag = f"{key} w={window} p={p} {shape} lse={lse_name} {lse_layout}"
+        tag = f"{key} w={window} p={p} {shape} lse={lse_name} {lse_layout} heads={heads}"
         _run(tag, key, (q, k, v, do, dq, *rows, b, sq), dq, dbias, kw)
         check_dq(f"dQ {tag}", dq, r["dq"], r["live"])
         if bias:
             check_dq(f"dB {tag}", dbias, r["ds"])
+        outs.append((dq.clone(), None if dbias is None else dbias.clone()))
+    return outs
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -187,7 +198,7 @@ def test_bias_no_db(head_dim):
     v = torch.randn_like(k)
     do = torch.randn_like(q)
     dq = torch.empty_like(q)
-    bias = torch.randn(b, h, sq, sk, device="cuda", dtype=torch.bfloat16)
+    bias = operand(b, h, sq, sk, dt=torch.bfloat16, nan_slack=True)
     scale = head_dim ** -0.5
     r = bwd_reference(q, k, v, do, scale, bias=bias)
     db_row = torch.full((1, 1, 1, sk), float("nan"), device="cuda", dtype=torch.bfloat16)
@@ -203,13 +214,23 @@ def test_bias_no_db(head_dim):
     check_dq(f"dQ {tag}", dq, r["dq"], r["live"])
 
 
-def _varlen_case(head_dim, seqs, p=0, causal_type=0, window=None, bias=False, dropout=False, lse_layout="ht"):
-    """A compact batch of `seqs` (H4 Hk2), each sequence against its own fp64
-    reference, with each LSE variant of rows that see no key. The bias (and dB) is
-    BHSS, (sequences, H, max_sq, max_sk) with rows and columns local to each
-    sequence. The dropout stream's planes are (sequence, head), its rows and
-    columns local, pitched by the max lengths."""
-    h, hk = 4, 2
+def _varlen_case(head_dim,
+                 seqs,
+                 p=0,
+                 causal_type=0,
+                 window=None,
+                 bias=False,
+                 dropout=False,
+                 lse_layout="ht",
+                 overrides=(),
+                 heads=(4, 2)):
+    """A compact batch of `seqs` (H4 Hk2; `heads`: (H, Hk)), each sequence against
+    its own fp64 reference, with each LSE variant of rows that see no key. The
+    bias (and dB) is BHSS, (sequences, H, max_sq, max_sk) with rows and columns
+    local to each sequence. The dropout stream's planes are (sequence, head), its
+    rows and columns local, pitched by the max lengths. Returns (dQ, dB or None)
+    per LSE variant."""
+    h, hk = heads
     cu_q, cu_k, varlen = varlen_batch(seqs, p, LSE_LAYOUTS[lse_layout])
     tq, tk = cu_q[-1], cu_k[-1]
     mq, mk = max(a for a, _ in seqs), max(c for _, c in seqs)
@@ -219,7 +240,7 @@ def _varlen_case(head_dim, seqs, p=0, causal_type=0, window=None, bias=False, dr
     v = torch.randn_like(k)
     do = torch.randn_like(q)
     dq = torch.empty_like(q)
-    bias_t = torch.randn(len(seqs), h, mq, mk, device="cuda", dtype=torch.bfloat16) if bias else None
+    bias_t = operand(len(seqs), h, mq, mk, dt=torch.bfloat16, nan_slack=True) if bias else None
     keep_all = dropout_keep(len(seqs) * h, mq, mk).view(len(seqs), h, mq, mk) if dropout else None
     scale = head_dim ** -0.5
     lse = torch.empty(h, tq, device="cuda")
@@ -243,22 +264,25 @@ def _varlen_case(head_dim, seqs, p=0, causal_type=0, window=None, bias=False, dr
         kw["window"] = window
     dbias = None
     if bias:
-        dbias = torch.empty(len(seqs), h, mq, mk, device="cuda", dtype=torch.bfloat16)
+        dbias = operand(len(seqs), h, mq, mk, dt=torch.bfloat16, nan_slack=True)
         kw["bias"] = bias_t
     if dropout:
         kw.update(dropout_kwargs())
-    key = (head_dim, "bf16", causal_type, bias, dropout, h, ())
+    key = (head_dim, "bf16", causal_type, bias, dropout, h, overrides)
     owned = [(z, slice(None), slice(0, sq), slice(0, sk)) for z, (sq, sk) in enumerate(seqs)]
+    outs = []
     for lse_name, lse_in in dead_lse_variants(lse, live):
         rows = (lse_in, delta)
         if lse_layout == "th":
             rows = tuple(t.t().contiguous() for t in rows)
-        tag = f"{key} w={window} p={p} varlen lse={lse_name} {lse_layout}"
+        tag = f"{key} w={window} p={p} varlen lse={lse_name} {lse_layout} heads={heads}"
         _run(tag, key, (q, k, v, do, dq, *rows, 1, mq), dq, dbias, kw, owned)
         for z, (qs, ks, r) in enumerate(refs):
             check_dq(f"dQ {tag} seq{z}", dq[0, :, qs], r["dq"], r["live"])
             if bias:
                 check_dq(f"dB {tag} seq{z}", dbias[owned[z]], r["ds"])
+        outs.append((dq.clone(), None if dbias is None else dbias.clone()))
+    return outs
 
 
 @pytest.mark.parametrize("lse_layout", tuple(LSE_LAYOUTS))
@@ -274,6 +298,95 @@ def test_varlen(head_dim, causal_type, feature, lse_layout):
                  bias=feature == "bias",
                  dropout=feature == "dropout",
                  lse_layout=lse_layout)
+
+
+@pytest.mark.parametrize("causal_type", (0, 2))
+@pytest.mark.parametrize("head_dim", (64, 256, 512))
+def test_varlen_renumbered(head_dim, causal_type):
+    """The grid renumbered tile-fastest (`tile_fastest_kv_bytes=0`) on a compact
+    batch: each sequence's blocks are renumbered within its grid slot."""
+    _varlen_case(head_dim,
+                 SEQS,
+                 causal_type=causal_type,
+                 dropout=True,
+                 overrides=(("tile_fastest_kv_bytes", 0),))
+
+
+# GQA head packing (`q_heads_per_block`): (head dim, q heads per block, waves,
+# GQA ratio). Each packed build is bitwise the unpacked build at BLOCK_M /
+# q_heads (the same rows, KV regions and order per row), and right against
+# fp64. Unsharded at 4, 8 and 16 waves, 16 rows per head, the K/V prefetch
+# (192), the 16-wide KV tile (224) and head-dim shards (256, 512); a ratio
+# twice the packing puts two blocks on one KV head.
+DQ_PACKING = (
+    (32, 4, 8, 4),
+    (64, 2, 8, 4),
+    (128, 8, 8, 8),
+    (160, 2, 4, 2),
+    (192, 4, 16, 4),
+    (192, 8, 16, 8),
+    (224, 8, 16, 8),
+    (256, 2, 8, 2),
+    (512, 2, 8, 4),
+)
+# (causal type, window, bias, dropout, padded, shape or "varlen")
+DQ_PACK_FEATURES = (
+    (0, None, False, False, False, (333, 517)),
+    (1, None, False, False, False, (333, 517)),
+    (2, None, False, False, False, (517, 333)),
+    (3, (100, 37), False, False, False, (333, 517)),
+    (0, None, True, False, False, (333, 517)),
+    (2, None, False, True, False, (333, 517)),
+    (0, None, True, True, True, (40, 517)),
+    (2, None, False, False, True, (16, 700)),
+    (0, None, True, False, False, "varlen"),
+    (2, None, False, True, False, "varlen"),
+)
+
+
+def _pack_feature_id(f):
+    ct, win, bias, dropout, padded, shape = f
+    shape = shape if isinstance(shape, str) else "x".join(map(str, shape))
+    w = f"w{win[0]}.{win[1]}" if win else ""
+    return f"c{ct}{w}-b{int(bias)}-d{int(dropout)}-p{int(padded)}-{shape}"
+
+
+@pytest.mark.parametrize("feature", DQ_PACK_FEATURES, ids=_pack_feature_id)
+@pytest.mark.parametrize("arm", DQ_PACKING, ids=lambda a: f"{a[0]}-g{a[1]}-w{a[2]}-r{a[3]}")
+def test_head_packing(arm, feature):
+    head_dim, q_heads, waves, ratio = arm
+    causal_type, window, bias, dropout, padded, shape = feature
+    heads = (16, 16 // ratio)
+    packed = (("num_waves", waves), ("q_heads_per_block", q_heads))
+    unpacked = (("num_waves", waves // q_heads),)
+    if shape == "varlen":
+        got = [_varlen_case(head_dim,
+                            SEQS,
+                            causal_type=causal_type,
+                            bias=bias,
+                            dropout=dropout,
+                            overrides=o,
+                            heads=heads) for o in (packed, unpacked)]
+    else:
+        got = [_dense_case(head_dim,
+                           shape,
+                           causal_type=causal_type,
+                           window=window,
+                           bias=bias,
+                           dropout=dropout,
+                           padded=padded,
+                           overrides=o,
+                           heads=heads) for o in (packed, unpacked)]
+    for (dq1, db1), (dq0, db0) in zip(*got):
+        assert torch.equal(dq1.view(torch.int16), dq0.view(torch.int16)), "packed dQ differs from the unpacked build"
+        if db1 is not None:
+            assert torch.equal(db1.view(torch.int16), db0.view(torch.int16)), "packed dB differs from the unpacked build"
+
+
+def test_head_packing_refuses_ratio():
+    """A packed build refuses a call whose GQA ratio is not a multiple of its heads."""
+    with pytest.raises(ValueError, match="GQA ratio"):
+        _dense_case(128, (64, 64), overrides=(("q_heads_per_block", 4),), heads=(4, 2))
 
 
 @pytest.mark.parametrize("dropout", (False, True))
@@ -297,10 +410,10 @@ def test_principal_diagonal(head_dim, p, window, shape):
         _dense_case(head_dim, shape, causal_type=3, window=window, p=p)
 
 
-# The two arms the policy never picks, alone and together, at every head dim:
-# K/V(j+1) carried in VGPRs (`kv_prefetch_dist=1`) and K^T loaded transposed
-# (`kt_lds_layout='transposed'`); the policy's (0, 'scalar': K^T derived from the
-# K tile) is every other test's.
+# The two schedule arms, alone and together, at every head dim: K/V(j+1)
+# carried in VGPRs (`kv_prefetch_dist=1`) and K^T loaded transposed
+# (`kt_lds_layout='transposed'`). The policy picks both at 192 only; (0,
+# 'scalar': K^T derived from the K tile) is every other width's.
 _PF = (("kv_prefetch_dist", 1),)
 _KT = (("kt_lds_layout", "transposed"),)
 SCHEDULES = {"pf1": _PF, "kt_tr": _KT, "pf1_kt_tr": _PF + _KT}
@@ -344,12 +457,13 @@ KNOB_ARMS = (
     (384, 2, {"lpt_tile_order": False}),
     (128, 0, {"kv_addr_hoist": True}),
     (256, 1, {"kv_addr_hoist": True}),
-    (384, 0, {"kv_addr_hoist": False}),
+    (384, 0, {"kv_addr_hoist": True}),
     (512, 1, {"kv_addr_hoist": False}),
-    (512, 0, {"sched_strategy": ""}),
+    (512, 0, {"sched_strategy": "max-memory-clause"}),
+    (384, 2, {"sched_strategy": ""}),
     (128, 0, {"sched_strategy": "max-memory-clause"}),
     (64, 0, {"block_n": 16}),
-    (256, 1, {"block_n": 16}),
+    (256, 1, {"shards": 1, "num_waves": 16, "block_n": 32}),
     (128, 0, {"num_waves": 4}),
     (192, 1, {"num_waves": 8}),
     (384, 0, {"shards": 2, "num_waves": 8}),
@@ -358,6 +472,25 @@ KNOB_ARMS = (
     # The reduction scratch past K and V (16 waves), and 8 shards aliasing V.
     (384, 2, {"shards": 4, "num_waves": 16}),
     (512, 1, {"shards": 8}),
+    # The grid renumbered tile-fastest (`tile_fastest_kv_bytes`): always (0),
+    # by the run-time test, true here (1 byte), and never (negative).
+    (128, 0, {"tile_fastest_kv_bytes": 0}),
+    (512, 2, {"tile_fastest_kv_bytes": 0}),
+    (16, 2, {"tile_fastest_kv_bytes": 0}),
+    (384, 1, {"tile_fastest_kv_bytes": 1}),
+    (96, 0, {"tile_fastest_kv_bytes": 1}),
+    (256, 2, {"tile_fastest_kv_bytes": -1}),
+    # The bias prefetch (B(j+1) carried; inert in "plain") off where the
+    # policy carries it, unsharded and sharded, and on at 192 (16 waves, the
+    # transposed K^T), where it does not.
+    (64, 0, {"bias_prefetch_dist": 0}),
+    (384, 0, {"bias_prefetch_dist": 0}),
+    (192, 0, {"bias_prefetch_dist": 1}),
+    # dB's stores temporal where the policy streams them, and the reverse.
+    (64, 0, {"db_nontemporal": False}),
+    (256, 0, {"db_nontemporal": True}),
+    # dQ's slack zeroed under the transposed K^T (the policy leaves it).
+    (192, 0, {"zero_dq_slack": True}),
 )
 
 

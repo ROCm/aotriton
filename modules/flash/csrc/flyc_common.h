@@ -192,6 +192,24 @@ flyc_grid_axis_order(const Pon& perf, const char* kernel_name) {
   return static_cast<FlycGridAxisOrder>(v);
 }
 
+// GQA head packing: the query heads one block serves, the optional perf() key
+// 'q_heads_per_block' (gfx1201's forward and dQ; absent, as on gfx942 and
+// gfx950: 1). The selector picks a packed image only for a GQA ratio that is a
+// multiple of it (a per-call rule on `gqa_group`); anything else would put
+// heads of two KV heads in one block, so it throws rather than launch.
+inline uint32_t
+flyc_q_heads_per_block(const Pon& perf, int32_t num_head_q, int32_t num_head_k, const char* kernel_name) {
+  const auto opt = perf.get_int("q_heads_per_block");
+  const int64_t q_heads = opt ? *opt : 1;
+  if (q_heads < 1 || (q_heads > 1 && (num_head_k < 1 || (num_head_q / num_head_k) % q_heads != 0))) {
+    AOTRITON_LOG(LOG_ERROR,
+                 "%s grid_calculator: q_heads_per_block=%lld does not divide the GQA ratio %d / %d",
+                 kernel_name, static_cast<long long>(q_heads), num_head_q, num_head_k);
+    throw std::runtime_error("flyc grid_calculator: q_heads_per_block does not divide the GQA ratio");
+  }
+  return static_cast<uint32_t>(q_heads);
+}
+
 }  // namespace AOTRITON_NS::v3::flash
 
 #endif

@@ -30,8 +30,9 @@ def pointer_load(result_type, ptr):
     return _llvm.LoadOp(result_type, utils.llvm_value(ptr)).result
 
 
-def pointer_store(value, ptr):
-    return _llvm.StoreOp(utils.llvm_value(value), utils.llvm_value(ptr))
+def pointer_store(value, ptr, nontemporal=None):
+    """`nontemporal`: a streaming store, written once and not read back soon."""
+    return _llvm.StoreOp(utils.llvm_value(value), utils.llvm_value(ptr), nontemporal=nontemporal)
 
 
 def load_vec(ptr, base64, off, width, elem):
@@ -39,8 +40,8 @@ def load_vec(ptr, base64, off, width, elem):
     return pointer_load(Vec.make_type(width, elem), utils.split_ptr(ptr, base64, off, elem.ir_type))
 
 
-def store_vec(ptr, base64, off, val, elem):
-    pointer_store(val, utils.split_ptr(ptr, base64, off, elem.ir_type))
+def store_vec(ptr, base64, off, val, elem, nontemporal=None):
+    pointer_store(val, utils.split_ptr(ptr, base64, off, elem.ir_type), nontemporal)
 
 
 def load_elem(ptr, index, elem):

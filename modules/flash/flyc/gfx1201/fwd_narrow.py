@@ -33,8 +33,9 @@ This body is the forward at K prefetch distance 0, row-major V (the policy's
 head dims 16 and 32), with the kernel name, launch ABI and call interface of
 `fwd.py`. Its knobs: `block_m`, `block_n`, `kv_addr_hoist`, `sched_strategy`
 (the stock scheduler non-causal), `fp_mode`, `lpt_tile_order`,
-`flat_work_group_size`, `d_offset` (a V/O column window),
-`strides_constexpr` (folded strides) and `unsafe_no_kv_clamp`.
+`tile_fastest_kv_bytes` and `bias_pitch_head_fastest` (the grid order),
+`flat_work_group_size`, `d_offset` (a V/O column window), `strides_constexpr`
+(folded strides) and `unsafe_no_kv_clamp`.
 """
 
 import math
@@ -87,10 +88,13 @@ class NarrowTraits:
     strides_constexpr: bool
     stride_token: int        # num_heads * head_dim, read only by strides_constexpr
     lpt_tile_order: bool
+    tile_fastest_kv_bytes: int
+    bias_pitch_head_fastest: bool  # a bias build at a 4 KiB-multiple pitch keeps the grid head-fastest
     fp_mode: str
     sched_strategy: str
     philox_width: int
     sm_scale: float
+    skip_unit_rescale: bool  # O *= corr skipped when corr is 1.0 on every lane (`softmax.rescale`)
 
     @property
     def num_waves(self):
@@ -130,6 +134,9 @@ def narrow_traits(meta, knobs):
     v_layout = knobs.v_lds_layout
     if v_layout is None:
         v_layout = "transposed" if knobs.k_prefetch_dist else "row"
+    assert knobs.q_heads_per_block in (None, 1), (
+        f"GQA head packing is the main body's: the narrow body serves one head, got "
+        f"q_heads_per_block={knobs.q_heads_per_block}")
     assert knobs.k_prefetch_dist == 0 and knobs.v_prefetch_dist == 1 and v_layout == "row", (
         f"the narrow body stages K at distance 0 and V row-major, prefetched: k_prefetch_dist="
         f"{knobs.k_prefetch_dist} v_prefetch_dist={knobs.v_prefetch_dist} v_lds_layout={v_layout}")
@@ -176,10 +183,13 @@ def narrow_traits(meta, knobs):
                         strides_constexpr=bool(knobs.strides_constexpr),
                         stride_token=meta.num_heads * hd if knobs.strides_constexpr else 0,
                         lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
+                        tile_fastest_kv_bytes=knobs.tile_fastest_kv_bytes,
+                        bias_pitch_head_fastest=bool(meta.bias) and bool(knobs.bias_pitch_head_fastest),
                         fp_mode=knobs.fp_mode,
                         sched_strategy=sched,
                         philox_width=knobs.philox_width,
-                        sm_scale=sm_scale)
+                        sm_scale=sm_scale,
+                        skip_unit_rescale=bool(knobs.skip_unit_rescale))
 
 
 
@@ -291,16 +301,22 @@ def build_fwd_narrow_module_primary(meta, knobs):
         wave_q_offset = wave_id * flex_gemm.MMA
         lanes = flex_gemm.Lane(tr.dtype, lane)
 
-        # Grid (head, q tile, batch), head fastest: under causal a tile's cost
-        # grows with its index, so a scheduling group of one tile index has a
-        # uniform duration. LPT reverses the tile index: costly tiles first.
-        head_q = fx.Index(gpu.block_idx.x)
-        if const_expr(tr.lpt_tile_order):
-            # Max_seqlen_q: the reversal permutes the grid, sized from it.
-            _ntiles = (fx.Index(max_seqlen_q) + (block_m - 1)) // block_m
-            q_tile_idx = _ntiles - fx.Index(1) - fx.Index(gpu.block_idx.y)
-        else:
-            q_tile_idx = fx.Index(gpu.block_idx.y)
+        # Grid (head, q tile, batch), head fastest; renumbered so consecutive
+        # blocks share a head's K and V where those outgrow the cache
+        # (`tile_fastest_kv_bytes`). LPT reverses the tile index: costly
+        # causal tiles first.
+        _renumber = utils.kv_over(tr.tile_fastest_kv_bytes,
+                                  num_head_k,
+                                  max_seqlen_k,
+                                  (tr.head_dim + tr.vo_width) * 2)
+        if const_expr(tr.bias_pitch_head_fastest):
+            # Not at a bias pitch that aliases (`utils.unless_bias_pitch_aliases`).
+            _renumber = utils.unless_bias_pitch_aliases(_renumber, stride_b_seq_q)
+        head_q, q_tile_idx = utils.grid_q_tile(num_head_q,
+                                               max_seqlen_q,
+                                               block_m,
+                                               lpt=tr.lpt_tile_order,
+                                               renumber=_renumber)
         start_q = q_tile_idx * block_m
 
         # Under varlen the grid's Q extent is Max_seqlen_q's, so whole blocks
@@ -375,8 +391,8 @@ def build_fwd_narrow_module_primary(meta, knobs):
 
         # Padded head: a column is valid iff < hdim (QK columns: hdim_qk; V/O:
         # hdim_vo). Unpadded builds emit no masking.
-        qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
-        vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
+        qk_cols = utils.HeadCols(hdim_qk, active=tr.padded, elem_dtype=elem)
+        vo_cols = utils.HeadCols(hdim_vo, active=tr.padded, elem_dtype=elem)
 
         # How K and V are read: their address split and load instruction,
         # `start -> (row, col) -> vector`.
@@ -391,35 +407,6 @@ def build_fwd_narrow_module_primary(meta, knobs):
                 col = fx.Index(tr.d_offset) + col
             return gemm_load_unmasked(vs, v_load_plan, vo_cols, fetch_v(kv), col)
 
-        # ---- Q: resident B packs ----
-        # The lane's Q row and its columns per k-step.
-        q_n, q_k = flex_gemm.b_coords(qk, lanes)
-        ctx.q_rows = [start_q + wave_q_offset + q_n[0]]
-        ctx.q_row_i32s = [fx.Int32(r) for r in ctx.q_rows]
-        # Rows within the tile: the 64-bit offset stays small.
-        q_rows_in_tile = [wave_q_offset + q_n[0]]
-        q_ap = utils.Aperture(qk_cols, rows=fmha.MaskedAxis(fx.Index(seqlen_q_i32)))
-        q_tile_base = q_tbase(_q_start_addr)
-
-        def fetch_q(row, col):
-            return tensor_io.load_vec(q_ptr, q_tile_base, q_toff(row, col), 8, elem)
-
-        q_packs, ctx.q_in_bounds = flex_gemm.resident_packs(qk,
-                                                      q_ap,
-                                                      fetch_q,
-                                                      ctx.q_rows,
-                                                      q_rows_in_tile,
-                                                      q_k,
-                                                      col0=0)
-
-        # Softmax constants; the hooks read the rest from ctx.
-        ctx.c_neg_inf = fx.Float32(float("-inf"))
-        # The KV column of each S value in the tile at `kv` (S^T's A rows),
-        # flattened, in kv's type; emitted where the hooks ask.
-        ctx.s_cols = lambda qt, kv: [c for o in flex_gemm.acc_coords(qk, lanes, qt, kv) for c in o]
-        ctx.seqlen_q = seqlen_q_i32
-        ctx.seqlen_k = seqlen_k_i32
-
         # The band, resolved per sequence (causal sentinels, VarlenBits bit 18
         # `principal_diagonal_choice`); i32 throughout, bounds go negative.
         if const_expr(tr.causal):
@@ -432,6 +419,8 @@ def build_fwd_narrow_module_primary(meta, knobs):
         # ---- KV regions: masks only in the masked loop ----
         # Banded: [left-masked][full][right-masked], cut from one visited range.
         # Otherwise: full tiles, then the ragged tail. A dead block walks none.
+        # They come before Q: a block that sees no key (a causal or windowed
+        # block above the band when Sq > Sk, an empty sequence) loads no Q.
         if const_expr(tr.causal):
             _r = fmha.decompose_causal_regions(start_q,
                                                seqlen_q_i32,
@@ -454,9 +443,40 @@ def build_fwd_narrow_module_primary(meta, knobs):
             regions = flex_gemm.KvRegions.tail(_full_end, _kv_upper)
             _kv_tiles_i32 = fx.Int32(_kv_upper)
             _first_col = fx.Index(0)
+        _sees_kv = _kv_tiles_i32 > fx.Int32(0)
+
+        # ---- Q: resident B packs ----
+        # The lane's Q row and its columns per k-step.
+        q_n, q_k = flex_gemm.b_coords(qk, lanes)
+        ctx.q_rows = [start_q + wave_q_offset + q_n[0]]
+        ctx.q_row_i32s = [fx.Int32(r) for r in ctx.q_rows]
+        # Rows within the tile: the 64-bit offset stays small.
+        q_rows_in_tile = [wave_q_offset + q_n[0]]
+        q_ap = utils.Aperture(qk_cols, rows=fmha.MaskedAxis(fx.Index(seqlen_q_i32)))
+        q_tile_base = q_tbase(_q_start_addr)
+
+        def fetch_q(row, col):
+            return tensor_io.load_vec(q_ptr, q_tile_base, q_toff(row, col), 8, elem)
+
+        q_packs, ctx.q_in_bounds = flex_gemm.resident_packs(qk,
+                                                      q_ap,
+                                                      fetch_q,
+                                                      ctx.q_rows,
+                                                      q_rows_in_tile,
+                                                      q_k,
+                                                      col0=0,
+                                                      live=_sees_kv)
+
+        # Softmax constants; the hooks read the rest from ctx.
+        ctx.c_neg_inf = fx.Float32(float("-inf"))
+        # The KV column of each S value in the tile at `kv` (S^T's A rows),
+        # flattened, in kv's type; emitted where the hooks ask.
+        ctx.s_cols = lambda qt, kv: [c for o in flex_gemm.acc_coords(qk, lanes, qt, kv) for c in o]
+        ctx.seqlen_q = seqlen_q_i32
+        ctx.seqlen_k = seqlen_k_i32
 
         # ---- prologue: the first tile's V -> VGPRs, if a tile is walked ----
-        _live = fx.Index(fx.Int32(1) if _kv_tiles_i32 > fx.Int32(0) else fx.Int32(0))
+        _live = fx.Index(fx.Int32(1) if _sees_kv else fx.Int32(0))
         _zeros = [Vec.filled(flex_gemm.VEC, 0.0, elem).ir_value() for _ in range(flex_gemm.n_load(vs))]
         ctx.v_regs = ctx.first_tile(lambda: load_v(_first_col), _live, _zeros)
         ctx.m = [fx.as_ir_value(fx.Float32(softmax.M_INIT))]

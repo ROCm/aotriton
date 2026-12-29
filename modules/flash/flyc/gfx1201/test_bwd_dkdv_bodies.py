@@ -11,8 +11,9 @@ with NaN slack, GQA, f16 and bf16; varlen with both LSE layouts, and the TH layo
 on a dense call; VarlenBits bit 18 (`principal_diagonal_choice`) over dense and
 varlen shapes; head_dim != head_dim_v; and the knob arms the policy does not pick
 (block_m, transposed_source, num_waves, lpt_tile_order, addr_hoist, fp_mode,
-sched_strategy, contraction_shards, split_head_dim). `test_team_race` pins the
-fix of the team's exchange race at two Q sub-tiles per block.
+sched_strategy, contraction_shards, split_head_dim, q_prefetch_dist,
+waves_per_eu). `test_team_race` pins the fix of the team's exchange race at two
+Q sub-tiles per block.
 
 Each build comes from the dispatcher (`tuning_dkdv.plan` / `builder`, plus the
 case's knob overrides) and asserts the body (`tuning_dkdv.body`) and team width
@@ -84,8 +85,9 @@ def _regime(head_dim, head_dim_v, overrides):
 
 
 @functools.cache
-def _build(d, dv, dtype, causal_type, bias, dropout, num_heads, overrides=()):
-    """(launcher, regime) of the plan for real head dims (`d`, `dv`), `overrides` pinned."""
+def _build(d, dv, dtype, causal_type, bias, dropout, num_heads, overrides=(), **runtime):
+    """(launcher, regime) of the plan for real head dims (`d`, `dv`), `overrides`
+    pinned, for a call with these runtime values (`fmha.plan_runtime`)."""
     meta = FmhaInputMetadata(num_heads=num_heads,
                              block_dmodel=None,
                              head_dim=d,
@@ -94,7 +96,7 @@ def _build(d, dv, dtype, causal_type, bias, dropout, num_heads, overrides=()):
                              causal_type=causal_type,
                              bias=bias,
                              dropout=dropout)
-    meta, knobs = tuning_dkdv.plan("gfx1201", meta, overrides=dict(overrides) or None)
+    meta, knobs = tuning_dkdv.plan("gfx1201", meta, overrides=dict(overrides) or None, **runtime)
     if gfx1201_tuning_dkdv.body(knobs) == "narrow":
         regime = "narrow"
     else:
@@ -105,7 +107,11 @@ def _build(d, dv, dtype, causal_type, bias, dropout, num_heads, overrides=()):
 def _run(tag, key, regime, args, dk, dv, kwargs):
     """One launch of `key`'s build on NaN-filled dK and dV: the plan must have
     picked `regime`, and every owned element must be written."""
-    fn, got, _ = _build(*key)
+    runtime = fmha.plan_runtime(key[3],
+                                args[-1],
+                                kwargs.get("seqlen_k"),
+                                kwargs.get("window"))
+    fn, got, _ = _build(*key, **runtime)
     assert got == regime, f"{tag}: the plan builds the {got} regime, not {regime}"
     dk.fill_(float("nan"))
     dv.fill_(float("nan"))
@@ -145,7 +151,7 @@ def _dense_case(head_dim,
     dk = operand(b, hk, sk, d, dt=dt, nan_slack=padded)
     dv = operand(b, hk, sk, dv_, dt=dt, nan_slack=padded)
     scale = d ** -0.5
-    bias_t = torch.randn(b, h, sq, sk, device="cuda", dtype=dt) if bias else None
+    bias_t = operand(b, h, sq, sk, dt=dt, nan_slack=True) if bias else None
     keep = dense_keep(b, h, sq, sk) if dropout else None
     r = bwd_reference(q, k, v, do, scale, mask=band(causal_type, window, p, sq, sk), bias=bias_t, keep=keep)
     kw = dict(seqlen_k=sk,
@@ -211,7 +217,7 @@ def _varlen_case(head_dim, seqs, p=0, causal_type=0, window=None, bias=False, dr
     do = torch.randn_like(q)
     dk = torch.empty_like(k)
     dv = torch.empty_like(v)
-    bias_t = torch.randn(len(seqs), h, mq, mk, device="cuda", dtype=torch.bfloat16) if bias else None
+    bias_t = operand(len(seqs), h, mq, mk, dt=torch.bfloat16, nan_slack=True) if bias else None
     keep_all = dropout_keep(len(seqs) * h, mq, mk).view(len(seqs), h, mq, mk) if dropout else None
     scale = head_dim ** -0.5
     lse = torch.empty(h, tq, device="cuda")
@@ -317,6 +323,15 @@ KNOB_ARMS = (
     (256, 0, {"contraction_shards": 2}, (333, 517)),
     (192, 2, {"split_head_dim": False}, (517, 333)),
     (256, 0, {"split_head_dim": False}, (333, 517)),
+    (192, 0, {"q_prefetch_dist": 1}, (333, 517)),
+    (224, 2, {"q_prefetch_dist": 0, "transposed_source": "derived"}, (517, 333)),
+    (320, 0, {"q_prefetch_dist": 0}, (333, 517)),
+    (192, 1, {"q_prefetch_dist": 1, "block_m": 32, "transposed_source": "derived"}, (333, 517)),
+    (384, 1, {"q_prefetch_dist": 0, "waves_per_eu": 0}, (333, 517)),
+    (448, 2, {"q_prefetch_dist": 0, "sched_strategy": ""}, (517, 333)),
+    (512, 0, {"q_prefetch_dist": 1, "num_waves": 8}, (333, 517)),
+    (128, 1, {"waves_per_eu": 8}, (333, 517)),
+    (256, 0, {"waves_per_eu": 8}, (333, 517)),
 )
 
 
@@ -414,8 +429,9 @@ def test_team_race():
         return _bits(dk).clone(), _bits(dv).clone()
 
     want = run(())
-    knobs = _build(hd, hd, "bf16", 0, False, False, h, (("block_m", 32),))[2]
-    assert knobs.block_m == 32 and _build(hd, hd, "bf16", 0, False, False, h, ())[2].block_m == 16
+    runtime = fmha.plan_runtime(0, s)
+    knobs = _build(hd, hd, "bf16", 0, False, False, h, (("block_m", 32),), **runtime)[2]
+    assert knobs.block_m == 32 and _build(hd, hd, "bf16", 0, False, False, h, (), **runtime)[2].block_m == 16
     for z in range(b):
         for i in range(h):
             ref_dk, ref_dv = refs[z * h + i]

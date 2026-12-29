@@ -133,7 +133,7 @@ from arch to tuning module, and four functions everyone calls:
 | function | who calls it |
 |---|---|
 | `aot_builds(arch, meta)` | the ATI description's builder; returns `(build, knobs)` or a generator of `(boxes, build, knobs)` |
-| `plan(arch, meta, <runtime values>)` | JIT callers and tests (flash: `max_seqlen_q=`, `max_seqlen_k=`) |
+| `plan(arch, meta, <runtime values>)` | JIT callers and tests (flash: `max_seqlen_q=`, `max_seqlen_k=`, `window_left=`, `window_right=`, `gqa_group=`; `fmha_utils.plan_runtime` derives them from a call) |
 | `resolve_knobs(arch, meta, overrides=...)` | sweeps and tools pinning a build |
 | `builder(arch, meta, knobs)` | the deferred build; the only one that imports FlyDSL |
 

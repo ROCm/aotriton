@@ -154,9 +154,45 @@ def test_gfx950_fwd_jit_needs_the_values_its_rules_read():
 
 
 def test_gfx1201_fwd_has_one_build():
+    # A functional no rule names (dropout) keeps one build.
     meta = FmhaInputMetadata(num_heads=1,
                              dtype_str='bf16',
                              causal_type=CAUSAL_NONE,
                              block_dmodel=128,
-                             padded_head=True)
+                             padded_head=True,
+                             dropout=True)
     assert isinstance(tuning_fwd.aot_builds('gfx1201', meta), tuple)
+
+
+def test_gfx1201_gqa_packing_rules():
+    """GQA head packing by the call's GQA ratio: packed only for a ratio the
+    rules name; an MHA call needs no sequence length for them."""
+    meta = FmhaInputMetadata(num_heads=16, dtype_str='bf16', causal_type=CAUSAL_NONE, block_dmodel=None, head_dim=128)
+    runtime = dict(max_seqlen_q=16, max_seqlen_k=1024)
+    assert tuning_fwd.plan('gfx1201', meta, gqa_group=8, **runtime)[1].q_heads_per_block == 8
+    assert tuning_fwd.plan('gfx1201', meta, gqa_group=2, **runtime)[1].q_heads_per_block == 2
+    assert tuning_fwd.plan('gfx1201', meta, gqa_group=3, **runtime)[1].q_heads_per_block == 1
+    assert tuning_fwd.plan('gfx1201', meta, gqa_group=8, max_seqlen_q=4096)[1].q_heads_per_block == 1
+    # The ratio from the metadata's head counts.
+    gqa = FmhaInputMetadata(num_heads=16,
+                            num_kv_heads=4,
+                            dtype_str='bf16',
+                            causal_type=CAUSAL_NONE,
+                            block_dmodel=None,
+                            head_dim=128)
+    assert tuning_fwd.plan('gfx1201', gqa, **runtime)[1].q_heads_per_block == 4
+    assert tuning_fwd.plan('gfx1201', meta)[1].q_heads_per_block == 1
+
+
+def test_gfx1201_gqa_packing_yields_to_pinned_geometry():
+    """A call that pins the block's geometry keeps one head per block, where the
+    packing rules would split waves the pinned geometry does not have."""
+    import tuning_dq
+
+    runtime = dict(max_seqlen_q=16, max_seqlen_k=1024, gqa_group=8)
+    fwd = FmhaInputMetadata(num_heads=16, dtype_str='bf16', causal_type=CAUSAL_NONE, block_dmodel=None, head_dim=64)
+    assert tuning_fwd.plan('gfx1201', fwd, **runtime)[1].q_heads_per_block == 8
+    assert tuning_fwd.plan('gfx1201', fwd, overrides=dict(row_subtiles=2), **runtime)[1].q_heads_per_block == 1
+    dq = FmhaInputMetadata(num_heads=16, dtype_str='bf16', causal_type=CAUSAL_NONE, block_dmodel=None, head_dim=128)
+    assert tuning_dq.plan('gfx1201', dq, **runtime)[1].q_heads_per_block == 8
+    assert tuning_dq.plan('gfx1201', dq, overrides=dict(num_waves=4), **runtime)[1].q_heads_per_block == 1

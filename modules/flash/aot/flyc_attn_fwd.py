@@ -275,6 +275,13 @@ def _flyc_fwd_disabled(f):
 # --- plain renames, continued -------------------------------------------------
 @ati.scalar('num_head_q', 'i32',  wires_to='Num_head_q')
 @ati.scalar('num_head_k', 'i32',  wires_to='Num_head_k')
+# `gqa_group` (num_head_q / num_head_k) is NOT a kernel argument: no kernel
+# signature names it, so `iter_launch_arguments` never meets it, as gfx1201
+# never meets the gfx950-only scalars above. It is declared only so a per-call
+# rule can read the call's GQA ratio (`fmha_meta.RUNTIME_VALUES`): the selector
+# reads its context helper like any other runtime value. gfx1201's GQA head
+# packing (`q_heads_per_block`) needs a ratio that is a multiple of its heads.
+@ati.scalar('gqa_group', 'i32', wires_to=ati.context_helper('flyc_gqa_group'))
 @ati.scalar('hdim_qk',    'i32',  wires_to='Hdim_qk')
 @ati.scalar('hdim_vo',    'i32',  wires_to='Hdim_vo')
 # Last scalar before the stride block, where the backward kernels also put it

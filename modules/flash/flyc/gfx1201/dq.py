@@ -24,11 +24,14 @@ forward's O layout: no lane exchange anywhere.
                   P, dropout on dP, dS         [dB = dS]
                   dQ += K^T(j).dS(j)
 
-Distance 0 (the policy's): each tile is loaded and stored under one guard. The
-knob arm `kv_prefetch_dist=1` carries K(j+1), V(j+1) in VGPRs across the back
-edge instead, issued right after tile j is stored.
+Distance 0: each tile is loaded and stored under one guard. `kv_prefetch_dist=1`
+carries K(j+1), V(j+1) in VGPRs across the back edge instead, issued right
+after tile j is stored (the policy picks it at head dim 192 only).
+`bias_prefetch_dist=1` carries a bias build's B(j+1) the same way, issued
+first thing in tile j (`softmax_dq.bias_prefetch`; the policy picks it at
+48-128 and 256-512).
 
-One body, not narrow + sharded. Head-dim shards (384 and 512: `shards` waves
+One body, not narrow + sharded. Head-dim shards (256-512: `shards` waves
 share a Q row sub-tile, each owning a slice of the head dim) change two things
 only: a column offset, which one value carries for all three GEMMs and the
 store (the S/dP contraction axis is dQ's output axis), and the S + dP reduction,
@@ -49,8 +52,10 @@ and delta loads, global loads and the schedule.
 The dQ kernel's only body, hence its entry (`build_dq_module_primary`) and
 `knobs.FLYC_SOURCE`. It takes every knob of `BwdDqKnobs`: `num_waves`,
 `shards`, `block_n`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`,
-`lpt_tile_order`, `flat_work_group_size`, and the two arms the policy does not
-pick, `kt_lds_layout='transposed'` and `kv_prefetch_dist=1`.
+`lpt_tile_order`, `flat_work_group_size`, `kt_lds_layout`, `kv_prefetch_dist`,
+`tile_fastest_kv_bytes` (the grid order), and a bias build's
+`bias_prefetch_dist` and `db_nontemporal`, and a padded build's
+`zero_dq_slack` (0 in dQ's slack columns under the transposed K^T).
 """
 
 import math
@@ -58,7 +63,7 @@ from dataclasses import dataclass
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu
+from flydsl.expr import const_expr, gpu, rocdl
 from flydsl.expr.typing import Vector as Vec
 
 import fmha_utils as fmha
@@ -75,6 +80,7 @@ from .flex_gemm import (
     gemm_load,
     gemm_load_plan,
     gemm_load_stage,
+    gemm_prefetch,
     gemm_read_plan,
     gemm_stage,
     gemm_stream,
@@ -102,12 +108,17 @@ class DqTraits:
     block_size: int
     kt_transposed: bool      # K^T loaded transposed (knob arm) or derived from K
     kv_prefetch_dist: int    # 0, or 1 (knob arm): K/V(j+1) carried across the back edge
+    bias_prefetch: bool      # a bias build's B(j+1) carried across the back edge
+    db_nontemporal: bool     # dB's v8 stores non-temporal
+    zero_dq_slack: bool      # padded, transposed K^T: its rows past hdim zeroed (dQ's slack 0)
     kv_addr_hoist: bool
     lpt_tile_order: bool
+    tile_fastest_kv_bytes: int  # renumber the grid tile-fastest past this much K/V (`utils.kv_over`)
     fp_mode: str
     sched_strategy: str
     philox_width: int
     sm_scale: float
+    q_heads: int             # GQA head packing: query heads per block, `head_rows` rows each
 
     @property
     def slice(self):
@@ -117,6 +128,16 @@ class DqTraits:
     @property
     def block_m(self):
         return MMA * (self.num_waves // self.shards)
+
+    @property
+    def head_rows(self):
+        """Q rows per head: the row tile the grid, the KV regions and the masks see."""
+        return self.block_m // self.q_heads
+
+    @property
+    def tiles_per_head(self):
+        """Q row sub-tiles (of `shards` waves each) per head."""
+        return self.num_waves // self.shards // self.q_heads
 
     def gemms(self):
         """(S, dP, dQ): K at LDS 0, V after it, then K^T if loaded transposed."""
@@ -184,6 +205,10 @@ def dq_traits(meta, knobs):
     assert knobs.block_m == MMA * (num_waves // shards), (knobs.block_m, num_waves, shards)
     assert knobs.kt_lds_layout in ("scalar", "transposed"), knobs.kt_lds_layout
     assert knobs.kv_prefetch_dist in (0, 1), knobs.kv_prefetch_dist
+    assert knobs.bias_prefetch_dist in (0, 1), knobs.bias_prefetch_dist
+    q_heads = knobs.q_heads_per_block
+    assert q_heads >= 1 and q_heads & (q_heads - 1) == 0 and (num_waves // shards) % q_heads == 0, (
+        f"q_heads_per_block {q_heads} must be a power of two dividing the {num_waves // shards} Q row sub-tiles")
     block_size = knobs.flat_work_group_size or num_waves * WAVE
     assert block_size == num_waves * WAVE, f"flat_work_group_size {block_size} contradicts {num_waves} waves"
     assert not (meta.bias and meta.causal), "bias and causal are mutually exclusive, as in the forward"
@@ -200,12 +225,20 @@ def dq_traits(meta, knobs):
                   block_size=block_size,
                   kt_transposed=knobs.kt_lds_layout == "transposed",
                   kv_prefetch_dist=knobs.kv_prefetch_dist,
+                  bias_prefetch=bool(meta.bias) and knobs.bias_prefetch_dist == 1,
+                  db_nontemporal=bool(meta.bias) and bool(knobs.db_nontemporal),
+                  # The derived K^T zeroes K's slack itself (`gemm_load`).
+                  zero_dq_slack=(bool(meta.padded_head)
+                                 and knobs.kt_lds_layout == "transposed"
+                                 and bool(knobs.zero_dq_slack)),
                   kv_addr_hoist=bool(knobs.kv_addr_hoist),
                   lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
+                  tile_fastest_kv_bytes=knobs.tile_fastest_kv_bytes,
                   fp_mode=knobs.fp_mode,
                   sched_strategy="" if knobs.sched_strategy is None else knobs.sched_strategy,
                   philox_width=knobs.philox_width,
-                  sm_scale=sm_scale)
+                  sm_scale=sm_scale,
+                  q_heads=q_heads)
     assert tr.lds_elems * 2 <= LDS_BYTES, (f"LDS tile is {tr.lds_elems * 2} B, over the 64 KiB workgroup cap "
                                            f"(head dim {hd}, BLOCK_N {block_n}, {num_waves} waves, "
                                            f"{shards} shards, kt_lds_layout {knobs.kt_lds_layout!r})")
@@ -223,6 +256,7 @@ def build_dq_module_primary(meta, knobs):
     elem = flex_gemm.elem_type(tr.dtype)
     block_n = tr.block_n
     block_m = tr.block_m
+    head_rows = tr.head_rows
     shards = tr.shards
     lds_elems = tr.lds_elems
     # Python objects the kernel captures: built here, not in the kernel, where
@@ -231,6 +265,8 @@ def build_dq_module_primary(meta, knobs):
     philox = Philox(width=tr.philox_width)
     host_causal_type, causal_type = host.fwd_causal_types(meta.causal_type)
     carried = ('dq', 'k_regs', 'v_regs') if tr.kv_prefetch_dist else ('dq',)
+    # The bias prefetch carries the next tile's bias too (`softmax_dq.bias_prefetch`).
+    carried = carried + (('b_regs',) if tr.bias_prefetch else ())
 
     @fx.struct
     class SharedStorage:
@@ -292,7 +328,7 @@ def build_dq_module_primary(meta, knobs):
         _ = tag                     # puts every traits field in the JIT cache key
         # ctx: the frozen traits plus the run-time state. `carried` crosses the
         # tile loop's back edge: the dQ accumulators, then (prefetch arm) the
-        # loaded K(j+1) and V(j+1) vectors.
+        # loaded K(j+1) and V(j+1) vectors, and a bias build's B(j+1).
         ctx = flex_gemm.Ctx(tr, carried=carried)
         ctx.fastmath = fastmath
         ctx.elem = elem
@@ -337,22 +373,46 @@ def build_dq_module_primary(meta, knobs):
         lanes = flex_gemm.Lane(tr.dtype, lane)
         q_tile_in_block = wave_id // shards
         shard_id = wave_id % shards
-        wave_q_offset = q_tile_in_block * MMA
+        if const_expr(tr.q_heads > 1):
+            # GQA head packing: Q row sub-tile t serves head slot t //
+            # tiles_per_head of the block's heads (head-major), its rows from
+            # (t % tiles_per_head) * 16 of that head's row tile. The slot is
+            # wave-uniform: readfirstlane keeps the head's addresses scalar.
+            _slot = rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(q_tile_in_block // tr.tiles_per_head))
+            head_slot = fx.Index(fx.Int32(_slot))
+            wave_q_offset = (q_tile_in_block % tr.tiles_per_head) * MMA
+        else:
+            wave_q_offset = q_tile_in_block * MMA
         # The wave's head-dim slice: S's and dP's contraction columns (Q, dO,
         # K, V) and dQ's output columns (K^T, the store) alike.
         shard_off = shard_id * fx.Index(tr.slice)
 
-        # Grid (head, q tile, batch), head fastest: under causal a tile's cost
-        # grows with its index, so a scheduling group of one tile index has a
-        # uniform duration. LPT reverses the tile index: costly tiles first.
-        head_q = fx.Index(gpu.block_idx.x)
-        if const_expr(tr.lpt_tile_order):
-            # Max_seqlen_q: the reversal permutes the grid, sized from it.
-            _ntiles = (fx.Index(max_seqlen_q) + (block_m - 1)) // block_m
-            q_tile_idx = _ntiles - fx.Index(1) - fx.Index(gpu.block_idx.y)
+        # Grid (head, q tile, batch), head fastest; renumbered so consecutive
+        # blocks are q tiles of one head, which share its K and V in the cache,
+        # where those outgrow it (`tile_fastest_kv_bytes`). LPT reverses the
+        # tile index: costly causal tiles first.
+        _renumber = utils.kv_over(tr.tile_fastest_kv_bytes,
+                                  num_head_k,
+                                  max_seqlen_k,
+                                  2 * tr.head_dim * 2)
+        if const_expr(tr.q_heads > 1):
+            # The grid's head axis counts groups of q_heads heads (of one KV
+            # head: the host checks that the GQA ratio is a multiple), and its
+            # tiles are head_rows rows of each.
+            _head_grp, q_tile_idx = utils.grid_q_tile(fx.Int32(num_head_q) >> fx.Int32(tr.q_heads.bit_length() - 1),
+                                                      max_seqlen_q,
+                                                      head_rows,
+                                                      lpt=tr.lpt_tile_order,
+                                                      renumber=_renumber)
+            _head0 = _head_grp * tr.q_heads
+            head_q = _head0 + head_slot
         else:
-            q_tile_idx = fx.Index(gpu.block_idx.y)
-        start_q = q_tile_idx * block_m
+            head_q, q_tile_idx = utils.grid_q_tile(num_head_q,
+                                                   max_seqlen_q,
+                                                   block_m,
+                                                   lpt=tr.lpt_tile_order,
+                                                   renumber=_renumber)
+        start_q = q_tile_idx * head_rows
 
         # Under varlen the grid's Q extent is Max_seqlen_q's, so whole blocks
         # land past a short sequence. Their Q base is clamped too: it folds into
@@ -361,7 +421,11 @@ def build_dq_module_primary(meta, knobs):
         _q_start_addr = fx.Index(start_q if _alive else fx.Index(0))
 
         # GQA: query heads share a KV head in groups of num_head_q / num_head_k.
-        head_k = head_q // (fx.Index(num_head_q) // fx.Index(num_head_k))
+        if const_expr(tr.q_heads > 1):
+            # From the block's first head: block-uniform, as the K/V tiles are.
+            head_k = _head0 // (fx.Index(num_head_q) // fx.Index(num_head_k))
+        else:
+            head_k = head_q // (fx.Index(num_head_q) // fx.Index(num_head_k))
 
         # K's and V's cooperative-load plans: this thread's first (row, column).
         k_load_plan = gemm_load_plan(sg, tid)
@@ -397,8 +461,8 @@ def build_dq_module_primary(meta, knobs):
 
         # Padded head: a column is valid iff < hdim (QK columns: hdim_qk; V/O:
         # hdim_vo). Unpadded builds emit no masking.
-        qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
-        vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
+        qk_cols = utils.HeadCols(hdim_qk, active=tr.padded, elem_dtype=elem)
+        vo_cols = utils.HeadCols(hdim_vo, active=tr.padded, elem_dtype=elem)
 
         # K^T's transposed-load plan (knob arm): which 16x16 block each wave loads.
         if const_expr(tr.kt_transposed):
@@ -409,6 +473,41 @@ def build_dq_module_primary(meta, knobs):
         fetch_k = utils.reader(k_addr, lambda b, o: tensor_io.load_vec(k_ptr, b, o, flex_gemm.VEC, elem))
         fetch_v = utils.reader(v_addr, lambda b, o: tensor_io.load_vec(v_ptr, b, o, flex_gemm.VEC, elem))
         fetch_kt = utils.reader(k_addr, lambda b, o: utils.global_load_tr_v8(k_ptr_i64, b, o, v8_type))
+
+        # The band, resolved per sequence (causal sentinels, VarlenBits bit 18
+        # `principal_diagonal_choice`); i32 throughout, bounds go negative.
+        if const_expr(tr.causal):
+            ctx.window_left, ctx.window_right = fmha.resolve_window(window_left,
+                                                                    window_right,
+                                                                    seqlen_q_i32,
+                                                                    seqlen_k_i32,
+                                                                    varlen_bits)
+
+        # ---- KV regions: masks only in the masked loop ----
+        # Banded: [left-masked][full][right-masked], cut from one visited range.
+        # Otherwise: full tiles, then the ragged tail. A dead block walks none.
+        # They come before Q: a block that sees no key (a causal or windowed
+        # block above the band when Sq > Sk, an empty sequence) loads no Q,
+        # dO, LSE or Delta, and stores its dQ = 0.
+        if const_expr(tr.causal):
+            _r = fmha.decompose_causal_regions(start_q,
+                                               seqlen_q_i32,
+                                               seqlen_k_i32,
+                                               ctx.window_left,
+                                               ctx.window_right,
+                                               head_rows,
+                                               block_n,
+                                               _alive)
+            regions = flex_gemm.KvRegions.band(_r, fx.Index(_r.n_left + _r.n_right))
+            _kv_tiles_i32 = _r.n_full + _r.n_left + _r.n_right
+        else:
+            _full_end = (seqlen_k_v // fx.Index(block_n)) * fx.Index(block_n)
+            _kv_upper = fx.Index(((seqlen_k_v + fx.Index(block_n - 1)) // fx.Index(block_n)) * fx.Index(block_n))
+            _full_end = fx.Index(_full_end if _alive else fx.Index(0))
+            _kv_upper = fx.Index(_kv_upper if _alive else fx.Index(0))
+            regions = flex_gemm.KvRegions.tail(_full_end, _kv_upper)
+            _kv_tiles_i32 = fx.Int32(_kv_upper)
+        _sees_kv = _kv_tiles_i32 > fx.Int32(0)
 
         # ---- Q and dO: resident B packs of the wave's slice, one Q row a lane ----
         # The lane's Q row and its columns per k-step (dO's are the same).
@@ -432,6 +531,8 @@ def build_dq_module_primary(meta, knobs):
         # The row gate, once per row: Q and dO share it, and the bias rows need it.
         _q_gate = q_ap.rows.gate(q_row, q_row_in_tile)
         _q_in = _q_gate[0]
+        # The loads' gate: none in a block that sees no key.
+        _q_load_gate = flex_gemm.gate_live(_q_gate, _sees_kv)
 
         # Bias and dB (Z, Hq, Max_seqlen_q, Max_seqlen_k), the BHSS contract:
         # slot z is the grid's sequence index, and the row (clamped: a dead row
@@ -458,7 +559,7 @@ def build_dq_module_primary(meta, knobs):
                                         None,
                                         q_k,
                                         col0=shard_off,
-                                        gates=[_q_gate])
+                                        gates=[_q_load_gate])
         do_packs, _ = flex_gemm.resident_packs(dpg,
                                          do_ap,
                                          fetch_do,
@@ -466,7 +567,7 @@ def build_dq_module_primary(meta, knobs):
                                          None,
                                          q_k,
                                          col0=shard_off,
-                                         gates=[_q_gate])
+                                         gates=[_q_load_gate])
 
         # ---- LSE and delta, one scalar per Q row (the LSE layout) ----
         # The token is clamped in bounds (a trailing empty sequence puts row_off
@@ -474,7 +575,7 @@ def build_dq_module_primary(meta, knobs):
         _lse_tok = common_utils.smin(q_row_off + q_row_i32, lse_tokens - fx.Int32(1))
         _tok_row = fx.Index(common_utils.smax(_lse_tok, fx.Int32(0)))
         _lse_off, _ = fmha.lse_row_addressing(varlen_bits, _q_batch_v, head_q, num_head_q, lse_tokens, _tok_row)
-        ctx.lse2, ctx.delta = softmax_dq.lse_delta(fastmath, LSE, Delta, _lse_off, _q_in)
+        ctx.lse2, ctx.delta = softmax_dq.lse_delta(fastmath, LSE, Delta, _lse_off, _q_load_gate[0])
 
         # Dropout: the Triton kernels' stream; this block's plane (philox.py).
         if const_expr(tr.dropout):
@@ -497,57 +598,28 @@ def build_dq_module_primary(meta, knobs):
         ctx.q_row_i32s = [q_row_i32]
         ctx.q_in = _q_in
 
-        # The band, resolved per sequence (causal sentinels, VarlenBits bit 18
-        # `principal_diagonal_choice`); i32 throughout, bounds go negative.
-        if const_expr(tr.causal):
-            ctx.window_left, ctx.window_right = fmha.resolve_window(window_left,
-                                                                    window_right,
-                                                                    seqlen_q_i32,
-                                                                    seqlen_k_i32,
-                                                                    varlen_bits)
-
-        # ---- KV regions: masks only in the masked loop ----
-        # Banded: [left-masked][full][right-masked], cut from one visited range.
-        # Otherwise: full tiles, then the ragged tail. A dead block walks none.
-        if const_expr(tr.causal):
-            _r = fmha.decompose_causal_regions(start_q,
-                                               seqlen_q_i32,
-                                               seqlen_k_i32,
-                                               ctx.window_left,
-                                               ctx.window_right,
-                                               block_m,
-                                               block_n,
-                                               _alive)
-            regions = flex_gemm.KvRegions.band(_r, fx.Index(_r.n_left + _r.n_right))
-        else:
-            _full_end = (seqlen_k_v // fx.Index(block_n)) * fx.Index(block_n)
-            _kv_upper = fx.Index(((seqlen_k_v + fx.Index(block_n - 1)) // fx.Index(block_n)) * fx.Index(block_n))
-            _full_end = fx.Index(_full_end if _alive else fx.Index(0))
-            _kv_upper = fx.Index(_kv_upper if _alive else fx.Index(0))
-            regions = flex_gemm.KvRegions.tail(_full_end, _kv_upper)
-
         ctx.dq = [fx.as_ir_value(Vec.filled(8, 0.0, fx.Float32)) for _ in range(dqg.out_tiles)]
 
-        # ---- prologue (prefetch arm): the first walked tile's K and V -> VGPRs ----
-        if const_expr(tr.kv_prefetch_dist):
-            if const_expr(tr.causal):
-                _kv_tiles_i32 = _r.n_full + _r.n_left + _r.n_right
-            else:
-                _kv_tiles_i32 = fx.Int32(_kv_upper)
-            _live = fx.Index(fx.Int32(1) if _kv_tiles_i32 > fx.Int32(0) else fx.Int32(0))
+        # ---- prologue (prefetch arm, bias): the first walked tile's K and V,
+        # and B, -> VGPRs ----
+        if const_expr(tr.kv_prefetch_dist or tr.bias_prefetch):
+            _live = fx.Index(fx.Int32(1) if _sees_kv else fx.Int32(0))
             # The first tile walked: with no full tiles the masked run goes first.
             if const_expr(tr.causal):
                 _first_col = fx.Index(_r.full_col0 if _r.n_full > fx.Int32(0) else _r.masked_col0)
             else:
                 _first_col = fx.Index(0)
+        if const_expr(tr.bias_prefetch):
+            ctx.b_regs = softmax_dq.bias_first(ctx, _first_col, _live, sg, elem)
+        if const_expr(tr.kv_prefetch_dist):
             _nk = flex_gemm.n_load(sg)
             _zeros = [Vec.filled(flex_gemm.VEC, 0.0, elem).ir_value() for _ in range(_nk + flex_gemm.n_load(dpg))]
 
             # V's columns past the head dim are zeroed like K's: dP = dO.V^T
             # contracts over the head dim, so V's slack meets dO's.
             def load_first():
-                return (gemm_load(sg, k_load_plan, qk_cols, fetch_k(_first_col))
-                        + gemm_load(dpg, v_load_plan, vo_cols, fetch_v(_first_col)))
+                return (gemm_prefetch(sg, k_load_plan, qk_cols, fetch_k(_first_col))
+                        + gemm_prefetch(dpg, v_load_plan, vo_cols, fetch_v(_first_col)))
 
             _first = ctx.first_tile(load_first, _live, _zeros)
             ctx.k_regs = _first[:_nk]
@@ -568,7 +640,10 @@ def build_dq_module_primary(meta, knobs):
                                                 num_shards=shards,
                                                 f32_per_wave=red_f32_per_wave,
                                                 warp_size=WAVE,
-                                                fastmath=fastmath)
+                                                fastmath=fastmath,
+                                                # 2 shards: `reassoc` would let a shard
+                                                # fold its own partial into dP - delta
+                                                in_order_pair=True)
 
         if const_expr(shards > 1):
             ctx.reduce_sdp = reduce_sdp
@@ -581,20 +656,27 @@ def build_dq_module_primary(meta, knobs):
         def iteration(kv_start, masked, kv_next):
             if const_expr(kv_next is None):
                 kv_next = kv_start + fx.Index(block_n)
+            if const_expr(tr.bias_prefetch):
+                # B(j) arrived over the last iteration; B(j+1)'s loads go first.
+                b_regs = ctx.b_regs
+                ctx.b_regs = softmax_dq.bias_prefetch(ctx, kv_next, sg)
             # Every wave is done with the previous tile before it is overwritten.
             gpu.barrier()
             if const_expr(tr.kv_prefetch_dist):
                 # K(j), V(j) from VGPRs; K(j+1), V(j+1) issued now, in flight
                 # over all three GEMMs.
-                gemm_stage(sg, k_load_plan, qk_cols, lds_kv, ctx.k_regs)
-                gemm_stage(dpg, v_load_plan, vo_cols, lds_kv, ctx.v_regs)
-                ctx.k_regs = gemm_load(sg, k_load_plan, qk_cols, fetch_k(kv_next))
-                ctx.v_regs = gemm_load(dpg, v_load_plan, vo_cols, fetch_v(kv_next))
+                gemm_stage(sg, k_load_plan, qk_cols, lds_kv, ctx.k_regs, prefetched=True)
+                gemm_stage(dpg, v_load_plan, vo_cols, lds_kv, ctx.v_regs, prefetched=True)
+                ctx.k_regs = gemm_prefetch(sg, k_load_plan, qk_cols, fetch_k(kv_next))
+                ctx.v_regs = gemm_prefetch(dpg, v_load_plan, vo_cols, fetch_v(kv_next))
             else:
                 gemm_load_stage(sg, k_load_plan, qk_cols, lds_kv, fetch_k(kv_start))
                 gemm_load_stage(dpg, v_load_plan, vo_cols, lds_kv, fetch_v(kv_start))
             if const_expr(tr.kt_transposed):
                 kt_regs = gemm_load(dqg, kt_load_plan, qk_cols, fetch_kt(kv_start))
+                if const_expr(tr.zero_dq_slack):
+                    # K^T's rows past hdim (K's slack, as the caller left it) -> 0.
+                    kt_regs = flex_gemm.gemm_zero_rows(dqg, kt_load_plan, qk_cols, kt_regs)
                 gemm_stage(dqg, kt_load_plan, qk_cols, lds_kv, kt_regs)
             gpu.barrier()
             # S(j) and dP(j) over the wave's slice; then summed across shards.
@@ -603,13 +685,17 @@ def build_dq_module_primary(meta, knobs):
             s_accs, dp_accs = softmax_dq.reduce(ctx, s_accs, dp_accs)
             # dS = P * (dP - delta), P from the LSE; dropout masks dP.
             s, dp = softmax_dq.flatten(s_accs, dp_accs)
-            s = softmax_dq.scores(ctx, s, kv_start, masked)
-            p = softmax_dq.p_from_lse(ctx, s)
+            if const_expr(tr.bias_prefetch):
+                # The carried bias, with the other arm's rounding spelled out.
+                p = softmax_dq.p_carried_bias(ctx, s, kv_start, masked, b_regs)
+            else:
+                s = softmax_dq.scores(ctx, s, kv_start, masked)
+                p = softmax_dq.p_from_lse(ctx, s)
             if const_expr(tr.dropout):
                 dp = softmax_dq.dropout(ctx, dp, kv_start)
             ds = softmax_dq.ds(ctx, p, dp)
             if const_expr(tr.bias):
-                softmax_dq.store_db(ctx, ds, kv_start)
+                softmax_dq.store_db(ctx, ds, kv_start, masked)
             ds_packs = softmax_dq.packs(ctx, ds)
             # dQ(j): K^T over the tile, the wave's slice of output columns.
             ctx.dq = gemm_stream_plain(dqg, kt_read_plan, qk_cols, lds_kv, [ds_packs], [ctx.dq], col0=shard_off)[0]
@@ -691,7 +777,11 @@ def build_dq_module_primary(meta, knobs):
     ):
         # Every sequence gets Max_seqlen_q's worth of Q tiles; short ones exit empty.
         nseq_idx = fx.Index(num_seqlens if num_seqlens != fx.Int32(0) else batch_size)
-        num_q_tiles = (fx.Index(max_seqlen_q) + block_m - 1) // block_m
+        num_q_tiles = (fx.Index(max_seqlen_q) + head_rows - 1) // head_rows
+        if const_expr(tr.q_heads > 1):
+            grid_heads = fx.Index(num_head_q) // tr.q_heads
+        else:
+            grid_heads = fx.Index(num_head_q)
         launcher = bwd_dq_kernel(Q,
                                  K,
                                  V,
@@ -743,7 +833,7 @@ def build_dq_module_primary(meta, knobs):
                                  stride_db_head,
                                  stride_db_seq_q,
                                  value_attrs=fmha.kernel_attrs(tr.block_size, sched_strategy=tr.sched_strategy))
-        launcher.launch(grid=(fx.Index(num_head_q), num_q_tiles, nseq_idx),
+        launcher.launch(grid=(grid_heads, num_q_tiles, nseq_idx),
                         block=(tr.block_size, 1, 1),
                         stream=stream)
 
@@ -754,4 +844,5 @@ def build_dq_module_primary(meta, knobs):
                                dropout=tr.dropout,
                                padded_head=tr.padded,
                                sm_scale=tr.sm_scale,
-                               block_m=block_m)
+                               block_m=block_m,
+                               q_heads_per_block=tr.q_heads)

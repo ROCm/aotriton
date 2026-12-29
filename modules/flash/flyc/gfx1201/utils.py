@@ -55,7 +55,7 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import arith, const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
-from fmha_utils import bitcast_i32
+from fmha_utils import MaskedAxis, bitcast_i32
 
 __all__ = [
     "wave_lanes",
@@ -69,6 +69,7 @@ __all__ = [
     "bf16_trunc_pack_v8",
     "bf16_round_nonan_pack_v8",
     "FastMath",
+    "HeadCols",
     "Aperture",
     "stage",
     "publish",
@@ -83,6 +84,7 @@ __all__ = [
     "lds_f32_load",
     "reduce_s_across_shards",
     "make_addr_pair",
+    "unless_bias_pitch_aliases",
 ]
 
 
@@ -106,6 +108,83 @@ def wave_lanes(warp_size):
     wave_id = tid // warp_size
     lane = tid % warp_size
     return tid, wave_id, lane, lane % 16, lane // 16
+
+
+def grid_q_tile(num_heads, max_seqlen_q, block_m, *, lpt, renumber=False):
+    """`(head, q_tile)` of this block on a (head, Q tile, batch) grid.
+
+    The launch grid is head-fastest (`FLYC_GRID_AXIS_ORDER`, fixed by the C++
+    shim), so consecutive blocks are different heads, which share no K or V.
+    `renumber` renumbers the blocks of one batch entry so that consecutive
+    blocks are Q tiles of one head instead: the blocks resident at a time walk
+    the same K and V, nearly in step, and the second and later reads of a KV
+    tile hit the cache rather than DRAM. The grid and every block's work are
+    unchanged; only which block takes which (head, tile) moves. It is False
+    (never: the ops the bodies had, in their order), True (always) or a
+    run-time bool.
+
+    `lpt` reverses the tile index (longest causal tiles first), within a head
+    where renumbered.
+    """
+    head = fx.Index(gpu.block_idx.x)
+    if const_expr(lpt or renumber is not False):
+        # Max_seqlen_q: the reversal and the renumbering permute the grid,
+        # sized from it.
+        ntiles = (fx.Index(max_seqlen_q) + (block_m - 1)) // block_m
+    tile = fx.Index(gpu.block_idx.y)
+    if const_expr(renumber is not False):
+        # One 32-bit division (heads * tiles of a batch entry fit 32 bits);
+        # the remainder from it.
+        linear = fx.Int32(head) + fx.Int32(num_heads) * fx.Int32(tile)
+        n32 = fx.Int32(ntiles)
+        quot = linear // n32
+        head_r, tile_r = fx.Index(quot), fx.Index(linear - quot * n32)
+        if const_expr(renumber is True):
+            head, tile = head_r, tile_r
+        else:
+            head = fx.Index(renumber.select(head_r, head))
+            tile = fx.Index(renumber.select(tile_r, tile))
+    if const_expr(lpt):
+        tile = ntiles - fx.Index(1) - tile
+    return head, tile
+
+
+def kv_over(threshold, num_head_k, max_seqlen_k, row_bytes):
+    """Whether one batch entry's K and V exceed `threshold` bytes:
+    `num_head_k * max_seqlen_k * row_bytes` (a K row plus a V row). `grid_q_tile`'s
+    `renumber`: False for a negative threshold (never), True for 0 (always),
+    else a run-time bool."""
+    if const_expr(threshold < 0):
+        return False
+    if const_expr(threshold == 0):
+        return True
+    return fx.Index(num_head_k) * fx.Index(max_seqlen_k) * row_bytes > fx.Index(threshold)
+
+
+# A score row pitch that is a multiple of this many bytes puts the rows a block
+# reads in one KV tile in one memory channel (the README's bias section).
+SCORE_PITCH_ALIAS_BYTES = 4096
+
+
+def unless_bias_pitch_aliases(renumber, stride_b_seq_q, elem_bytes=2):
+    """`grid_q_tile`'s `renumber` (False, True or a run-time bool), turned off at
+    run time when the bias row pitch `stride_b_seq_q` (elements) is a multiple
+    of 4 KiB.
+
+    Renumbered, the blocks resident at once are consecutive Q tiles of one
+    head, so in a KV tile they read bias rows that are all a multiple of the
+    pitch apart, and at such a pitch those rows sit in one memory channel;
+    head-fastest, they are rows of different heads. Forward hd 256 bias, B2
+    H32 S8192 bf16, 0.4.2, pitch 8192: 54.0 TFLOPS renumbered, 70.5
+    head-fastest; at pitch 8256 renumbering wins (87.5 against 81.5). Which
+    builds gain is the forward's policy (`bias_pitch_head_fastest`). Only
+    which block takes which tile moves."""
+    if const_expr(renumber is False):
+        return False
+    spread = (fx.Int64(stride_b_seq_q) * fx.Int64(elem_bytes)) % fx.Int64(SCORE_PITCH_ALIAS_BYTES) != fx.Int64(0)
+    if const_expr(renumber is True):
+        return spread
+    return renumber & spread
 
 
 def llvm_value(value):
@@ -423,6 +502,102 @@ class FastMath:
         return arith.maxnumf(a, b, fastmath=self.flags)
 
 
+class HeadCols(MaskedAxis):
+    """The head-dim column axis of a padded build: `MaskedAxis` with its
+    redirect as a clamp.
+
+    An access past the extent goes to `ceil8(extent) - 8` instead of column
+    0: `min(col, ceil8(extent) - 8)`, in 32 bits. It is in bounds (the 8xD
+    contract gives a row ceil8(hdim) columns), and an access starting below
+    the extent is never moved by it (its column is a multiple of 8, so at most
+    `ceil8(extent) - 8`). What a redirected access reads is zeroed (`discard`)
+    or lands in output columns at or past ceil8(extent), which no store
+    writes.
+
+    Why a clamp: `MaskedAxis.safe`'s select, `col < hdim ? col : 0`, is
+    folded by LLVM into the addresses it feeds (`row * pitch + select(...)`
+    becomes a select of two offsets), and the compare is sunk into the KV
+    loop with its 64-bit column kept live, per load. At hd 192 that is
+    about 4 VGPRs for each of the forward's 7 KV loads: the padded build spilt
+    99 VGPRs against 12. A min is not distributed over the add.
+
+    The validity compares are 32-bit as well (`valid`); the extent is a
+    head dim, far from 2**31.
+    """
+
+    __slots__ = ("last_vec",)
+
+    def __init__(self, extent, active=True, elem_dtype=None, bitmask=False):
+        super().__init__(fx.Index(extent), active=active, elem_dtype=elem_dtype, bitmask=bitmask)
+        self.last_vec = None
+        if active:
+            # ceil8(extent) - 8: the last whole vector of a row.
+            self.last_vec = ((fx.Int32(extent) + fx.Int32(7)) & fx.Int32(-8)) - fx.Int32(8)
+
+    def valid(self, idx):
+        return fx.Int32(idx) < fx.Int32(self.extent)
+
+    def mask(self, idx, width):
+        """`MaskedAxis.mask`, element j as `idx < extent - j`: a scalar bound
+        per element against the one lane value, where `idx + j < extent`
+        materialises a lane value per element (8 VGPRs per resident operand
+        while its loads are in flight)."""
+        _idx = fx.Int32(idx)
+        _extent = fx.Int32(self.extent)
+        return Vec.from_elements([_idx < _extent - fx.Int32(j) for j in range_constexpr(width)], fx.Boolean)
+
+    def discard(self, vec, idx, width):
+        """`MaskedAxis.discard` per dword: a pair of 16-bit elements is zeroed
+        if its low element is out (`lo_ok`), then its high half cleared if
+        that one is (`& 0xFFFF`): two selects on the elements' lane masks,
+        each consuming the last, so the backend reuses the loaded register.
+        The same bits as the per-element select, which the backend spells as
+        a shift per high half and a 16-bit select per element into new
+        registers (the loaded and the zeroed vectors both live while a
+        tile's loads land); the bit-mask form (`bitmask`) keeps 4 mask VGPRs
+        per column live across the loop. The other order (the low half first,
+        then the pair) spilled 87, 16 and 29 VGPRs at hd 160, 384 and 512 dQ
+        causal; this one 0, 21 and 21."""
+        if not self.active:
+            return vec
+        if self.elem_dtype is None or self.elem_dtype.width != 16 or width % 2:
+            return super().discard(vec, idx, width)
+        _idx = fx.Int32(idx)
+        _extent = fx.Int32(self.extent)
+        words = Vec(vec).bitcast(fx.Int32)
+        out = []
+        for d in range_constexpr(width // 2):
+            w = fx.Int32(words[d])
+            lo_ok = _idx < _extent - fx.Int32(2 * d)
+            hi_ok = _idx < _extent - fx.Int32(2 * d + 1)
+            kept = fx.Int32(lo_ok.select(w, fx.Int32(0)))
+            out.append(fx.Int32(hi_ok.select(kept, kept & fx.Int32(0xFFFF))))
+        return Vec.from_elements(out, fx.Int32).bitcast(self.elem_dtype).ir_value()
+
+    def chunk_valid(self, col, base=None):
+        """Does the 8-wide chunk at `col` (a multiple of 8) hold a column
+        below the extent? The same answer as `valid(col)`, asked as `col <=
+        ceil8(extent) - 8`, or, given `base` (the lane's first output
+        column, `col - base` a constant), as `base <= ceil8(extent) - 8 -
+        (col - base)`: a scalar bound per output tile against one lane value.
+
+        Not `valid(col)`: that is also element 0 of the resident operand's
+        mask on the same column (Q's, at the forward's O and dQ's stores), so
+        LLVM merges the two, and each output tile's column (or its flag) stays
+        live across the KV loop: 12 VGPRs at hd 192."""
+        if base is None:
+            return fx.Int32(col) <= self.last_vec
+        _base = fx.Int32(base)
+        return _base <= self.last_vec - (fx.Int32(col) - _base)
+
+    def safe(self, idx, addressed=None):
+        assert addressed is None, "HeadCols is a column axis: the tested and the addressed index agree"
+        if not self.active:
+            return idx
+        _i = fx.Int32(idx)
+        return fx.Index(fx.Int32((_i < self.last_vec).select(_i, self.last_vec)))
+
+
 class Aperture:
     """The bounded region of one tensor this kernel may touch, and where it
     lands on chip.
@@ -590,11 +765,16 @@ def stage(aperture, lds_ptr, read, base_row, col, block_rows):
     _over_batches(aperture, base_row, block_rows, body)
 
 
-def publish(aperture, lds_ptr, vecs, base_row, col, block_rows):
-    """Registers -> LDS: the store half, for a tile already in flight."""
+def publish(aperture, lds_ptr, vecs, base_row, col, block_rows, zero_slack=False):
+    """Registers -> LDS: the store half, for a tile already in flight.
+    `zero_slack`: `vecs` were read unmasked (`read_batches_unmasked`), and
+    their columns past the extent are zeroed here, as they are stored."""
 
     def body(batch, row):
-        aperture.to_lds(lds_ptr, vecs[batch], row, col, aperture.vec_width)
+        vec = vecs[batch]
+        if const_expr(zero_slack):
+            vec = aperture.cols.discard(vec, col, aperture.vec_width)
+        aperture.to_lds(lds_ptr, vec, row, col, aperture.vec_width)
 
     _over_batches(aperture, base_row, block_rows, body)
 
@@ -637,11 +817,13 @@ def read_batches(aperture, read, base_row, col):
 def read_batches_unmasked(aperture, read, base_row, col):
     """`read_batches` without the column zeroing. Addresses are still safe.
 
-    For a tensor whose out-of-range columns reach nothing. That is V and only
-    V here: its garbage lands in O columns past `hdim_vo`, which the epilogue
-    store drops, so zeroing it would be work with no reader -- and the
-    configs that would pay are exactly the small padded ones (7-in-16,
-    8-in-16, 40-in-48) where V is row-major.
+    For a tensor whose out-of-range columns reach nothing. That is the narrow
+    forward's V: its garbage lands in O columns past `hdim_vo`, which the
+    epilogue store drops, so zeroing it would be work with no reader -- and
+    the configs that would pay are exactly the small padded ones (7-in-16,
+    8-in-16, 40-in-48) where V is row-major. And a prefetch
+    (`flex_gemm.gemm_prefetch`), whose columns `publish(..., zero_slack=True)`
+    zeroes as it stores them.
 
     Named rather than a `mask_cols=False` argument, so the unusual case has to
     be spelled out at the call site instead of hiding in a keyword.
@@ -794,7 +976,7 @@ def publish_transposed(aperture, tiling, lds_ptr, vecs):
 
 
 @flyc.jit
-def write_v8(aperture, write, row, col, val):
+def write_v8(aperture, write, row, col, val, base=None):
     """Store one 8-wide chunk at (row, col), skipped if `col` is past `hdim`.
 
     Whole-chunk skipping rather than per-element masking, and that is exact
@@ -814,7 +996,7 @@ def write_v8(aperture, write, row, col, val):
     if const_expr(not aperture.cols.active):
         write(row, col, val)
     else:
-        if aperture.cols.valid(col):
+        if aperture.cols.chunk_valid(col, base):
             write(row, col, val)
 
 
@@ -862,6 +1044,9 @@ def reduce_s_across_shards(
     f32_per_wave,
     warp_size,
     fastmath,
+    barrier_before=False,
+    barrier_after=True,
+    in_order_pair=False,
 ):
     """Sum one Q row sub-tile's S accumulators across the QK shards, through LDS.
 
@@ -890,13 +1075,33 @@ def reduce_s_across_shards(
     (`FastMath.add_in_order`). At 2 shards the tree is the one add it always
     was, and the peer is spelled `(shard_id + 1) % 2`, as it was.
 
+    **`in_order_pair`: the 2-shard add without `reassoc` too.** One add has no
+    tree to re-associate, but with `reassoc` it can still be re-associated
+    with what *follows* it, and there the operand order matters: each shard
+    adds `own + peer`, so `(own + peer) - x` may become `(own - x) + peer`,
+    which rounds differently on the two shards. dQ hits it (its S and dP sums
+    feed `dP - delta` and the scale): at 2 shards dQ's shards disagreed on dS
+    in the last bit and dB came out non-deterministic
+    (`tests/test_head_dim_slices.py`). dQ and the forward pass True. (In the
+    forward the sum feeds the scale and the bias add, and its 2-shard builds
+    came out bitwise unchanged: the backend only commuted the pair there.
+    True keeps a later schedule from doing more.)
+
     Called only when `num_shards > 1`, which on the current ladder is
     BLOCK_DMODEL 384 (forward: 2 shards; dQ: 4) and 512 (4). Every other width
     reduces nothing and never reaches here -- worth knowing when gating a change
     to it, since the usual 128 build does not execute a line of this.
+
+    `barrier_before` and `barrier_after` place the scratch's guards for the
+    region it aliases: a barrier before the slots are written (the region's
+    last readers are done) and one after the peers are read (before the region
+    is next written). The default suits scratch written into right after the
+    caller's own barrier and rewritten right after the reduction.
     """
     s_flat = [fx.as_ir_value(Vec(a)[r]) for a in s_accs for r in range_constexpr(8)]
 
+    if barrier_before:
+        gpu.barrier()
     own = wave_id * fx.Index(f32_per_wave)
     for e in range_constexpr(len(s_flat)):
         lds_f32_store(lds_byte_base, byte0, own + fx.Index(e * warp_size) + lane, s_flat[e])
@@ -905,8 +1110,9 @@ def reduce_s_across_shards(
     base_group = q_tile_in_block * fx.Index(num_shards * f32_per_wave)
 
     # Without `reassoc`, or the compiler may re-associate the tree, and differently
-    # on each shard's operand order. One add (2 shards) has nothing to re-associate.
-    add = fastmath.add if num_shards == 2 else fastmath.add_in_order
+    # on each shard's operand order. One add (2 shards) has no tree, but see
+    # `in_order_pair`.
+    add = fastmath.add if num_shards == 2 and not in_order_pair else fastmath.add_in_order
 
     def peer(k):
         if num_shards == 2:
@@ -928,7 +1134,8 @@ def reduce_s_across_shards(
                 slot = base_group + fx.Index(k * f32_per_wave + e * warp_size) + lane
                 acc = add(acc, lds_f32_load(lds_byte_base, byte0, slot))
             s_flat[e] = acc
-    gpu.barrier()
+    if barrier_after:
+        gpu.barrier()
 
     return [
         Vec.from_elements([fx.Float32(s_flat[st * 8 + r]) for r in range_constexpr(8)], fx.Float32).ir_value()

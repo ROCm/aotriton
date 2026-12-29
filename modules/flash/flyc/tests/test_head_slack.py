@@ -17,11 +17,16 @@ every slack column that a contraction over the head dim reads:
 - dQ: Q and K in S, dO and V in dP = dO.V^T.
 
 So Q, K, V and dO all carry NaN slack, and O and dQ must match a float32
-reference built from the narrowed views.
+reference built from the narrowed views. Where the build resolves the gfx1201
+knob `zero_dq_slack` on, dQ's own slack columns (the store straddling head_dim
+writes them) must be exactly 0 as well.
 
 Variants: the policy's build on every arch, and gfx1201 dQ at
 `kv_prefetch_dist=1` (K and V of the next tile carried in VGPRs, loaded by a
-different path than distance 0's).
+different path than distance 0's) and with the transposed K^T and the
+prefetch together (`kt_lds_layout='transposed'`, the policy's build at 192,
+whose K^T reads K's slack as the caller left it), and those two with
+`zero_dq_slack` on.
 
 Builds for the first GPU's arch through the dispatchers; skips on an arch
 without a row, or without `AOTRITON_FLYDSL_KERNEL_ROOT`.
@@ -47,9 +52,10 @@ ARCH = jit_arch.require(tuning_fwd)
 
 DTYPES = {"bf16": torch.bfloat16, "f16": torch.float16}
 # Off every ladder, each a few columns short of its 8-multiple (the slack) and
-# of its rung: 13 -> 16, 27 -> 32, 59 -> 64, 123 -> 128, 250 -> 256, 507 -> 512
-# (gfx1201: the narrow, main and sharded forward bodies).
-HEAD_DIMS = (13, 27, 59, 123, 250, 507)
+# of its rung: 13 -> 16, 27 -> 32, 59 -> 64, 123 -> 128, 187 -> 192, 250 -> 256,
+# 507 -> 512 (gfx1201: the narrow, main and sharded forward bodies; dQ's
+# transposed K^T at 192).
+HEAD_DIMS = (13, 27, 59, 123, 187, 250, 507)
 BATCH = 2
 NUM_HEADS = 4
 SEQLEN_Q = 200
@@ -61,6 +67,8 @@ DQ_REL_TOL = 2e-2
 DQ_VARIANTS = {
     "policy": None,
     "kv_prefetch_dist1": ("gfx1201", {"kv_prefetch_dist": 1}),
+    "kt_transposed_prefetch": ("gfx1201", {"kt_lds_layout": "transposed", "kv_prefetch_dist": 1}),
+    "zero_dq_slack": ("gfx1201", {"kt_lds_layout": "transposed", "kv_prefetch_dist": 1, "zero_dq_slack": True}),
 }
 
 
@@ -77,17 +85,16 @@ def _nan_slack(shape, dtype, gen):
 def _build(dispatcher, head_dim, dtype_str, variant=None):
     """`variant` names a `DQ_VARIANTS` entry (a dict is not a cache key).
 
-    The forward is planned for this file's fixed lengths: its per-call rules
-    read them (gfx950 has several builds per functional).
+    Planned for this file's fixed lengths: the per-call rules read them
+    (several builds per functional, gfx950's forward and gfx1201's).
     """
     meta = FmhaInputMetadata(num_heads=NUM_HEADS,
                              block_dmodel=None,
                              head_dim=head_dim,
                              dtype_str=dtype_str,
                              causal_type=0)
-    runtime = dict(max_seqlen_q=SEQLEN_Q, max_seqlen_k=SEQLEN_K) if dispatcher is tuning_fwd else {}
-    fn, _ = jit_arch.build(dispatcher, ARCH, meta, DQ_VARIANTS[variant] if variant else None, **runtime)
-    return fn
+    runtime = dict(max_seqlen_q=SEQLEN_Q, max_seqlen_k=SEQLEN_K)
+    return jit_arch.build(dispatcher, ARCH, meta, DQ_VARIANTS[variant] if variant else None, **runtime)
 
 
 def _operands(head_dim, dtype, seed):
@@ -102,7 +109,7 @@ def _operands(head_dim, dtype, seed):
 @pytest.mark.parametrize("dtype_str", list(DTYPES))
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
 def test_fwd(head_dim, dtype_str):
-    fn = _build(tuning_fwd, head_dim, dtype_str)
+    fn, _ = _build(tuning_fwd, head_dim, dtype_str)
     q, k, v, _ = _operands(head_dim, DTYPES[dtype_str], head_dim)
     out = _nan_slack(q.shape, q.dtype, None)
     out.fill_(float("nan"))
@@ -121,7 +128,7 @@ def test_fwd(head_dim, dtype_str):
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
 def test_dq(head_dim, dtype_str, variant):
     jit_arch.overrides(ARCH, DQ_VARIANTS[variant])
-    fn = _build(tuning_dq, head_dim, dtype_str, variant)
+    fn, knobs = _build(tuning_dq, head_dim, dtype_str, variant)
     q, k, v, do = _operands(head_dim, DTYPES[dtype_str], head_dim + 1)
     scale = 1.0 / math.sqrt(head_dim)
     qf = q.float().requires_grad_(True)
@@ -131,8 +138,8 @@ def test_dq(head_dim, dtype_str, variant):
     (ref,) = torch.autograd.grad((o * do.float()).sum(), qf)
     delta = (o.detach() * do.float()).sum(-1)
     rows = (BATCH * NUM_HEADS, SEQLEN_Q)
-    dq = _nan_slack(q.shape, q.dtype, None)
-    dq.fill_(float("nan"))
+    dq_full = torch.full((*q.shape[:-1], -(-head_dim // 8) * 8), float("nan"), device="cuda", dtype=q.dtype)
+    dq = dq_full[..., :head_dim]
     fn(q,
        k,
        v,
@@ -148,6 +155,9 @@ def test_dq(head_dim, dtype_str, variant):
     assert bool(torch.isfinite(dq).all()), f"{int((~torch.isfinite(dq)).sum())} non-finite dQ elements"
     worst = (dq.float() - ref).abs().max().item() / max(1.0, ref.abs().max().item())
     assert worst <= DQ_REL_TOL, f"dQ off by {worst:.3e} relative"
+    if getattr(knobs, "zero_dq_slack", False):
+        dq_slack = dq_full[..., head_dim:]
+        assert bool((dq_slack == 0).all()), f"{int((dq_slack != 0).sum())} nonzero dQ slack elements"
 
 
 if __name__ == "__main__":

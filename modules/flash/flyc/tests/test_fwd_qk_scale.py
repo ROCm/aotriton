@@ -315,9 +315,9 @@ def test_bias_survives_a_same_shape_bias_free_build(sm_scale, monkeypatch, tmp_p
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     head_dim = 64
     q, k, v, out = _inputs(head_dim, torch.bfloat16, seed=7)
-    bias = torch.randn(
-        (BATCH, NUM_HEADS, SEQLEN_Q, SEQLEN_K), device="cuda", dtype=torch.bfloat16
-    )
+    bias = jit_arch.score_tensor(torch.randn((BATCH, NUM_HEADS, SEQLEN_Q, SEQLEN_K),
+                                             device="cuda",
+                                             dtype=torch.bfloat16))
 
     # First, and deliberately: this is the build whose binary a colliding key
     # hands to the one below.

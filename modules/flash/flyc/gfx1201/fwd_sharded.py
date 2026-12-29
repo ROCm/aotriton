@@ -41,8 +41,9 @@ the copy's per-block views cost 54 more spilled VGPRs at hd 512, -20%).
 This body is the forward at K prefetch distance 1, transposed V, with more
 than one shard or V chunk (the policy's head dims 384 and 512), with the kernel
 name, launch ABI and call interface of `fwd.py`. Its knobs: `shards`,
-`block_n`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`, `lpt_tile_order`,
-`flat_work_group_size`, `d_offset` (a V/O column window),
+`block_m`, `block_n`, `kv_addr_hoist`, `sched_strategy`, `fp_mode`,
+`lpt_tile_order`, `tile_fastest_kv_bytes` and `bias_pitch_head_fastest` (the
+grid order), `flat_work_group_size`, `d_offset` (a V/O column window),
 `strides_constexpr` (folded strides) and `unsafe_no_kv_clamp`.
 """
 
@@ -64,13 +65,13 @@ from . import softmax
 from . import tensor_io
 from . import utils
 from .flex_gemm import (
-    gemm_load,
     gemm_load_plan,
+    gemm_prefetch,
     gemm_read_plan,
     gemm_stage,
     gemm_stream,
 )
-from .tuning_fwd import q_tiles_per_block, resolve_shards, vo_chunks
+from .tuning_fwd import resolve_shards, vo_chunks
 
 KERNEL_NAME = "flash_attn_func_aiw_kernel"
 WAVE = flex_gemm.WAVE
@@ -98,10 +99,13 @@ class ShardedTraits:
     strides_constexpr: bool
     stride_token: int        # num_heads * head_dim, read only by strides_constexpr
     lpt_tile_order: bool
+    tile_fastest_kv_bytes: int
+    bias_pitch_head_fastest: bool  # a bias build at a 4 KiB-multiple pitch keeps the grid head-fastest
     fp_mode: str
     sched_strategy: str
     philox_width: int
     sm_scale: float
+    skip_unit_rescale: bool  # O *= corr skipped when corr is 1.0 on every lane (`softmax.rescale`)
 
     @property
     def block_m(self):
@@ -162,6 +166,9 @@ def sharded_traits(meta, knobs):
     assert knobs.k_prefetch_dist == 1 and knobs.v_prefetch_dist == 1 and v_layout == "transposed", (
         f"the sharded body is the prefetching, transposed-V schedule: k_prefetch_dist="
         f"{knobs.k_prefetch_dist} v_prefetch_dist={knobs.v_prefetch_dist} v_lds_layout={v_layout}")
+    assert knobs.q_heads_per_block in (None, 1), (
+        f"GQA head packing is the main body's: the sharded body serves one head, got "
+        f"q_heads_per_block={knobs.q_heads_per_block}")
     assert knobs.row_subtiles == 1, f"the sharded body runs one row sub-tile per wave, got {knobs.row_subtiles}"
     shards = resolve_shards(hd, vo_width, block_n) if knobs.shards is None else knobs.shards
     chunks = vo_chunks(vo_width, block_n, shards)
@@ -183,8 +190,10 @@ def sharded_traits(meta, knobs):
                          "an attention mask, so combining it with a causal one has no "
                          "defined meaning. Fold the causal pattern into the bias tensor, "
                          "or drop the bias")
-    # The block keeps its wave count by trading Q tiles for shards.
-    q_tiles = max(1, q_tiles_per_block(hd, shards))
+    # BLOCK_M: the policy's `q_tiles_per_block` Q tiles, or a pinned value;
+    # each Q tile takes `shards` waves.
+    assert knobs.block_m % MMA == 0, f"block_m {knobs.block_m}"
+    q_tiles = knobs.block_m // MMA
     block_size = knobs.flat_work_group_size or q_tiles * shards * WAVE
     sched = "max-memory-clause" if knobs.sched_strategy is None else knobs.sched_strategy
     sm_scale = 1.0 / math.sqrt(hd) if meta.sm_scale is None else meta.sm_scale
@@ -206,10 +215,13 @@ def sharded_traits(meta, knobs):
                          strides_constexpr=bool(knobs.strides_constexpr),
                          stride_token=meta.num_heads * hd if knobs.strides_constexpr else 0,
                          lpt_tile_order=bool(meta.causal and knobs.lpt_tile_order),
+                         tile_fastest_kv_bytes=knobs.tile_fastest_kv_bytes,
+                         bias_pitch_head_fastest=bool(meta.bias) and bool(knobs.bias_pitch_head_fastest),
                          fp_mode=knobs.fp_mode,
                          sched_strategy=sched,
                          philox_width=knobs.philox_width,
-                         sm_scale=sm_scale)
+                         sm_scale=sm_scale,
+                         skip_unit_rescale=bool(knobs.skip_unit_rescale))
 
 
 
@@ -238,13 +250,27 @@ def build_fwd_sharded_module_primary(meta, knobs):
     lds_elems = qk.a.tile_elems + pv.a.tile_elems
     # The S reduction's scratch (f32, one slot per wave) aliases V^T when it
     # fits: V^T is stored only after the softmax, and the K barrier has
-    # retired the last tile's PV reads. Otherwise it follows K and V^T.
+    # retired the last tile's PV reads; a barrier after the peers' slots are
+    # read keeps them from the V^T store. Else it aliases K, which is dead
+    # once every wave is done with QK: a barrier before the slots are written,
+    # and none after, since a V barrier comes between the reads and the next
+    # K store. That fits 12 and 16 waves at hd 512, whose scratch (24, 32 KiB)
+    # outgrows a V^T chunk (18 KiB) but not K (33 KiB). Otherwise the scratch
+    # follows K and V^T.
     red_bytes = tr.num_waves * tr.red_f32_per_wave * 4
     red_elems = (red_bytes + 1) // 2
     red_aliases_v = shards == 1 or red_bytes <= pv.a.tile_elems * 2
-    if not red_aliases_v:
+    red_aliases_k = not red_aliases_v and red_bytes <= qk.a.tile_elems * 2
+    if red_aliases_v:
+        red_byte0 = qk.a.tile_elems * 2
+    elif red_aliases_k:
+        red_byte0 = 0
+    else:
         lds_elems += red_elems
-    red_byte0 = (qk.a.tile_elems if red_aliases_v else lds_elems - red_elems) * 2
+        red_byte0 = (lds_elems - red_elems) * 2
+    # Past 64 KiB the launch fails without an error and leaves O unwritten.
+    assert lds_elems * 2 <= flex_gemm.LDS_BYTES, (f"LDS {lds_elems * 2} B over {flex_gemm.LDS_BYTES}: "
+                                                  f"block_m {block_m}, {shards} shards, {chunks} V chunks")
     # Python objects the kernel captures: built here, not in the kernel, where
     # an assignment would make the AST rewriter treat them as loop state.
     fastmath = utils.FastMath(tr.fp_mode)
@@ -353,16 +379,22 @@ def build_fwd_sharded_module_primary(meta, knobs):
         shard_qk_off = shard_id * fx.Index(tr.qk_slice)
         shard_vo_off = shard_id * fx.Index(tr.vo_slice)
 
-        # Grid (head, q tile, batch), head fastest: under causal a tile's cost
-        # grows with its index, so a scheduling group of one tile index has a
-        # uniform duration. LPT reverses the tile index: costly tiles first.
-        head_q = fx.Index(gpu.block_idx.x)
-        if const_expr(tr.lpt_tile_order):
-            # Max_seqlen_q: the reversal permutes the grid, sized from it.
-            _ntiles = (fx.Index(max_seqlen_q) + (block_m - 1)) // block_m
-            q_tile_idx = _ntiles - fx.Index(1) - fx.Index(gpu.block_idx.y)
-        else:
-            q_tile_idx = fx.Index(gpu.block_idx.y)
+        # Grid (head, q tile, batch), head fastest; renumbered so consecutive
+        # blocks share a head's K and V where those outgrow the cache
+        # (`tile_fastest_kv_bytes`). LPT reverses the tile index: costly
+        # causal tiles first.
+        _renumber = utils.kv_over(tr.tile_fastest_kv_bytes,
+                                  num_head_k,
+                                  max_seqlen_k,
+                                  (tr.head_dim + tr.vo_width) * 2)
+        if const_expr(tr.bias_pitch_head_fastest):
+            # Not at a bias pitch that aliases (`utils.unless_bias_pitch_aliases`).
+            _renumber = utils.unless_bias_pitch_aliases(_renumber, stride_b_seq_q)
+        head_q, q_tile_idx = utils.grid_q_tile(num_head_q,
+                                               max_seqlen_q,
+                                               block_m,
+                                               lpt=tr.lpt_tile_order,
+                                               renumber=_renumber)
         start_q = q_tile_idx * block_m
 
         # Under varlen the grid's Q extent is Max_seqlen_q's, so whole blocks
@@ -436,8 +468,8 @@ def build_fwd_sharded_module_primary(meta, knobs):
 
         # Padded head: a column is valid iff < hdim (QK columns: hdim_qk; V/O:
         # hdim_vo). Unpadded builds emit no masking.
-        qk_cols = fmha.MaskedAxis(fx.Index(hdim_qk), active=tr.padded, elem_dtype=elem)
-        vo_cols = fmha.MaskedAxis(fx.Index(hdim_vo), active=tr.padded, elem_dtype=elem)
+        qk_cols = utils.HeadCols(hdim_qk, active=tr.padded, elem_dtype=elem)
+        vo_cols = utils.HeadCols(hdim_vo, active=tr.padded, elem_dtype=elem)
 
         # How K and V^T are read: their address split and load instruction,
         # `start -> (row, col) -> vector`.
@@ -448,35 +480,6 @@ def build_fwd_sharded_module_primary(meta, knobs):
         # Stored at the A copy's coordinates, not by the copy: its block views
         # spill 54 more VGPRs at hd 512 (`flex_gemm.TrLoadPlan`).
         v_load_plan = gemm_load_plan(pv, lanes=lanes, wave=wave_id, store_by_copy=False)
-
-        # ---- Q: resident B packs of this wave's head-dim slice ----
-        # The lane's Q row and its columns per k-step, within the slice.
-        q_n, q_k = flex_gemm.b_coords(qk, lanes)
-        ctx.q_rows = [start_q + wave_q_offset + q_n[0]]
-        ctx.q_row_i32s = [fx.Int32(r) for r in ctx.q_rows]
-        # Rows within the tile: the 64-bit offset stays small.
-        q_rows_in_tile = [wave_q_offset + q_n[0]]
-        q_ap = utils.Aperture(qk_cols, rows=fmha.MaskedAxis(fx.Index(seqlen_q_i32)))
-        q_tile_base = q_tbase(_q_start_addr)
-
-        def fetch_q(row, col):
-            return tensor_io.load_vec(q_ptr, q_tile_base, q_toff(row, col), 8, elem)
-
-        q_packs, ctx.q_in_bounds = flex_gemm.resident_packs(qk,
-                                                      q_ap,
-                                                      fetch_q,
-                                                      ctx.q_rows,
-                                                      q_rows_in_tile,
-                                                      q_k,
-                                                      col0=shard_qk_off)
-
-        # Softmax constants; the hooks read the rest from ctx.
-        ctx.c_neg_inf = fx.Float32(float("-inf"))
-        # The KV column of each S value in the tile at `kv` (S^T's A rows),
-        # flattened, in kv's type; emitted where the hooks ask.
-        ctx.s_cols = lambda qt, kv: [c for o in flex_gemm.acc_coords(qk, lanes, qt, kv) for c in o]
-        ctx.seqlen_q = seqlen_q_i32
-        ctx.seqlen_k = seqlen_k_i32
 
         # The band, resolved per sequence (causal sentinels, VarlenBits bit 18
         # `principal_diagonal_choice`); i32 throughout, bounds go negative.
@@ -490,6 +493,8 @@ def build_fwd_sharded_module_primary(meta, knobs):
         # ---- KV regions: masks only in the masked loop ----
         # Banded: [left-masked][full][right-masked], cut from one visited range.
         # Otherwise: full tiles, then the ragged tail. A dead block walks none.
+        # They come before Q: a block that sees no key (a causal or windowed
+        # block above the band when Sq > Sk, an empty sequence) loads no Q.
         if const_expr(tr.causal):
             _r = fmha.decompose_causal_regions(start_q,
                                                seqlen_q_i32,
@@ -512,6 +517,37 @@ def build_fwd_sharded_module_primary(meta, knobs):
             regions = flex_gemm.KvRegions.tail(_full_end, _kv_upper)
             _kv_tiles_i32 = fx.Int32(_kv_upper)
             _first_col = fx.Index(0)
+        _sees_kv = _kv_tiles_i32 > fx.Int32(0)
+
+        # ---- Q: resident B packs of this wave's head-dim slice ----
+        # The lane's Q row and its columns per k-step, within the slice.
+        q_n, q_k = flex_gemm.b_coords(qk, lanes)
+        ctx.q_rows = [start_q + wave_q_offset + q_n[0]]
+        ctx.q_row_i32s = [fx.Int32(r) for r in ctx.q_rows]
+        # Rows within the tile: the 64-bit offset stays small.
+        q_rows_in_tile = [wave_q_offset + q_n[0]]
+        q_ap = utils.Aperture(qk_cols, rows=fmha.MaskedAxis(fx.Index(seqlen_q_i32)))
+        q_tile_base = q_tbase(_q_start_addr)
+
+        def fetch_q(row, col):
+            return tensor_io.load_vec(q_ptr, q_tile_base, q_toff(row, col), 8, elem)
+
+        q_packs, ctx.q_in_bounds = flex_gemm.resident_packs(qk,
+                                                      q_ap,
+                                                      fetch_q,
+                                                      ctx.q_rows,
+                                                      q_rows_in_tile,
+                                                      q_k,
+                                                      col0=shard_qk_off,
+                                                      live=_sees_kv)
+
+        # Softmax constants; the hooks read the rest from ctx.
+        ctx.c_neg_inf = fx.Float32(float("-inf"))
+        # The KV column of each S value in the tile at `kv` (S^T's A rows),
+        # flattened, in kv's type; emitted where the hooks ask.
+        ctx.s_cols = lambda qt, kv: [c for o in flex_gemm.acc_coords(qk, lanes, qt, kv) for c in o]
+        ctx.seqlen_q = seqlen_q_i32
+        ctx.seqlen_k = seqlen_k_i32
 
         # The cross-wave S reduction, run by `softmax.reduce` between QK and the
         # softmax: every shard of a Q tile ends up with the summed S.
@@ -525,16 +561,21 @@ def build_fwd_sharded_module_primary(meta, knobs):
                                                                  num_shards=shards,
                                                                  f32_per_wave=tr.red_f32_per_wave,
                                                                  warp_size=WAVE,
-                                                                 fastmath=fastmath)
+                                                                 fastmath=fastmath,
+                                                                 barrier_before=red_aliases_k,
+                                                                 barrier_after=not red_aliases_k,
+                                                                 # 2 shards: no `reassoc` on the pair,
+                                                                 # or the shards' S may round apart
+                                                                 in_order_pair=True)
 
         # ---- prologue: the first tile's K and V (chunk 0) -> VGPRs, if a tile is walked ----
-        _live = fx.Index(fx.Int32(1) if _kv_tiles_i32 > fx.Int32(0) else fx.Int32(0))
+        _live = fx.Index(fx.Int32(1) if _sees_kv else fx.Int32(0))
         _nk = flex_gemm.n_load(qk)
         _zeros = [Vec.filled(flex_gemm.VEC, 0.0, elem).ir_value() for _ in range(_nk + flex_gemm.n_load(pv))]
 
         def load_first():
-            return (gemm_load(qk, k_load_plan, qk_cols, fetch_k(_first_col))
-                    + gemm_load(pv, v_load_plan, vo_cols, fetch_vt(_first_col), tr.d_offset))
+            return (gemm_prefetch(qk, k_load_plan, qk_cols, fetch_k(_first_col))
+                    + gemm_prefetch(pv, v_load_plan, vo_cols, fetch_vt(_first_col), tr.d_offset))
 
         _first = ctx.first_tile(load_first, _live, _zeros)
         ctx.k_regs = _first[:_nk]
@@ -552,9 +593,9 @@ def build_fwd_sharded_module_primary(meta, knobs):
             if const_expr(kv_next is None):
                 kv_next = kv_start + fx.Index(block_n)
             # K(j) -> LDS, then K(j+1)'s loads, in flight over QK and softmax.
-            gemm_stage(qk, k_load_plan, qk_cols, lds_kv, ctx.k_regs)
+            gemm_stage(qk, k_load_plan, qk_cols, lds_kv, ctx.k_regs, prefetched=True)
             gpu.barrier()
-            ctx.k_regs = gemm_load(qk, k_load_plan, qk_cols, fetch_k(kv_next))
+            ctx.k_regs = gemm_prefetch(qk, k_load_plan, qk_cols, fetch_k(kv_next))
             # QK(j) over this wave's slice, then S summed over the shards.
             s_accs = gemm_stream(qk, k_read_plan, qk_cols, lds_kv, q_packs, col0=shard_qk_off)
             s_accs = softmax.reduce(ctx, s_accs)
@@ -572,16 +613,16 @@ def build_fwd_sharded_module_primary(meta, knobs):
             # (V(j+1, 0) after the last), in flight over PV(j, c).
             v_regs = ctx.v_regs
             for c in range_constexpr(chunks):
-                gemm_stage(pv, v_load_plan, vo_cols, lds_kv, v_regs)
+                gemm_stage(pv, v_load_plan, vo_cols, lds_kv, v_regs, prefetched=True)
                 gpu.barrier()
                 if const_expr(c + 1 < chunks):
-                    v_regs = gemm_load(pv,
+                    v_regs = gemm_prefetch(pv,
                                        v_load_plan,
                                        vo_cols,
                                        fetch_vt(kv_start),
                                        (c + 1) * tr.chunk_cols + tr.d_offset)
                 else:
-                    ctx.v_regs = gemm_load(pv, v_load_plan, vo_cols, fetch_vt(kv_next), tr.d_offset)
+                    ctx.v_regs = gemm_prefetch(pv, v_load_plan, vo_cols, fetch_vt(kv_next), tr.d_offset)
                 o_c = o[c * per_chunk:(c + 1) * per_chunk]
                 o_c = gemm_stream(pv, vt_read_plan, vo_cols, lds_kv, p_packs, [o_c], col0=shard_vo_off)[0]
                 o = o[:c * per_chunk] + o_c + o[(c + 1) * per_chunk:]

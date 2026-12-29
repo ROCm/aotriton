@@ -60,6 +60,8 @@ from dataclasses import dataclass, replace
 
 from fmha_knobs import knobs_of, pinned
 from fmha_meta import FmhaInputMetadata
+import ati_bootstrap  # noqa: F401  (aotriton from this checkout)
+import aotriton.template_instantiation as ati
 from .knobs import BwdDkDvKnobs
 
 # One wave owns one WMMA M tile of KV rows. Not a knob: it is the instruction.
@@ -399,6 +401,66 @@ def default_num_waves(head_dim: int, head_dim_v: int) -> int:
     return 16
 
 
+# The team body's schedule at long sequences: head_dim -> (q_prefetch_dist,
+# waves_per_eu, sched_strategy, num_waves). Team builds only; the narrow body
+# keeps distance 0, the compiler's occupancy, max-memory-clause and
+# `default_num_waves`.
+#
+# What bounds the team at distance 0 is not WMMA issue but how little hides
+# its waits. Each Q block costs three workgroup barriers and a global load
+# that is waited out before the first of them (load, store, barrier), and a
+# 16-wave workgroup puts 4 waves on each SIMD. With the file's 1536 VGPRs a
+# SIMD fits a second workgroup only at <= 192 VGPRs; the policy builds sat at
+# 204-256 (192: 205, 224: 228, 256: 251, 384: 204, 448: 224, 512: 256 with 3
+# spills), hd 320 alone at 175. So the WGP ran one workgroup, all of whose
+# waves stall at the same points: the hd 384 dip (42 TFLOPS against 55 at
+# 320) is 320 being the one width under the line. Two levers, then:
+#
+#   q_prefetch_dist 1  issue block i+1's loads over block i's GEMMs (about
+#                      +6-10 VGPRs: the workgroup shares a block's loads);
+#   waves_per_eu 8     cap the allocation at 192 for a second workgroup,
+#                      paying spills (192: 6; 384 with the prefetch: 21).
+#
+# and the scheduler moves the result by up to 10% either way once the
+# allocation is capped. B2 H32 S8192 bf16, navi48 FlyDSL 0.4.2, interleaved x3
+# medians, TFLOPS non-causal/causal against distance 0 with no cap and
+# max-memory-clause (`base`); `pf` prefetch, `w8` the cap, `s0` the default
+# scheduler, `il` max-ilp:
+#
+#   hd   base       pf         w8 s0      pf w8 s0   pf w8 il   pf s0      chosen
+#   192  61.4/54.6  62.7/59.6  78.1/73.7  71.6/65.9  75.0/67.2  69.0/65.1  w8 s0
+#   224  64.7/59.1  66.1/63.9  68.9/63.5  68.1/65.1  67.6/64.9  73.5/67.4  pf s0
+#   256  70.5/66.8  77.6/71.6  65.2/62.9  57.9/55.2  57.9/55.3  67.7/65.8  pf
+#   320  55.5/54.7  59.3/56.1  54.9/54.9  58.1/56.5  54.9/52.9  48.8/46.0  pf
+#   384  42.8/42.0  52.3/47.4  47.4/54.4  59.0/55.9  62.5/60.4  51.1/50.6  pf w8 il
+#   448  45.8/44.8  56.1/49.9  54.2/53.7  59.5/57.2  61.6/59.1  57.8/55.1  pf w8 il
+#
+# hd 512 spills 21 with the prefetch (-12%) and 50 under the cap (-25%); an
+# 8-wave workgroup (BLOCK_N 32) is what helps there, 3 per WGP: 60.8/56.1 ->
+# 62.1/59.0. At the other widths 8 waves lost 8-20% non-causal (192, 224, 256,
+# 320) or lost to the table's choice (384, 448). The 4-shard team, a 16-byte
+# row pad (b128 reads of the role tile: +0.3% at 192/224, -13% at 384 through
+# the strided derived reads) and block_m 32 (-18% at 320; over the LDS cap
+# with "tile") lost too.
+_TEAM_SCHEDULE = {
+    192: (0, 8, "", 16),
+    224: (1, 0, "", 16),
+    256: (1, 0, "max-memory-clause", 16),
+    320: (1, 0, "max-memory-clause", 16),
+    384: (1, 8, "max-ilp", 16),
+    448: (1, 8, "max-ilp", 16),
+    512: (0, 0, "max-memory-clause", 8),
+}
+_NARROW_SCHEDULE = (0, 0, "max-memory-clause", None)
+
+
+def _schedule(head_dim: int, head_dim_v: int, split_head_dim: bool):
+    """(q_prefetch_dist, waves_per_eu, sched_strategy, num_waves or None)."""
+    if not split_head_dim:
+        return _NARROW_SCHEDULE
+    return _TEAM_SCHEDULE.get(max(head_dim, head_dim_v), _NARROW_SCHEDULE)
+
+
 _KNOBS_FALLBACK = BwdDkDvKnobs(
     lpt_tile_order=_DEFAULT_LPT_TILE_ORDER,
     # "noninf" and not "fast": `ninf` lets the compiler assume no operand is
@@ -406,12 +468,6 @@ _KNOBS_FALLBACK = BwdDkDvKnobs(
     # a row with no live keys. The forward records the same hazard deleting its
     # KV tail mask.
     fp_mode="noninf",
-    # The loop body holds four WMMA chains and two LDS staging passes; the
-    # default GCN scheduler sinks each LDS load next to its consumer. Same
-    # reasoning as the forward's causal builds. Against the default scheduler
-    # (B=1 H=8 N=4096 f16, JIT): +13% / +17% at head_dim 128 non-causal /
-    # causal, +2% / +5% at 512, within noise at 64 and 256.
-    sched_strategy="max-memory-clause",
     addr_hoist=False,
 )
 
@@ -431,10 +487,22 @@ def resolve_knobs(meta: FmhaInputMetadata, overrides: "BwdDkDvKnobs | None" = No
         s = replace(s, transposed_source=default_transposed_source(hd, hdv))
     if s.split_head_dim is None:
         s = replace(s, split_head_dim=default_split_head_dim(hd, hdv))
+    pf, wpe, sched, nw = _schedule(hd, hdv, s.split_head_dim)
     if s.num_waves is None:
-        s = replace(s, num_waves=default_num_waves(hd, hdv))
+        s = replace(s, num_waves=nw or default_num_waves(hd, hdv))
     if s.block_m is None:
         s = replace(s, block_m=default_block_m(hd, hdv, s.num_waves, s.split_head_dim, s.transposed_source))
+    if s.q_prefetch_dist is None:
+        s = replace(s, q_prefetch_dist=pf)
+    if s.waves_per_eu is None:
+        s = replace(s, waves_per_eu=wpe)
+    if s.sched_strategy is None:
+        # Narrow: the loop body holds four WMMA chains and two LDS staging
+        # passes; the default GCN scheduler sinks each LDS load next to its
+        # consumer. Same reasoning as the forward's causal builds. Against
+        # the default scheduler (B=1 H=8 N=4096 f16, JIT): +13% / +17% at
+        # head_dim 128 non-causal / causal. The team's: `_TEAM_SCHEDULE`.
+        s = replace(s, sched_strategy=sched)
     if not _fits_lds(s.block_m, hd, hdv, s.num_waves, s.split_head_dim, s.transposed_source):
         raise ValueError(
             f"block_m={s.block_m} with head_dim=({hd}, {hdv}) needs "
@@ -482,6 +550,80 @@ def plan(request: FmhaInputMetadata, overrides: BwdDkDvKnobs | None = None) -> B
                    block_dmodel_v=block_dmodel_v,
                    padded_head=(block_dmodel != head_dim) or (block_dmodel_v != head_dim_v))
     return BwdDkDvPlan(meta, resolve_knobs(meta, overrides))
+
+
+# ---------------------------------------------------------------------------
+# Per-call rules (`ati.derives` yielded by `variants`, `ir/runtime_rules.py`),
+# as the forward's (`tuning_fwd.variants`): keyed on `meta.causal`, since AOT
+# builds every causal mask on the window build; dropout functionals keep
+# their one build, bias ones unless the table names them. Any knob is a
+# target, the one that picks the body (`body`) included.
+# ---------------------------------------------------------------------------
+
+# The wave count (BLOCK_KV = 16 * waves / team) by `max_seqlen_k`:
+# (head_dim, mask) -> (largest max_seqlen_k, num_waves), mask "none", "causal"
+# (the window build) or "bias".
+#
+# The mirror of the forward's short-Q rule: a workgroup owns BLOCK_KV keys,
+# and past Sk its extra waves idle while it still streams every Q row.
+# `default_num_waves` buys Q/dO traffic per KV row with wide workgroups, which
+# a short Sk does not have. Short-sequence sweep (2026-12-09, bf16, fixed
+# B*H*pairs, Sq x Sk 16..8192), geomean / worst cell of the rule's cells (every
+# Sq) against the per-functional wave count:
+#
+#   head_dim  mask    waves  rule             geomean  worst
+#   80        none     8     Sk <= 64:  4      1.43    0.99
+#   80        causal   8     Sk <= 64:  4      1.04    0.99
+#   96        none     8     Sk <= 64:  4      1.46    1.04
+#   96        causal   8     Sk <= 64:  2      1.12    1.00
+#   128       none     8     Sk <= 32:  4      1.48    1.08
+#   128       causal   8     Sk <= 16:  4      1.20    0.98
+#   128       bias     8     Sk <= 32:  4      1.25    1.06
+#   160       none    16     Sk <= 128: 4      2.39    1.06
+#   160       causal  16     Sk <= 128: 4      1.56    1.01
+#   192       none    16     Sk <= 32:  4      1.65    0.99
+#   192       causal  16     Sk <= 32:  4      1.16    1.01
+#   224       none    16     Sk <= 64:  8      1.49    0.99
+#   224       causal  16     Sk <= 64:  8      1.33    0.99
+#   256       none    16     Sk <= 16:  4      1.49    1.19
+#   256       causal  16     Sk <= 16:  8      1.39    1.25
+#   256       bias    16     Sk <= 32:  8      1.41    1.14
+#   448       none    16     Sk <= 32:  8      1.31    1.19
+#   448       causal  16     Sk <= 512: 8      1.21    1.00
+#
+# 160 at 4 waves everywhere would be 2-3.4x at Sk <= 128 but 4-6% slower at
+# S8192-32768 (B2 H32 S8192 66.7 -> 64.3 non-causal), so it is a rule too.
+_SHORT_K_NUM_WAVES: dict[tuple[int, str], tuple[int, int]] = {
+    (80, "none"): (64, 4),
+    (80, "causal"): (64, 4),
+    (96, "none"): (64, 4),
+    (96, "causal"): (64, 2),
+    (128, "none"): (32, 4),
+    (128, "causal"): (16, 4),
+    (128, "bias"): (32, 4),
+    (160, "none"): (128, 4),
+    (160, "causal"): (128, 4),
+    (192, "none"): (32, 4),
+    (192, "causal"): (32, 4),
+    (224, "none"): (64, 8),
+    (224, "causal"): (64, 8),
+    (256, "none"): (16, 4),
+    (256, "causal"): (16, 8),
+    (256, "bias"): (32, 8),
+    (448, "none"): (32, 8),
+    (448, "causal"): (512, 8),
+}
+
+
+def variants(meta: FmhaInputMetadata):
+    """The per-call rules of `meta`'s functional."""
+    if meta.dropout:
+        return
+    mask = "bias" if meta.bias else "causal" if meta.causal else "none"
+    rule = _SHORT_K_NUM_WAVES.get((max(meta.block_dmodel, meta.block_dmodel_v), mask))
+    if rule:
+        bound, waves = rule
+        yield ati.derives('num_waves', to=waves, when=ati.le('max_seqlen_k', bound))
 
 
 # Unified entry (flyc/tuning_dkdv.py): the shared metadata.

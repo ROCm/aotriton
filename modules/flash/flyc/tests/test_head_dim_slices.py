@@ -14,6 +14,8 @@ l, and dS). An fp64-tolerance test cannot see that; these can:
 - **forward**: V with all columns equal. Every column of a row of O is then
   the same dot product of the row's P with one vector, so O's row must be
   bitwise periodic along the head dim (`PERIOD` says why not constant).
+  Plain, causal and under a bias: what follows the S reduction differs, and
+  with it what the compiler may fold the reduction's add into.
 - **dQ**: K with all columns equal. dQ = dS.K, so a row of dQ must be bitwise
   periodic along the head dim.
 - **dB is deterministic.** Under bias, dQ writes dB = dS; when several waves
@@ -21,9 +23,11 @@ l, and dS). An fp64-tolerance test cannot see that; these can:
   disagree the result depends on which store lands last. Several runs must
   give the same dB, bit for bit.
 
-The head dims are the wide ones every ladder has (384, 512) and 128, one
-wave per row slice everywhere, as a control. Knob variants: gfx1201 dQ at
-8 shards.
+The head dims are the wide ones every ladder has (384, 512), 256 (sharded
+in gfx1201's dQ) and 128, one wave per row slice everywhere, as a control.
+Knob variants: gfx1201 dQ at 8 shards; the gfx1201 forward at 3 shards (hd
+384 only; not a power of two, so the reduction adds every slot in slot
+order).
 
 Builds for the first GPU's arch through the dispatchers; skips on an arch
 without a row, or without `AOTRITON_FLYDSL_KERNEL_ROOT`.
@@ -47,7 +51,7 @@ torch = pytest.importorskip("torch")
 ARCH = jit_arch.require(tuning_fwd)
 
 DTYPES = {"bf16": torch.bfloat16, "f16": torch.float16}
-HEAD_DIMS = (128, 384, 512)
+HEAD_DIMS = (128, 256, 384, 512)
 BATCH = 2
 NUM_HEADS = 4
 SEQLEN_Q = 1000
@@ -55,6 +59,18 @@ SEQLEN_K = 517
 DB_RUNS = 5
 # gfx950 names the dB argument `db`; the others `dbias` (see test_infinite_masks.py).
 DB_ARG = {"gfx950": "db"}.get(ARCH, "dbias")
+
+FWD_FEATURES = {
+    "plain": dict(causal_type=0, bias=False),
+    "causal": dict(causal_type=2, bias=False),
+    "bias": dict(causal_type=0, bias=True),
+}
+FWD_VARIANTS = {
+    "policy": None,
+    "shards3": ("gfx1201", {"shards": 3}),
+}
+# The head dims a variant builds at (default: all of HEAD_DIMS).
+FWD_VARIANT_HEAD_DIMS = {"shards3": (384,)}
 
 DQ_VARIANTS = {
     "policy": None,
@@ -82,17 +98,18 @@ def _ragged_rows(t):
 
 
 @functools.cache
-def _build_fwd(head_dim, dtype_str):
+def _build_fwd(head_dim, dtype_str, feature, variant):
     meta = FmhaInputMetadata(num_heads=NUM_HEADS,
                              block_dmodel=None,
                              head_dim=head_dim,
                              dtype_str=dtype_str,
-                             causal_type=0)
+                             **FWD_FEATURES[feature])
     # The forward's per-call rules read the lengths (gfx950 has several
     # builds per functional); this file's are fixed.
     return jit_arch.build(tuning_fwd,
                           ARCH,
                           meta,
+                          FWD_VARIANTS[variant],
                           max_seqlen_q=SEQLEN_Q,
                           max_seqlen_k=SEQLEN_K)[0]
 
@@ -108,11 +125,16 @@ def _build_dq(head_dim, dtype_str, variant):
     return jit_arch.build(tuning_dq, ARCH, meta, DQ_VARIANTS[variant])[0]
 
 
+@pytest.mark.parametrize("variant", list(FWD_VARIANTS))
+@pytest.mark.parametrize("feature", list(FWD_FEATURES))
 @pytest.mark.parametrize("dtype_str", list(DTYPES))
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
-def test_fwd_rows_agree(head_dim, dtype_str):
+def test_fwd_rows_agree(head_dim, dtype_str, feature, variant):
     """V's columns all equal: each row of O is periodic along the head dim."""
-    fn = _build_fwd(head_dim, dtype_str)
+    if head_dim not in FWD_VARIANT_HEAD_DIMS.get(variant, HEAD_DIMS):
+        pytest.skip(f"{variant} does not build at head_dim {head_dim}")
+    jit_arch.overrides(ARCH, FWD_VARIANTS[variant])
+    fn = _build_fwd(head_dim, dtype_str, feature, variant)
     dtype = DTYPES[dtype_str]
     gen = torch.Generator(device="cuda").manual_seed(head_dim)
     q = torch.randn(BATCH, NUM_HEADS, SEQLEN_Q, head_dim, device="cuda", dtype=dtype, generator=gen)
@@ -120,7 +142,11 @@ def test_fwd_rows_agree(head_dim, dtype_str):
     v = _equal_columns((BATCH, NUM_HEADS, SEQLEN_K, head_dim), dtype, gen)
     out = torch.full_like(q, float("nan"))
     lse = torch.empty((BATCH * NUM_HEADS, SEQLEN_Q), device="cuda", dtype=torch.float32)
-    fn(q, k, v, out, BATCH, SEQLEN_Q, seqlen_k=SEQLEN_K, scale=head_dim ** -0.5, lse=lse)
+    extra = {}
+    if FWD_FEATURES[feature]["bias"]:
+        bias = torch.randn(BATCH, NUM_HEADS, SEQLEN_Q, SEQLEN_K, device="cuda", dtype=dtype, generator=gen)
+        extra["bias"] = jit_arch.score_tensor(bias)
+    fn(q, k, v, out, BATCH, SEQLEN_Q, seqlen_k=SEQLEN_K, scale=head_dim ** -0.5, lse=lse, **extra)
     torch.cuda.synchronize()
     assert bool(torch.isfinite(out).all()), "non-finite O"
     bad = _ragged_rows(out)
@@ -140,6 +166,7 @@ def _dq_problem(head_dim, dtype, k_equal_columns, seed):
     v = torch.randn(shape_k, device="cuda", dtype=dtype, generator=gen)
     do = torch.randn(shape_q, device="cuda", dtype=dtype, generator=gen)
     bias = torch.randn(BATCH, NUM_HEADS, SEQLEN_Q, SEQLEN_K, device="cuda", dtype=dtype, generator=gen)
+    bias = jit_arch.score_tensor(bias)
     scale = head_dim ** -0.5
     s = q.float() @ k.float().transpose(-1, -2) * scale + bias.float()
     lse = torch.logsumexp(s, dim=-1)
@@ -152,7 +179,7 @@ def _dq_problem(head_dim, dtype, k_equal_columns, seed):
 def _run_dq(fn, problem):
     q, k, v, do, bias, lse, delta, scale = problem
     dq = torch.full_like(q, float("nan"))
-    db = torch.full_like(bias, float("nan"))
+    db = jit_arch.score_tensor(torch.full_like(bias, float("nan")))
     fn(q,
        k,
        v,

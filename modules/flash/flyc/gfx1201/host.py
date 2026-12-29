@@ -35,14 +35,61 @@ def _bias_args(bias_type, bias):
     return (fmha.ptr_arg(bias), bias.stride(0), bias.stride(1), bias.stride(2))
 
 
-def _check_bias(name, t, Q, batch_size, num_seqlens, max_seqlen_q, max_seqlen_k, gradient=False):
+def _check_bias(name, t, Q, batch_size, num_seqlens, max_seqlen_q, max_seqlen_k, gradient=False, accessed=True):
     """The BHSS check (`fmha.check_score_tensor`) of a bias or dB, under any
     VarlenBits word: `(Z, Hq, max_seqlen_q, max_seqlen_k)`, Z the grid's
     sequence count (`num_seqlens` for a packed Q side, else `batch_size`), and
     the max lengths the decode's. Sequence z reads slot z at rows and columns
-    local to it; a broadcast is a zero stride on axis 0 or 1."""
+    local to it; a broadcast is a zero stride on axis 0 or 1.
+
+    Plus gfx1201's row pitch rule (`_check_score_pitch`), unless the kernel
+    never touches `t` (`accessed=False`: the null dB)."""
     num_seqs = int(num_seqlens) or int(batch_size)
     fmha.check_score_tensor(name, t, num_seqs, Q.shape[1], max_seqlen_q, max_seqlen_k, Q.dtype, gradient=gradient)
+    if accessed:
+        _check_score_pitch(name, t)
+
+
+def _check_score_pitch(name, t):
+    """A bias or dB row pitch, `stride(2)`, of at least `ceil8(shape[3])`."""
+    # **The Sk-axis pitch must cover a whole 8-element chunk**: the 8xD
+    # contract of Q/K/V (`fmha.strides_of`), with the bias's last axis as D.
+    #
+    # A lane's bias values are 8 consecutive KV columns of one Q row (forward
+    # and dQ), and dQ's dB values likewise, so the natural access is one v8 per
+    # group, in every KV tile. The chunk holding the last live column runs to
+    # `ceil8(seqlen_k)`, so a masked tile (the ragged tail) reads, and stores
+    # masked within the row, up to there. That is in bounds only while the
+    # allocation reaches that far: at a tighter pitch the chunk lands in the
+    # next row, and on the final row it leaves the tensor. Columns at or past
+    # seqlen_k are read and discarded (the mask), never written.
+    #
+    # Stated against `shape[3]`, the max_seqlen_k of the BHSS contract: every
+    # sequence's seqlen_k is at most that. A zero pitch (one row shared by
+    # every Q row) is refused like any other pitch under ceil8.
+    #
+    # gfx1201's rule only: `fmha.check_score_tensor` serves gfx950 too, whose
+    # kernels need no bias pitch.
+    _pitch_needed = (t.shape[3] + 7) // 8 * 8
+    if t.stride(2) < _pitch_needed:
+        raise ValueError(
+            f"{name} has a row pitch of {t.stride(2)} elements, under the "
+            f"{_pitch_needed} that seqlen_k {t.shape[3]} needs. Accesses on this axis are 8 "
+            f"columns wide, so the chunk holding the last column runs to ceil8({t.shape[3]})"
+            f"={_pitch_needed} and would otherwise read -- and for dB, write -- past "
+            f"the row. Allocate the last dimension padded to {_pitch_needed} and slice."
+        )
+
+
+def check_head_packing(q_heads_per_block, num_head_q, num_head_k):
+    """GQA head packing (`q_heads_per_block` > 1): a block serves that many
+    consecutive query heads, which must share a KV head, so the call's GQA
+    ratio must be a multiple of it (AOT's selector picks packed builds by the
+    ratio, `gqa_group`)."""
+    if q_heads_per_block > 1 and (num_head_q // num_head_k) % q_heads_per_block:
+        raise ValueError(f"this build packs {q_heads_per_block} query heads per block, which needs a GQA "
+                         f"ratio (num_heads_q / num_heads_k = {num_head_q} / {num_head_k}) that is a "
+                         f"multiple of {q_heads_per_block}")
 
 
 def make_fwd_launch(launch,
@@ -53,7 +100,8 @@ def make_fwd_launch(launch,
                     dropout,
                     padded_head,
                     sm_scale,
-                    strides_constexpr):
+                    strides_constexpr,
+                    q_heads_per_block=1):
     """The forward's call interface for the `@flyc.jit` forward `launch`.
 
     The diagonal a numeric `window=` is measured from is VarlenBits bit 18
@@ -85,6 +133,7 @@ def make_fwd_launch(launch,
         """Every kernel argument but the stream, in launch order."""
         seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
         ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("O", O)], q_heads=("O",))
+        check_head_packing(q_heads_per_block, meta[0], meta[1])
         lse_p = fmha.lse_args(lse, seqlen_q, varlen, meta[0])
         wl, wr = fmha.window_args(causal_type, host_causal_type, window, seqlen_q, seqlen_k)
         vb, sq0, sq1, sk0, sk1, mq, mk = fmha.varlen_args(strides_constexpr,
@@ -168,7 +217,8 @@ def make_dq_launch(launch,
                    dropout,
                    padded_head,
                    sm_scale,
-                   block_m):
+                   block_m,
+                   q_heads_per_block=1):
     """The dQ kernel's call interface for the `@flyc.jit` dQ `launch`.
 
     The diagonal a numeric `window=` is measured from is VarlenBits bit 18
@@ -204,6 +254,7 @@ def make_dq_launch(launch,
         seqlen_k = seqlen_q if seqlen_k is None else seqlen_k
         ptrs, meta, st = fmha.prep_tensors([("Q", Q), ("K", K), ("V", V), ("DO", DO), ("DQ", DQ)],
                                            q_heads=("DO", "DQ"))
+        check_head_packing(q_heads_per_block, meta[0], meta[1])
         lse_p = fmha.row_tensor_arg(lse, "logsumexp", meta[0], seqlen_q, varlen)
         delta_p = fmha.row_tensor_arg(delta, "delta", meta[0], seqlen_q, varlen)
         wl, wr = fmha.window_args(causal_type, host_causal_type, window, seqlen_q, seqlen_k)
@@ -227,8 +278,17 @@ def make_dq_launch(launch,
         if bias_type:
             _check_bias("bias", bias, Q, batch_size, num_seqlens, mq, mk)
             # All three leading strides zero is the null dB, which the kernel
-            # never stores (`store_db`): no slot is shared, so it is not refused.
-            _check_bias("dB", dbias, Q, batch_size, num_seqlens, mq, mk, gradient=any(dbs))
+            # never stores (`store_db`): no slot is shared, so it is not refused,
+            # and no row is touched, so it has no pitch to check.
+            _check_bias("dB",
+                        dbias,
+                        Q,
+                        batch_size,
+                        num_seqlens,
+                        mq,
+                        mk,
+                        gradient=any(dbs),
+                        accessed=any(dbs))
         # Q, K, V, B, DO, DQ, DB, LSE, Delta: `ptrs` is (Q, K, V, DO, DQ), so the
         # bias splices in ahead of DO and dB joins DQ as the second output.
         return ((*ptrs[:3],

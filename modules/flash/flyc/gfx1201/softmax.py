@@ -15,7 +15,8 @@ or one Philox span (dropout) covers them.
 
 Per Q row sub-tile and KV tile the body calls, in this order: `scores` (scale,
 bias, mask), `head` (running max and the correction), `tail` (P and the running
-sum), `rescale` (O *= corr), `dropout`; then `packs` (P as the PV GEMM's B
+sum), `rescale` (O *= corr; `skip_unit_rescale` skips it when every lane's
+corr is 1.0), `dropout`; then `packs` (P as the PV GEMM's B
 operand). `reduce` is the slot for a cross-wave S reduction between the QK GEMM
 and `scores` (head-dim shards): identity unless the body set `ctx.reduce_s`.
 `epilogue` writes LSE and O / l.
@@ -64,9 +65,11 @@ def peer(x, lane_xor):
 
 
 @flyc.jit
-def scores(ctx, s_accs, kv_start, masked, qt):
+def scores(ctx, s_accs, kv_start, masked, qt, bias=None):
     """Row sub-tile `qt`'s scores of the KV tile at `kv_start`, flattened: scaled
-    to base 2, bias added (as bias * log2(e)), masked to -inf where `masked`."""
+    to base 2, bias added (as bias * log2(e)), masked to -inf where `masked`.
+    `bias` is the tile's `load_bias`, if the body read it already
+    (`bias_pair_read`); else it is loaded here."""
     fm = ctx.fastmath
     s = []
     for o in range_constexpr(len(s_accs)):
@@ -74,44 +77,98 @@ def scores(ctx, s_accs, kv_start, masked, qt):
             s.append(Vec(s_accs[o])[r])
     s = [fm.mul(v, ctx.c_scale) for v in s]
     if const_expr(ctx.traits.bias):
-        s = _bias(ctx, s, kv_start, masked, qt)
+        if const_expr(bias is None):
+            bias = load_bias(ctx, kv_start, qt, len(s_accs), masked)
+        s = add_bias(ctx, s, bias, kv_start, masked, qt)
     if const_expr(masked):
         s = mask(ctx, s, kv_start, qt)
     return s
 
 
 @flyc.jit
-def _bias(ctx, s, kv_start, masked, qt):
-    """After the scale, before the mask; rows and columns local to the sequence
+def load_bias(ctx, kv_start, qt, groups, clamp):
+    """Row sub-tile `qt`'s bias over the KV tile at `kv_start`, raw: one v8 per
+    accumulator group, `groups` of them (`bias_groups`; `clamp` in a tile
+    that may reach past seqlen_k). Rows and columns are local to the sequence
     (`ctx.b_base` is its slot), the row clamped: a block's dead rows still run
     this load."""
-    fm = ctx.fastmath
-    elem = ctx.elem
     bq = ctx.q_rows[qt] if (ctx.q_row_i32s[qt] < ctx.seqlen_q) else fx.Index(0)
     b_row = ctx.b_base + bq * fx.Index(ctx.stride_b_seq_q)
-    if const_expr(masked):
-        # One element at a time, its address clamped: a group's eight columns
-        # can run past seqlen_k (a v8 faulted at seqlen_k 1063, hdim 24).
+    return bias_groups(ctx, b_row, kv_start, qt, groups, clamp)
+
+
+@flyc.jit
+def bias_pair_read(ctx, kv_start, qt, groups, carry):
+    """Row sub-tile `qt`'s bias of the KV tile at `kv_start` read in tile pairs:
+    an even tile (in BLOCK_N steps from column 0) reads its own groups and the
+    next tile's, a whole 128-byte line of each row at BLOCK_N 32, and carries
+    the next tile's; an odd tile takes the carry and reads nothing. Returns
+    the tile's `groups` v8s, then the new carry's.
+
+    Why: a tile uses half of each bias row's line, and when the row pitch is
+    a multiple of 4 KiB (Sk a power of two) the block's rows all fall in one
+    cache set and one memory channel, so the line is gone before the next
+    tile wants its other half and is fetched twice (README, "The bias's
+    memory layout"). Reading both halves at once needs no reuse.
+
+    The values added are `load_bias`'s for each tile, bit for bit; only when
+    they are read moves. Both reads clamp (`bias_groups`): the tile past the
+    last lies past seqlen_k. The walk must step by BLOCK_N from column 0, as
+    the non-causal walk does (a bias build is never banded)."""
+    bn = ctx.traits.block_n
+    odd = (fx.Int32(kv_start) // fx.Int32(bn)) % fx.Int32(2)
+    loaded = flex_gemm.first_tile(lambda: list(load_bias(ctx, kv_start, qt, groups, True))
+                                  + list(load_bias(ctx, kv_start + fx.Index(bn), qt, groups, True)),
+                                  fx.Index(fx.Int32(1) - odd),
+                                  list(carry) + list(carry))
+    even = odd == fx.Int32(0)
+    bias = [even.select(Vec(loaded[g]), Vec(carry[g])).ir_value() for g in range_constexpr(groups)]
+    return bias + list(loaded[groups:])
+
+
+@flyc.jit
+def bias_groups(ctx, b_row, kv_start, qt, groups, clamp):
+    """One v8 per group of 8 contiguous columns of the bias row at element
+    `b_row`, the group's first column `ctx.s_cols(qt, kv_start)[8 * o]`: the
+    accumulators' groups, in every tile.
+
+    A full tile's columns all lie below seqlen_k. Otherwise (`clamp`, trace
+    time) a group may not: the row pitch covers ceil8(seqlen_k) (the 8xD
+    contract, `host._check_score_pitch`), so a group starting below seqlen_k
+    still lies in its row, up to 7 columns of it in the slack; one starting
+    at or past seqlen_k (in the tail tile, or dQ's prefetch past the last
+    tile) reads the row's first group instead. `add_bias` drops both."""
+    out = []
+    if const_expr(clamp):
         cols = ctx.s_cols(qt, fx.Int32(kv_start))
-        for i in range_constexpr(len(s)):
-            bcol = cols[i]
-            bin_ = bcol < ctx.seqlen_k
-            bsafe = fx.Index(fx.Int32(bcol) if bin_ else fx.Int32(0))
-            braw = fx.Float32(fx.as_dsl_value(tensor_io.load_elem(ctx.b_ptr, b_row + bsafe, elem)).to(fx.Float32))
-            bs = fx.Float32(braw if bin_ else fx.Float32(0.0))
-            s[i] = fm.add(s[i], fm.mul(bs, fx.Float32(LOG2E)))
     else:
-        # Full tiles: a value's 8 columns are contiguous, one v8 each.
         cols = ctx.s_cols(qt, fx.Index(kv_start))
-        for o in range_constexpr(len(s) // 8):
-            bv = tensor_io.load_vec(ctx.b_ptr,
-                                    b_row + cols[o * 8],
-                                    fx.Index(0),
-                                    8,
-                                    elem)
-            for r in range_constexpr(8):
-                bs = fx.Float32(Vec(bv)[r].to(fx.Float32))
-                s[o * 8 + r] = fm.add(s[o * 8 + r], fm.mul(bs, fx.Float32(LOG2E)))
+    for o in range_constexpr(groups):
+        if const_expr(clamp):
+            c0 = cols[o * 8]
+            col = fx.Index(fx.Int32(c0) if c0 < ctx.seqlen_k else fx.Int32(0))
+        else:
+            col = cols[o * 8]
+        out.append(tensor_io.load_vec(ctx.b_ptr, b_row + col, fx.Index(0), 8, ctx.elem))
+    return out
+
+
+@flyc.jit
+def add_bias(ctx, s, bias, kv_start, masked, qt):
+    """After the scale, before the mask: s + bias * log2(e), the bias `bias`
+    (`load_bias`'s v8s). In a masked tile a column at or past seqlen_k adds 0
+    (its score becomes -inf anyway; the read value may be another column's or
+    the row's slack)."""
+    fm = ctx.fastmath
+    if const_expr(masked):
+        cols = ctx.s_cols(qt, fx.Int32(kv_start))
+    for o in range_constexpr(len(s) // 8):
+        for r in range_constexpr(8):
+            i = o * 8 + r
+            bs = fx.Float32(Vec(bias[o])[r].to(fx.Float32))
+            if const_expr(masked):
+                bs = fx.Float32(bs if cols[i] < ctx.seqlen_k else fx.Float32(0.0))
+            s[i] = fm.add(s[i], fm.mul(bs, fx.Float32(LOG2E)))
     return s
 
 
@@ -162,9 +219,62 @@ def tail(ctx, s, m_new, corr, l_old):
 
 
 def rescale(ctx, o_accs, corr):
-    """O *= corr."""
+    """O *= corr for one row sub-tile; `rescale_rows`."""
+    return rescale_rows(ctx, [o_accs], [corr])[0]
+
+
+def rescale_rows(ctx, o_rows, corrs):
+    """O *= corr for each row sub-tile's O and corr; with `skip_unit_rescale`,
+    all of them or none, behind one ballot (`rescale_unless_unit`)."""
+    if const_expr(ctx.traits.skip_unit_rescale):
+        return rescale_unless_unit(ctx.fastmath, o_rows, corrs)
+    return [scale_accs(ctx.fastmath, o, c) for o, c in zip(o_rows, corrs)]
+
+
+def scale_accs(fm, o_accs, corr):
+    """Every O accumulator times corr."""
     corr_v = Vec.from_elements([corr], fx.Float32).broadcast_to(8).ir_value()
-    return [ctx.fastmath.mul(o, corr_v) for o in o_accs]
+    return [fm.mul(o, corr_v) for o in o_accs]
+
+
+def scale_rows(fm, o_rows, corrs):
+    """`scale_accs` of each row sub-tile, flattened."""
+    return [a for o, c in zip(o_rows, corrs) for a in scale_accs(fm, o, c)]
+
+
+def any_not_unit(corrs):
+    """Whether this lane has a corr that is not exactly 1.0 (NaN included):
+    one compare per row sub-tile, ORed, so the wave ballots once."""
+    moved = fx.Float32(corrs[0]) != fx.Float32(1.0)
+    for c in corrs[1:]:
+        moved = moved | (fx.Float32(c) != fx.Float32(1.0))
+    return moved
+
+
+def wave_any(pred):
+    """Whether `pred` holds on any lane of the wave: one ballot (i32, wave32),
+    wave-uniform."""
+    return fx.Int32(rocdl.ballot(fx.Int32.ir_type, fx.as_ir_value(pred))) != fx.Int32(0)
+
+
+@flyc.jit
+def rescale_unless_unit(fm, o_rows, corrs):
+    """O *= corr for every row sub-tile, skipped when every corr is exactly
+    1.0 on every lane of the wave.
+
+    Exact, not a threshold (gfx950's `lazy_rescale` skips below one and moves
+    numerics): the running max is exact, so a row whose max did not move gets
+    exp2(m - m) = exp2(0) = 1.0 bit for bit, and x * 1.0 == x for every float,
+    ±0, inf and NaN included; a NaN corr compares unequal and rescales. One
+    wave-uniform branch around the multiplies only, before the PV GEMM: a
+    run-time branch splits LLVM's scheduling region, so nothing else goes in
+    it. l's `corr * l` stays unconditional (one FMA a row, exact either way).
+    The O values cross the branch flattened."""
+    n = len(o_rows[0])
+    out = [a for o in o_rows for a in o]
+    if wave_any(any_not_unit(corrs)):
+        out = scale_rows(fm, o_rows, corrs)
+    return [out[i * n:(i + 1) * n] for i in range_constexpr(len(o_rows))]
 
 
 @flyc.jit

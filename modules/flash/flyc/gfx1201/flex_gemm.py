@@ -79,6 +79,8 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
+import flyc_polyfill as common_utils
+
 from . import utils
 
 WAVE = 32
@@ -86,6 +88,7 @@ MMA = 16        # WMMA M = N = K
 LANE_K = 8      # K elements a lane holds of an operand: MMA / (WAVE / MMA)
 PAD = 4         # LDS row padding (elements): 8-byte aligned rows, no swizzle
 VEC = 8         # cooperative-load vector (elements): the 16-byte alignment contract
+LDS_BYTES = 65536  # LDS a workgroup may allocate on gfx120x
 
 
 def elem_type(dtype):
@@ -302,13 +305,26 @@ def b_coords(t, lanes):
 
 # ---------------------------------------------------------------- B resident
 
-def resident_packs(t, ap, fetch, rows, rows_in_tile, k_cols, *, col0, gates=None):
+def gate_live(gate, live):
+    """A row gate `(ok, safe)` (`ap.rows.gate`) narrowed to a block that is
+    `live`, a uniform run-time flag: where it is false (a block that sees no
+    key, or no query) every row reads as out of bounds, zeroed, and its address
+    falls to the tile's first row. Loads that nothing will use then fetch one
+    row per tile instead of all of them; the outputs the block owes are written
+    under the plain gate."""
+    ok, safe = gate
+    return ok & live, fx.Index(live.select(safe, fx.Index(0)))
+
+
+def resident_packs(t, ap, fetch, rows, rows_in_tile, k_cols, *, col0, gates=None, live=None):
     """B packs from global for a `RowA` GEMM, the lane's columns from
     `b_coords` (`k_cols[ks]`): per B block b (row `rows[b]`, at
     `rows_in_tile[b]` of the tile `fetch` reads), one v8 per k-step, columns
     past the head dim zeroed, a row past the end zeroed. Returns (packs[b][ks], in-bounds
     flag per block). `gates`: per block, an `ap.rows.gate` result the caller
-    already holds (two tensors on one row: dQ's Q and dO); None gates here."""
+    already holds (two tensors on one row: dQ's Q and dO); None gates here.
+    `live`: None, or a uniform run-time flag that gates the loads off
+    (`gate_live`); the in-bounds flags returned are the plain gate's."""
     in_bounds = []
     packs = []
     for b in range_constexpr(t.b_tiles):
@@ -316,9 +332,12 @@ def resident_packs(t, ap, fetch, rows, rows_in_tile, k_cols, *, col0, gates=None
             ok, safe = gates[b]
         else:
             ok, safe = ap.rows.gate(rows[b], rows_in_tile[b])
+        load_ok, load_safe = ok, safe
+        if const_expr(live is not None):
+            load_ok, load_safe = gate_live((ok, safe), live)
         row = []
         for ks in range_constexpr(t.k_steps):
-            row.append(ap.read_v8(fetch, safe, col0 + k_cols[ks], ok))
+            row.append(ap.read_v8(fetch, load_safe, col0 + k_cols[ks], load_ok))
         in_bounds.append(ok)
         packs.append(row)
     return packs, in_bounds
@@ -533,11 +552,41 @@ def gemm_load(t, plan, cols, fetch, col=0):
     return utils.read_batches(ap, fetch, plan[0], plan[1])
 
 
-def gemm_stage(t, plan, cols, lds, vecs):
+def gemm_prefetch(t, plan, cols, fetch, col=0):
+    """`gemm_load` for vectors that cross the back edge (a binding prefetch):
+    `RowA` columns past the head dim are not zeroed here but where they are
+    stored, `gemm_stage(..., prefetched=True)`. Zeroed at the load, the loop
+    carried the zeroed copies and the loads in flight beside them: 45 more
+    spilled VGPRs at hd 512 (the sharded forward's K). `TrLoadA`: `gemm_load`."""
+    ap = aperture(t, cols)
+    if isinstance(t.a, TrLoadA):
+        return utils.read_transposed(ap, plan.tiling, fetch, col)
+    return utils.read_batches_unmasked(ap, fetch, plan[0], plan[1])
+
+
+def gemm_zero_rows(t, plan, cols, vecs):
+    """`TrLoadA`: `gemm_load`'s vectors with those of A^T rows (source columns)
+    at or past `cols`' extent zeroed. A lane's v8 runs along the tile at one
+    A^T row (`_store_coords`), so it is one compare per block and a whole-vector
+    select, its lane mask loop-invariant."""
+    if not cols.active:
+        return vecs
+    d_lane, _ = _store_coords(plan.copy)
+    zeros = Vec.filled(8, 0.0, plan.lanes.elem)
+    out = []
+    for step in range_constexpr(len(vecs)):
+        d0, _ = plan.tiling.origin(step)
+        out.append(fx.as_ir_value(cols.valid(d0 + d_lane).select(Vec(vecs[step]), zeros)))
+    return out
+
+
+def gemm_stage(t, plan, cols, lds, vecs, *, prefetched=False):
     """VGPRs -> LDS, guarded where the tiling overshoots the tile. `TrLoadA`:
     each block's v8 is the lane's A operand, so the store is the A copy run
     backwards, into the block's view (or, without `store_by_copy`, a v8
-    store at the copy's coordinates)."""
+    store at the copy's coordinates). `prefetched`: `vecs` came from
+    `gemm_prefetch`, and `RowA` columns past the head dim are zeroed as they
+    are stored."""
     ap = aperture(t, cols)
     if isinstance(t.a, TrLoadA):
         if plan.store_by_copy:
@@ -545,7 +594,7 @@ def gemm_stage(t, plan, cols, lds, vecs):
         else:
             utils.publish_transposed(ap, plan.tiling, lds, vecs)
         return
-    utils.publish(ap, lds, vecs, plan[0], plan[1], fx.Index(t.a.rows))
+    utils.publish(ap, lds, vecs, plan[0], plan[1], fx.Index(t.a.rows), zero_slack=prefetched)
 
 
 @flyc.jit
@@ -594,12 +643,15 @@ def store_acc(fm, accs, scale_v, ok, ap, write, row, d_cols, *, elem, d_offset=0
 
 
 def _store_tiles(fm, accs, scale_v, ap, write, row, d_cols, elem, d_offset):
+    # The guard compares the lane's first column with a bound per tile.
+    base = d_cols[0]
     for o in range_constexpr(len(accs)):
         v16 = Vec(fm.mul(accs[o], scale_v)).to(elem).ir_value()
         d = d_cols[o]
         if const_expr(d_offset):
             d = fx.Index(d_offset) + d
-        utils.write_v8(ap, write, row, d, v16)
+            base = fx.Index(d_offset) + d_cols[0]
+        utils.write_v8(ap, write, row, d, v16, base)
 
 
 # ---------------------------------------------------------------- Ctx
@@ -876,28 +928,37 @@ def _store_kv_grads(fm, dk, dv, sm_scale, dk_out, dv_out, row, dk_cols, dv_cols,
     scale_v = Vec.from_elements([fx.Float32(sm_scale)], fx.Float32).broadcast_to(8).ir_value()
     for o in range_constexpr(len(dk)):
         v16 = Vec(fm.mul(dk[o], scale_v)).to(elem).ir_value()
-        utils.write_v8(dk_out[0], dk_out[1], row, fx.Index(dk_cols[o]), v16)
+        utils.write_v8(dk_out[0], dk_out[1], row, fx.Index(dk_cols[o]), v16, fx.Index(dk_cols[0]))
     for o in range_constexpr(len(dv)):
         v16 = Vec(dv[o]).to(elem).ir_value()
-        utils.write_v8(dv_out[0], dv_out[1], row, fx.Index(dv_cols[o]), v16)
+        utils.write_v8(dv_out[0], dv_out[1], row, fx.Index(dv_cols[o]), v16, fx.Index(dv_cols[0]))
 
 
-def _block_step(ctx, iteration, it, carried, per_group):
+def _block_step(ctx, iteration, it, carried, per_group, total, with_next):
     ctx.restore(carried)
     it_i32 = fx.Int32(it)
     group = it_i32 // per_group
-    iteration(group, it_i32 - group * per_group)
+    if const_expr(with_next):
+        # The last iteration's successor is itself: a prefetch past the end
+        # stays on a real query head and block.
+        nxt = common_utils.smin(it_i32 + fx.Int32(1), fx.Int32(total) - fx.Int32(1))
+        ngroup = nxt // per_group
+        iteration(group, it_i32 - group * per_group, ngroup, nxt - ngroup * per_group)
+    else:
+        iteration(group, it_i32 - group * per_group)
     return ctx.carry()
 
 
 @flyc.jit
-def run_q_blocks(ctx, iteration, total, per_group):
+def run_q_blocks(ctx, iteration, total, per_group, with_next=False):
     """The dK/dV loop: `total` iterations over Q blocks with the query heads of
     a GQA group folded into the index (`it -> (it // per_group, it %
     per_group)`, Int32s, handed to `iteration(group, block)`), every one
-    masked: one emitted body. Carries `ctx.carried`; returns the values."""
+    masked: one emitted body. `with_next`: `iteration(group, block,
+    next_group, next_block)`, the successor (the last one's is itself) for a
+    prefetch. Carries `ctx.carried`; returns the values."""
     init = ctx.carry()
     res = init
     for it, carried in range(fx.Index(0), fx.Index(total), 1, init=init):
-        res = yield _block_step(ctx, iteration, it, carried, per_group)
+        res = yield _block_step(ctx, iteration, it, carried, per_group, total, with_next)
     return _as_list(res)
