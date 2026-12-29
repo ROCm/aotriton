@@ -1,0 +1,31 @@
+#!/usr/bin/env -S python -m aotriton.database.interpreter
+#! tuning keys
+max_seqlen_q,16,32,64,128,256,512,1024,2048,4096,8192
+max_seqlen_k,16,32,64,128,256,512,1024,2048,4096,8192
+#! precedence
+bits_per_slot,4
+chars_per_slot,1
+#! sparse tuning tensor
+functional,precedence<-coordinates
+13,
+14<-2{2}3{3}
+15,
+21<-2{2}3{3}
+55,
+14<-2{2}3{3}4{4}5{5}6{6}
+56,
+21<-2{2}3{3}5{5}
+61,
+14<-3{3}
+24<-2{2}
+85,
+14<-2{2}3{3}
+87,
+21<-2{2}
+127,
+14<-3{3}4{4}5{5}6{6}
+128,
+21<-3{3}4{4}5{5}
+133,
+14<-4{4}
+24<-2{2}3{3}
