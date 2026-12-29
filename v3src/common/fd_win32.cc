@@ -15,6 +15,8 @@ namespace AOTRITON_NS {
 
 namespace {
 
+thread_local DWORD tls_last_open_error = 0;
+
 std::wstring add_long_path_prefix(std::wstring path) {
   std::replace(path.begin(), path.end(), L'/', L'\\');
   if (path.rfind(LR"(\\?\)", 0) == 0 || path.rfind(LR"(\\.\)", 0) == 0) {
@@ -29,6 +31,7 @@ std::wstring add_long_path_prefix(std::wstring path) {
 } // namespace
 
 fd_t fd_open(const std::filesystem::path& pathname) {
+  tls_last_open_error = 0;
   std::wstring wide_path = pathname.wstring();
   if (wide_path.empty()) {
     return invalid_fd();
@@ -45,6 +48,7 @@ fd_t fd_open(const std::filesystem::path& pathname) {
 
   if (file_handle == INVALID_HANDLE_VALUE) {
     DWORD error_code = GetLastError();
+    tls_last_open_error = error_code;
     char error_message[256] = {0};
     FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                    nullptr,
@@ -62,6 +66,10 @@ fd_t fd_open(const std::filesystem::path& pathname) {
   }
 
   return file_handle;
+}
+
+unsigned long fd_open_last_error() {
+  return tls_last_open_error;
 }
 
 int fd_close(fd_t fd) {
