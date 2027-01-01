@@ -136,6 +136,19 @@ class AutotuneCodeGenerator(BaseTuneCodeGenerator):
         }
         print(self.AUTOTUNE_TEMPLATE.format_map(d), file=fout)
 
+    def codegen_lut_return(self, lookup):
+        """Let a family narrow a stock LUT choice using existing images only."""
+        default = super().codegen_lut_return(lookup)
+        if (self._args.build_for_tuning or self._args.external_tuning_database
+                or self._view is None or self._view.empty):
+            return default
+        from .parser import load_family_aot
+        family = load_family_aot(self._f.family)
+        refine = getattr(family, 'refine_triton_lut', None)
+        if refine is None:
+            return default
+        return refine(self._f, self._sigs, lookup) or default
+
     def codegen_kernel_psels(self, ksigs):
         lines = []
         for sig in ksigs:
