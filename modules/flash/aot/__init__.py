@@ -21,7 +21,7 @@ tree. Family is inferred from the `modules/<family>/aot` path.
 import aotriton.template_instantiation as ati
 
 from . import sancheck
-from .attn_fwd import attn_fwd
+from .attn_fwd import attn_fwd, refine_triton_lut
 from .bwd_kernel_dk_dv import bwd_kernel_dk_dv
 from .bwd_kernel_dq import bwd_kernel_dq
 from .bwd_kernel_fuse import bwd_kernel_fuse

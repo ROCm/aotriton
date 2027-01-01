@@ -48,13 +48,13 @@ class BaseTuneCodeGenerator(ABC):
             'lut_ctype'             : lut_ctype,
             'lut_shape'             : lut_cshape,
             'binning_autotune_keys' : self.codegen_binning_code(),
-            'binned_indices'        : self.codegen_binned_indices(),
+            'lut_return'            : self.codegen_lut_return('lut[mod_number]' + self.codegen_binned_indices()),
         }
         lambda_params = '(const {param_class_name}& params, int mod_number, {lut_ctype} lut{lut_shape})'
         stmt = []
         stmt.append(lambda_params + ' {{')
         stmt.append('    {binning_autotune_keys}')
-        stmt.append('    return lut[mod_number]{binned_indices};')
+        stmt.append('    {lut_return}')
         stmt.append('}}')
         ALIGN = '\n'
         lambda_src = ALIGN.join(stmt).format_map(d)
@@ -63,6 +63,9 @@ class BaseTuneCodeGenerator(ABC):
         lut_function_pfx = f'{iface.NAME}__lut_lambda'
         lut_function_name = lut_registry.register(lambda_src, 'int', lut_function_pfx, lut_params)
         return lut_function_name
+
+    def codegen_lut_return(self, lookup):
+        return f'return {lookup};'
 
     def codegen_binning_code(self):
         if self._binning_dict is None:

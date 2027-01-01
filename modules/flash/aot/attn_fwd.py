@@ -319,3 +319,39 @@ def _attn_fwd_disabled(f):
 @ati.source('../kernel/fwd_kernel.py')
 def attn_fwd():
     pass
+
+
+def refine_triton_lut(f, signatures, lookup):
+    """Use the three-wave image for short dense queries on gfx1151.
+
+    A partial second Q tile takes the masked loop over every K block.
+    On the Radeon 8060S the three-wave image helps with long K and enough
+    heads to keep work in flight. Restrict it to the measured range.
+    """
+    if f.name != 'attn_fwd' or f.arch != 'gfx1151':
+        return ''
+    c = f.choices
+    if (check_value(f, 'Q') != '*bf16:16' or c.BLOCK_DMODEL != 256 or c.PADDED_HEAD
+            or c.CAUSAL_TYPE or c.BIAS_TYPE or c.ENABLE_DROPOUT):
+        return ''
+
+    # Resolve both images by configuration. Their positions can change on a
+    # retune. Leave a different LUT winner (or a missing alternative) alone.
+    tile = dict(PERSISTENT_TYPE=0, GRID_CU_MULTIP=2, BLOCK_M=32, BLOCK_N=32,
+                PRE_LOAD_V=True, NUM_XCDS=1)
+    indices = {s.copt_dict['waves_per_eu']: i for i, s in enumerate(signatures)
+               if s.perf_cdict == tile and s.copt_dict['num_warps'] == 8
+               and s.copt_dict['num_stages'] == 1}
+    if 1 not in indices or 3 not in indices:
+        return ''
+
+    # The same LUT cell includes full tiles at Q=64. Do not retune those,
+    # padded heads, grouped attention or variable-length batches.
+    return f"""const auto kernel_index = {lookup};
+    if (kernel_index == {indices[1]} && params.Batch == 1 && !params.Varlen_bits && !params.Fp32_out &&
+        params.Num_head_q == params.Num_head_k && params.Num_head_q >= 16 && params.Num_head_q <= 32 &&
+        params.Max_seqlen_q > 32 && params.Max_seqlen_q < 64 &&
+        params.Max_seqlen_k >= 4096 && params.Max_seqlen_k <= 8192) {{
+        return {indices[3]};
+    }}
+    return kernel_index;"""
